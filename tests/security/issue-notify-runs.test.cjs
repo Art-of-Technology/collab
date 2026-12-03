@@ -106,7 +106,7 @@ function fixture(options = {}) {
 test('a run start that moves the issue tells status after the commit', async () => {
   const { agentRuns, context, start, told, order } = fixture();
   await agentRuns.checkout(context, start);
-  assert.deepEqual(plain(told), [{ kind: 'status', issueId: ISSUE, actorId: SEAT, fromStatusId: TODO.id, toStatusId: PROGRESS.id, committed: true }]);
+  assert.deepEqual(plain(told), [{ kind: 'status', issueId: ISSUE, actorId: SEAT, assigneeId: SEAT, fromStatusId: TODO.id, toStatusId: PROGRESS.id, committed: true }]);
   assert.deepEqual(order, ['commit', 'tell']);
 });
 
@@ -121,7 +121,7 @@ test('finishing a run that moves the issue tells status; one that does not, tell
   moving.runs.push(moving.open(ISSUE));
   const answer = await moving.agentRuns.actOnRun(moving.context, `open-${ISSUE}`, { event: 'finish', generation: 'g1', outcome: 'done', note });
   assert.equal(answer.statusUnmapped, false);
-  assert.deepEqual(plain(moving.told), [{ kind: 'status', issueId: ISSUE, actorId: SEAT, fromStatusId: PROGRESS.id, toStatusId: DONE.id, committed: true }]);
+  assert.deepEqual(plain(moving.told), [{ kind: 'status', issueId: ISSUE, actorId: SEAT, assigneeId: SEAT, fromStatusId: PROGRESS.id, toStatusId: DONE.id, committed: true }]);
 
   // Already in the done group: the issue stays where it is.
   const staying = fixture({ status: DONE });
@@ -134,8 +134,8 @@ test('finishing a run that moves the issue tells status; one that does not, tell
   release.runs.push(release.open(ISSUE));
   await release.agentRuns.actOnRun(release.context, `open-${ISSUE}`, { event: 'finish', generation: 'g1', outcome: 'done', note, alsoFinish: [EXTRA] });
   assert.deepEqual(plain(release.told), [
-    { kind: 'status', issueId: ISSUE, actorId: SEAT, fromStatusId: PROGRESS.id, toStatusId: DONE.id, committed: true },
-    { kind: 'status', issueId: EXTRA, actorId: SEAT, fromStatusId: TODO.id, toStatusId: DONE.id, committed: true },
+    { kind: 'status', issueId: ISSUE, actorId: SEAT, assigneeId: SEAT, fromStatusId: PROGRESS.id, toStatusId: DONE.id, committed: true },
+    { kind: 'status', issueId: EXTRA, actorId: SEAT, assigneeId: SEAT, fromStatusId: TODO.id, toStatusId: DONE.id, committed: true },
   ]);
 });
 
