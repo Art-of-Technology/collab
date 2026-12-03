@@ -1,3 +1,4 @@
+import { tellIssueEvent, type IssueEvent } from '@/lib/notification-issue-events';
 import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
@@ -81,6 +82,7 @@ export async function fileRequest(context: Pick<AppAuthContext, 'user' | 'worksp
   });
 
   // Fire-and-forget, as for every new issue: this is what makes it searchable.
+  if (made.issue.assigneeId) tellIssueEvent({ kind: 'assigned', issueId: made.issue.id, actorId: me, assigneeId: made.issue.assigneeId });
   emitIssueCreated(made.issue, { userId: me, workspaceId, workspaceName: context.workspace.name || '', workspaceSlug: context.workspace.slug || '', source: 'agent-request' },
     { async: true }).catch(() => {});
   return { issue: { id: made.issue.id, issueKey: made.issue.issueKey }, ...(input.role === 'security' && { blocks: true as const }), ...(made.idle && { warning: 'seat_idle' as const }),
@@ -304,9 +306,12 @@ export async function moveUnstarted(context: Pick<AppAuthContext, 'user' | 'work
         content: `Collab moved this request from ${from.name} to ${to.name}, because ${why}. What ${from.name} did not push stays behind.` } });
       return updated;
     });
-    if (updated) emitIssueUpdated(updated, [{ fieldName: 'assigneeId', oldValue: from.userId, newValue: updated.assigneeId }],
-      { userId: context.user.id, workspaceId: context.workspace.id, workspaceName: context.workspace.name || '', workspaceSlug: context.workspace.slug || '', source: 'agent-request' },
-      { async: true }).catch(() => {});
+    if (updated) {
+      if (updated.assigneeId) tellIssueEvent({ kind: 'assigned', issueId: updated.id, actorId: context.user.id, assigneeId: updated.assigneeId });
+      emitIssueUpdated(updated, [{ fieldName: 'assigneeId', oldValue: from.userId, newValue: updated.assigneeId }],
+        { userId: context.user.id, workspaceId: context.workspace.id, workspaceName: context.workspace.name || '', workspaceSlug: context.workspace.slug || '', source: 'agent-request' },
+        { async: true }).catch(() => {});
+    }
   } catch (error) {
     console.error('Moving an unstarted request failed', request.id, error);
   }
@@ -413,9 +418,12 @@ async function moveStories(context: Pick<AppAuthContext, 'user' | 'workspace'>, 
             + 'Lead, when you run again: check whether a seat now holds two stories that change the same files, whether the order this epic gives still holds, and the lanes.' } });
         return updated;
       });
-      if (updated) emitIssueUpdated(updated, [{ fieldName: 'assigneeId', oldValue: from.userId, newValue: updated.assigneeId }],
-        { userId: context.user.id, workspaceId: context.workspace.id, workspaceName: context.workspace.name || '', workspaceSlug: context.workspace.slug || '', source: 'agent-request' },
-        { async: true }).catch(() => {});
+      if (updated) {
+        if (updated.assigneeId) tellIssueEvent({ kind: 'assigned', issueId: updated.id, actorId: context.user.id, assigneeId: updated.assigneeId });
+        emitIssueUpdated(updated, [{ fieldName: 'assigneeId', oldValue: from.userId, newValue: updated.assigneeId }],
+          { userId: context.user.id, workspaceId: context.workspace.id, workspaceName: context.workspace.name || '', workspaceSlug: context.workspace.slug || '', source: 'agent-request' },
+          { async: true }).catch(() => {});
+      }
       if (updated !== null) break;
     }
   } catch (error) {
@@ -435,7 +443,7 @@ async function moveStories(context: Pick<AppAuthContext, 'user' | 'workspace'>, 
  * release request is a new issue for a seat, so rule 7's daily cap counts it with the issues the token creates for seats.
  */
 export async function labelRequests(tx: Prisma.TransactionClient, me: string, issue: { id: string; workspaceId: string; projectId: string },
-  added: { id: string; name: string }[]) {
+  added: { id: string; name: string }[], afterCommit?: IssueEvent[]) {
   const project = await tx.project.findUnique({ where: { id: issue.projectId }, select: { agentMode: true } });
   if (project?.agentMode !== 'seats') return false;
   const source = await tx.issue.findUnique({ where: { id: issue.id }, select: { id: true, issueKey: true, title: true, priority: true, agentRequestRole: true } });
@@ -462,6 +470,7 @@ export async function labelRequests(tx: Prisma.TransactionClient, me: string, is
     const made = await writeRequest(tx, { workspaceId: issue.workspaceId, me, projectId: issue.projectId, kind, source: { ...source, projectId: issue.projectId }, labelId: label.id,
       title: `${kind.label}: ${name} ${source.title}`.slice(0, 200),
       body: `Asked for by adding the "${kind.label}" label to ${name}.\n\nRead ${name}, its comments and its timeline for what is asked.` });
+    if (made.issue.assigneeId) afterCommit?.push({ kind: 'assigned', issueId: made.issue.id, actorId: me, assigneeId: made.issue.assigneeId });
     if (agent) await countSeatHandoff(tx, issue.workspaceId, me, made.issue.id, made.issue.assigneeId!);
   }
   return true;

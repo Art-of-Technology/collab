@@ -168,4 +168,27 @@ test('issue notifications from the token routes: status, assignment and create r
     assert.deepEqual(Object.keys(toldReply).sort(), Object.keys(quietReply).sort());
     await settled();
   });
+  await t.test('seat owner receives independent assignment and status alerts with personal issue scopes off', async () => {
+    const prefs = { userId_workspaceId: { userId: person, workspaceId: 'w' } };
+    const target = await issue();
+    await raw.issue.update({ where: { id: target.id }, data: { assigneeId: null } });
+    await raw.issueAssignee.deleteMany({ where: { issueId: target.id } });
+    await raw.issueNotificationSetting.update({ where: prefs, data: {
+      mineReported: false, mineAssigned: false, mineFollowed: false, onAssigned: false, onStatus: false,
+      onSeatAssigned: true, onSeatStatus: false,
+    } });
+    const [createdStatus, created] = await call(createRoute.POST, ownerToken, 'POST', null, {
+      projectId: A, title: 'Created for my seat', assigneeId: devA.userId,
+    });
+    assert.equal(createdStatus, 201, JSON.stringify(created));
+    assert.deepEqual(await settled(), [{ url: SLACK, text: `*${owner}* assigned ${link(created)} “${created.title}” to your seat dev-a` }]);
+    const [assigned, response] = await call(assignRoute.POST, ownerToken, 'POST', target.issueKey, { assigneeId: devA.userId });
+    assert.equal(assigned, 200, JSON.stringify(response));
+    assert.deepEqual(await settled(), [{ url: SLACK, text: `*${owner}* assigned ${link(target)} “${target.title}” to your seat dev-a` }]);
+    await raw.issueNotificationSetting.update({ where: prefs, data: { onSeatAssigned: false, onSeatStatus: true } });
+    const [updated, reply] = await call(issueRoute.PATCH, devA.token, 'PATCH', target.issueKey, { status: 'in_progress' });
+    assert.equal(updated, 200, JSON.stringify(reply));
+    assert.deepEqual(await settled(), [{ url: SLACK, text: `*${seatName}* moved ${link(target)} “${target.title}” from To Do to In Progress (your seat dev-a)` }]);
+  });
+
 });

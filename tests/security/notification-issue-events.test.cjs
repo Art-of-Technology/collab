@@ -134,6 +134,16 @@ test('a person who is assignee and follower gets one message', () => {
   assert.equal(comment.length, 1);
 });
 
+test('seat owner alerts deduplicate with personal roles and suppress the owner’s own actions', () => {
+  const data = facts({ seat: { ownerId: 'r', name: 'Dev' } });
+  const choices = [on('r', { onSeatAssigned: true, onSeatStatus: true })];
+  const status = { kind: 'status', assigneeId: 'a', actorId: 'x' };
+  assert.deepEqual(pure.messagesFor(status, data, choices).map(row => row.userId), ['r']);
+  for (const kind of ['assigned', 'status']) {
+    assert.deepEqual(pure.messagesFor({ kind, assigneeId: 'a', actorId: 'r' }, data, choices), []);
+  }
+});
+
 test('the actor is never told', () => {
   assert.deepEqual(pure.messagesFor({ kind: 'status', issueId: 'i', actorId: 'a', fromStatusId: 's1', toStatusId: 's2' }, facts({ reporterId: null, followerIds: [] }), [on('a')]), []);
   assert.deepEqual(pure.messagesFor({ kind: 'assigned', issueId: 'i', actorId: 'a', assigneeId: 'a' }, facts(), [on('a')]), []);
@@ -180,6 +190,7 @@ function database({ issue = { id: 'i', issueKey: 'CLB-9', title: 'Title', worksp
       async findUnique(args) { calls.push(['issue', args]); return issue; },
       async findFirst(args) { calls.push(['access', args]); const userId = args.where.AND[0].readableBy; return unreadable.includes(userId) ? null : { id: args.where.id }; },
     },
+    agentSeat: { async findUnique() { return null; } },
     projectStatus: { async findMany(args) { calls.push(['status', args]); return [{ id: 's1', name: 'todo', displayName: 'To Do' }, { id: 's2', name: 'done', displayName: '' }]; } },
     user: { async findUnique(args) { calls.push(['user', args]); return { name: 'Actor' }; } },
     issueFollower: { async findMany(args) { calls.push(['followers', args]); return [{ userId: 'f' }]; } },
@@ -324,4 +335,21 @@ test("the loader's stub: a module that imports the events library loads through 
     if (before === undefined) delete process.env.SECURITY_TEST_ROOT; else process.env.SECURITY_TEST_ROOT = before;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('a bulk status move waits for each issue and continues after a failed delivery', async () => {
+  const seen = [];
+  const first = Promise.withResolvers();
+  const prisma = { issue: { async findUnique({ where }) {
+    seen.push(where.id);
+    if (where.id === 'first') await first.promise;
+    if (where.id === 'second') throw new Error('db error');
+    return null;
+  } } };
+  const events = lib({ prisma });
+  events.tellIssueEvents(['first', 'second', 'third'].map(issueId => ({ ...statusEvent, issueId })));
+  assert.deepEqual(seen, ['first']);
+  first.resolve();
+  await events.issueEventsSettled();
+  assert.deepEqual(seen, ['first', 'second', 'third']);
 });

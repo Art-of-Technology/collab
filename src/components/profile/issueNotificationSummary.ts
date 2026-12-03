@@ -9,6 +9,8 @@ export interface IssueNotificationChoices {
   mineFollowed: boolean;
   onStatus: boolean;
   onAssigned: boolean;
+  onSeatAssigned: boolean;
+  onSeatStatus: boolean;
   onReactions: boolean;
   comments: CommentsChoice;
 }
@@ -24,7 +26,7 @@ export interface IssueNotificationView extends IssueNotificationChoices {
 }
 
 export const CHOICE_KEYS: (keyof IssueNotificationChoices)[] = [
-  "mineAssigned", "mineReported", "mineFollowed", "onStatus", "onAssigned", "onReactions", "comments",
+  "mineAssigned", "mineReported", "mineFollowed", "onStatus", "onAssigned", "onSeatAssigned", "onSeatStatus", "onReactions", "comments",
 ];
 
 export const WHICH_ISSUES_WARNING = "Status changes and “all comments” need at least one box ticked under “Which issues”.";
@@ -46,6 +48,8 @@ export function summaryLine(view: IssueNotificationView): { text: string; warn?:
   if (!view.slack.on) return withWarn("Nothing is sent: Slack is switched off.");
 
   const anyIssue = [
+    view.onSeatAssigned && "an issue is assigned to a seat you own",
+    view.onSeatStatus && "the status changes on an issue assigned to a seat you own",
     view.onAssigned && "an issue is assigned to you",
     view.comments !== "off" && "someone mentions you, on any issue",
     view.onReactions && "someone acks or likes a comment you wrote",

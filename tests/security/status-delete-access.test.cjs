@@ -3,7 +3,7 @@ const { Prisma } = require('@prisma/client');
 const rewrite = load('src/lib/issue-visibility.ts').issueVisibilityExtension(Prisma.dmmf.datamodel.models).query.$allModels.$allOperations;
 const base = 'src/app/api/workspaces/[workspaceId]/projects/[projectSlug]/statuses/[statusId]/';
 function fixture() {
-  const state = { subject: 'actor', mapping: true, legacy: 0, writes: [] };
+  const state = { subject: 'actor', mapping: true, legacy: 0, writes: [], events: [] };
   const workspace = { id: 'workspace', ownerId: 'other', members: [{ userId: 'actor', status: true, user: { email: 'old@weezboo.com' } }] };
   const hidden = { id: 'hidden', ownerId: 'other', members: [] };
   const project = { id: 'project', slug: 'project', workspaceId: workspace.id, workspace };
@@ -23,7 +23,7 @@ function fixture() {
     },
     issue: {
       count: async ({ where }) => state.issues.filter(i => matches(i, where)).length,
-      updateMany: async ({ where, data }) => { const rows = state.issues.filter(i => matches(i, where)); state.writes.push(['move', rows.map(i => i.id)]); for (const i of rows) Object.assign(i, data); return { count: rows.length }; },
+      updateManyAndReturn: async ({ where, data }) => { const rows = state.issues.filter(i => matches(i, where)); state.writes.push(['move', rows.map(i => i.id)]); for (const i of rows) Object.assign(i, data); return rows; },
     },
     $transaction: async fn => { if (state.beforeTx) state.beforeTx(); return fn(prisma); },
   };
@@ -35,7 +35,7 @@ function fixture() {
   const legacy = { getServerSession: async c => { assert.equal(c, config); state.legacy++; return { user: { id: state.subject, email: 'old@weezboo.com' } }; } };
   const globals = { process: env, Buffer, TextDecoder, URL, console: { error() {}, log() {} } };
   const adapter = load('src/lib/request-session.ts', { 'server-only': {}, 'next-auth': legacy, '@/lib/prisma': { prisma }, './gateway-identity': load('src/lib/gateway-identity.ts', { 'node:crypto': require('node:crypto') }, globals), 'next/headers': { headers: () => new Headers({ 'x-collab-issuer': Buffer.from(env.env.COLLAB_GATEWAY_ISSUER).toString('base64url'), 'x-collab-subject': Buffer.from('actor').toString('base64url'), 'x-collab-email': Buffer.from('actor@weezboo.com').toString('base64url'), 'x-collab-email-verified': 'true' }) } }, globals);
-  const deps = { '@/lib/prisma': { prisma: visible, issueTrashPrisma: prisma }, '@/lib/request-session': adapter, 'next-auth/next': legacy, '@/lib/auth': { authConfig: config }, '@/lib/slug-resolvers': { resolveWorkspaceSlug: async v => ['space', 'workspace'].includes(v) ? 'workspace' : null }, 'next/server': { NextResponse: Response } };
+  const deps = { '@/lib/notification-issue-events': { tellIssueEvents: events => state.events.push(...events) }, '@/lib/prisma': { prisma: visible, issueTrashPrisma: prisma }, '@/lib/request-session': adapter, 'next-auth/next': legacy, '@/lib/auth': { authConfig: config }, '@/lib/slug-resolvers': { resolveWorkspaceSlug: async v => ['space', 'workspace'].includes(v) ? 'workspace' : null }, 'next/server': { NextResponse: Response } };
   const get = load(base + 'issues-count/route.ts', deps, globals).GET, del = load(base + 'route.ts', deps, globals).DELETE;
   return { state, workspace, hidden, project, source, target, issue, env, invoke: (method, body = {}, params = {}) => (method === 'GET' ? get : del)(new Request('https://example.test', { method, ...(method !== 'GET' ? { body: JSON.stringify(body) } : {}) }), { params: Promise.resolve({ workspaceId: 'space', projectSlug: 'project', statusId: 'source', ...params }) }) };
 }
@@ -65,4 +65,13 @@ test('retained status links block deletion with and without a replacement while 
     f.state.issues[0].deletedAt = null;
     assert.equal((await f.invoke('DELETE', { targetStatusId: 'target' })).status, 200);
   }
+});
+
+test('deleting a status emits a move for each transferred issue with its assignee', async () => {
+  const f = fixture();
+  f.state.issues[0].assigneeId = 'seat';
+  assert.equal((await f.invoke('DELETE', { targetStatusId: 'target' })).status, 200);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.state.events)), [
+    { kind: 'status', issueId: 'first', assigneeId: 'seat', actorId: 'actor', fromStatusId: 'source', toStatusId: 'target' },
+  ]);
 });

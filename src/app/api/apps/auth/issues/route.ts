@@ -21,7 +21,7 @@ import { tokenIssueReadWhere } from '@/lib/issue-finder';
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { emitIssueCreated } from '@/lib/event-bus';
-import { tellIssueEvent } from '@/lib/notification-issue-events';
+import { tellIssueEvent, type IssueEvent } from '@/lib/notification-issue-events';
 import { getWorkspaceTemplates } from '@/lib/issue-template-store';
 import { createRefusal, issueShape } from '@/lib/issue-template-enforcement';
 import { assertAssignable, HandoffError } from '@/lib/issue-assignee';
@@ -283,6 +283,7 @@ export const POST = withAppAuth(
 
       // An agent token over its daily cap of issues for seats still files the issue; it waits unassigned for a person.
       let capped = false;
+      const labelEvents: IssueEvent[] = [];
       const newIssue = await prisma.$transaction(async (tx) => {
         await validateMilestone(tx, { projectId: project.id, workspaceId: context.workspace.id }, issueData.milestoneId);
         if (issueData.labels?.length) await lockSeatHandoffCap(tx, context.user.id);
@@ -406,7 +407,7 @@ export const POST = withAppAuth(
 
         // Counted before the labels are read: a release request the labels ask for is one more issue for a seat.
         if (assigneeId) await recordSeatHandoff(tx, context, assigneeId, created.id);
-        if (issueData.labels?.length) await enqueueLabelHandoff(tx, context.user.id, created, []);
+        if (issueData.labels?.length) await enqueueLabelHandoff(tx, context.user.id, created, [], labelEvents);
 
         // Create IssueAssignee record if issue is assigned to someone
         if (assigneeId) {
@@ -437,6 +438,7 @@ export const POST = withAppAuth(
         return created;
       }, issueData.milestoneId ? { isolationLevel: Prisma.TransactionIsolationLevel.Serializable } : undefined);
 
+      labelEvents.forEach(tellIssueEvent);
       // The write is committed: tell the notifier, without waiting for it.
       if (newIssue.assigneeId) {
         tellIssueEvent({ kind: 'assigned', issueId: newIssue.id, actorId: context.user.id, assigneeId: newIssue.assigneeId });

@@ -80,6 +80,18 @@ test('401, 400 and 403 before anything is read', async () => {
   assert.deepEqual(JSON.parse(JSON.stringify(calls.workspace[0])), { where: { id: 'w', OR: [{ ownerId: 'u' }, { members: { some: { userId: 'u', status: true } } }] }, select: { id: true } });
 });
 
+test('the two seat choices are persisted and read independently', async () => {
+  const { choices } = setup();
+  for (const key of ['onSeatAssigned', 'onSeatStatus']) {
+    assert.equal((await call(choices.PATCH, { [key]: 'yes' })).status, 400);
+    assert.equal((await call(choices.PATCH, { [key]: true })).status, 200);
+  }
+  await call(choices.PATCH, { onSeatAssigned: false });
+  const { body } = await call(choices.GET);
+  assert.equal(body.onSeatAssigned, false);
+  assert.equal(body.onSeatStatus, true);
+});
+
 test('GET, PATCH, PUT, DELETE and POST answer as the rules say', async () => {
   const { choices, slackRoute, rows } = setup({ results: ['failed'] });
   let answer = await call(choices.GET);

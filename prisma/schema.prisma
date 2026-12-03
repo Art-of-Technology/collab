@@ -3308,6 +3308,8 @@ model IssueNotificationSetting {
   mineFollowed  Boolean   @default(false)
   onStatus      Boolean   @default(false)
   onAssigned    Boolean   @default(false)
+  onSeatAssigned Boolean  @default(false)
+  onSeatStatus   Boolean  @default(false)
   onReactions   Boolean   @default(false)
   comments      String    @default("off") // off | mentions | all
   createdAt     DateTime  @default(now())

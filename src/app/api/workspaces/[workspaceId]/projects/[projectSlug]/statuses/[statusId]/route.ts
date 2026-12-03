@@ -1,3 +1,4 @@
+import { tellIssueEvents } from '@/lib/notification-issue-events';
 import { ForgeProjectWriteError, assertLegacyProjectWriteAllowed } from '@/lib/forge/legacy-write-guard';
 import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession } from '@/lib/request-session';
@@ -112,29 +113,31 @@ export async function DELETE(
       const movable = await tx.issue.count({ where: movableWhere });
       if (attached !== movable || (attached > 0 && !targetStatusId)) return null;
 
-      let movedIssuesCount = 0;
-      if (targetStatusId) {
-        const moved = await tx.issue.updateMany({ where: movableWhere, data: { statusId: targetStatusId } });
-        movedIssuesCount = moved.count;
-      }
+      const movedIssues = targetStatusId ? await tx.issue.updateManyAndReturn({
+        where: movableWhere, data: { statusId: targetStatusId }, select: { id: true, assigneeId: true },
+      }) : [];
       const deletedStatus = await tx.projectStatus.delete({
         where: {
           id: statusId, projectId: project.id, isDefault: false,
           project: issueAccessWhere(userId), issues: { none: {} }
         }
       });
-      return { deletedStatus, movedIssuesCount };
+      return { deletedStatus, movedIssues };
     });
 
     if (!result) {
       return NextResponse.json({ error: 'Status changed or has issues that cannot be moved; reload and choose a valid target' }, { status: 409 });
     }
 
-    return NextResponse.json({ 
+    tellIssueEvents(result.movedIssues.map(issue => ({
+      kind: 'status', issueId: issue.id, actorId: userId, assigneeId: issue.assigneeId,
+      fromStatusId: statusId, toStatusId: targetStatusId ?? null,
+    })));
+    return NextResponse.json({
       success: true, 
       message: `Status deleted${targetStatusId ? ` and issues moved to target status` : ''}`,
       deletedStatus: result.deletedStatus,
-      movedIssuesCount: result.movedIssuesCount
+      movedIssuesCount: result.movedIssues.length
     });
 
   } catch (error) {

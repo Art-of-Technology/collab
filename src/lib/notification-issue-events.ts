@@ -7,16 +7,17 @@ import { sendCapped, slackEscape } from '@/lib/notification-slack';
 import { markSlackResult } from '@/lib/notification-settings';
 
 export type IssueEvent =
-  | { kind: 'status'; issueId: string; actorId: string; fromStatusId: string | null; toStatusId: string | null }
+  | { kind: 'status'; assigneeId: string | null; issueId: string; actorId: string; fromStatusId: string | null; toStatusId: string | null }
   | { kind: 'assigned'; issueId: string; actorId: string; assigneeId: string }
   | { kind: 'comment'; issueId: string; actorId: string; commentId: string; text: string }
   | { kind: 'described'; issueId: string; actorId: string; mentionedIds: string[] }
   | { kind: 'like'; issueId: string; actorId: string; commentAuthorId: string }
   | { kind: 'ack'; issueId: string; actorId: string; commentAuthorIds: string[] };
-export type IssueFacts = { key: string; title: string; url: string | null; assigneeId: string | null; reporterId: string | null;
+type OwnedSeat = { name: string; ownerId: string | null };
+export type IssueFacts = { seat: OwnedSeat | null; key: string; title: string; url: string | null; assigneeId: string | null; reporterId: string | null;
   followerIds: string[]; actorName: string; fromStatus: string | null; toStatus: string | null };
 export type SettingRow = { userId: string; mineAssigned: boolean; mineReported: boolean; mineFollowed: boolean;
-  onStatus: boolean; onAssigned: boolean; onReactions: boolean; comments: string };
+  onSeatAssigned: boolean; onSeatStatus: boolean; onStatus: boolean; onAssigned: boolean; onReactions: boolean; comments: string };
 
 const EXCERPT_LIMIT = 200;
 /** Only this much of a comment is read for its excerpt, so a huge comment cannot hold the event loop. */
@@ -94,16 +95,17 @@ function mentionedIdsOf(event: IssueEvent): string[] {
 }
 
 /** Everyone `messagesFor` could consider for an event, without the actor. */
-function candidateIds(event: IssueEvent, facts: Pick<IssueFacts, 'assigneeId' | 'reporterId' | 'followerIds'>): string[] {
+function candidateIds(event: IssueEvent, facts: IssueFacts): string[] {
   const ids: string[] = [];
   switch (event.kind) {
-    case 'status': ids.push(...roleIds(facts as IssueFacts)); break;
+    case 'status': ids.push(...roleIds(facts)); break;
     case 'assigned': ids.push(event.assigneeId); break;
-    case 'comment': ids.push(...mentionedIdsOf(event), ...roleIds(facts as IssueFacts)); break;
+    case 'comment': ids.push(...mentionedIdsOf(event), ...roleIds(facts)); break;
     case 'described': ids.push(...event.mentionedIds); break;
     case 'like': ids.push(event.commentAuthorId); break;
     case 'ack': ids.push(...event.commentAuthorIds); break;
   }
+  if ((event.kind === 'assigned' || event.kind === 'status') && facts.seat?.ownerId) ids.push(facts.seat.ownerId);
   return [...new Set(ids.filter(id => id && id !== event.actorId))];
 }
 
@@ -126,11 +128,20 @@ export function messagesFor(event: IssueEvent, facts: IssueFacts, settings: Sett
 
   switch (event.kind) {
     case 'status': {
-      if (!facts.toStatus) return [];
+      const seat = facts.seat;
+      if (!facts.toStatus) {
+        if (event.toStatusId === null && seat?.ownerId && byId.get(seat.ownerId)?.onSeatStatus) {
+          tell(seat.ownerId, `*${A}* cleared the status of ${link} “${T}” (your seat ${slackEscape(oneLine(seat.name))})`);
+        }
+        break;
+      }
       const to = slackEscape(oneLine(facts.toStatus));
       const text = facts.fromStatus
         ? `*${A}* moved ${link} “${T}” from ${slackEscape(oneLine(facts.fromStatus))} to ${to}`
         : `*${A}* moved ${link} “${T}” to ${to}`;
+      if (seat?.ownerId && byId.get(seat.ownerId)?.onSeatStatus) {
+        tell(seat.ownerId, `${text} (your seat ${slackEscape(oneLine(seat.name))})`);
+      }
       for (const id of roleIds(facts)) {
         const row = byId.get(id);
         if (row?.onStatus && hasRoleBox(row, facts)) tell(id, text);
@@ -138,6 +149,10 @@ export function messagesFor(event: IssueEvent, facts: IssueFacts, settings: Sett
       break;
     }
     case 'assigned': {
+      const seat = facts.seat;
+      if (seat?.ownerId && byId.get(seat.ownerId)?.onSeatAssigned) {
+        tell(seat.ownerId, `*${A}* assigned ${link} “${T}” to your seat ${slackEscape(oneLine(seat.name))}`);
+      }
       const row = byId.get(event.assigneeId);
       if (row?.onAssigned) tell(event.assigneeId, `*${A}* assigned ${link} “${T}” to you`);
       break;
@@ -224,7 +239,14 @@ async function deliver(event: IssueEvent) {
     ? await prisma.issueFollower.findMany({ where: { issueId: issue.id }, select: { userId: true } })
     : [];
 
+  // Use the assignee at the time of the change, even if another assignment committed meanwhile.
+  const seatUserId = (event.kind === 'assigned' || event.kind === 'status') && event.assigneeId;
+  const seat = seatUserId ? await prisma.agentSeat.findUnique({
+    where: { userId: seatUserId, workspaceId: issue.workspaceId, retiredAt: null },
+    select: { name: true, ownerId: true },
+  }) : null;
   const facts: IssueFacts = {
+    seat,
     key: issue.issueKey ?? issue.id,
     title: issue.title,
     url: issueUrl(issue.workspace?.slug ?? '', issue.issueKey, issue.id),
@@ -240,7 +262,7 @@ async function deliver(event: IssueEvent) {
 
   const settings = await prisma.issueNotificationSetting.findMany({
     where: { workspaceId: issue.workspaceId, userId: { in: ids }, slackOn: true, slackUrlEnc: { not: null }, user: PERSON },
-    select: { userId: true, slackUrlEnc: true, mineAssigned: true, mineReported: true, mineFollowed: true, onStatus: true, onAssigned: true, onReactions: true, comments: true, slackFailedAt: true },
+    select: { userId: true, slackUrlEnc: true, mineAssigned: true, mineReported: true, mineFollowed: true, onStatus: true, onAssigned: true, onSeatAssigned: true, onSeatStatus: true, onReactions: true, comments: true, slackFailedAt: true },
   });
   const rowOf = new Map(settings.map(row => [row.userId, row]));
 
@@ -266,21 +288,25 @@ async function deliver(event: IssueEvent) {
 
 const pending = new Set<Promise<void>>();
 
-/** Starts the Slack delivery for an event and returns at once; never throws, never awaited by callers. */
-export function tellIssueEvent(event: IssueEvent): void {
+async function deliverSafely(event: IssueEvent): Promise<void> {
   try {
-    const run = (async () => {
-      try {
-        await deliver(event);
-      } catch (error) {
-        console.error(`[issue-notify] delivering a ${event?.kind} event failed: ${describe(error)}`);
-      }
-    })().catch(() => {});
-    pending.add(run);
-    void run.finally(() => pending.delete(run));
-  } catch {
-    // Starting the delivery cannot fail a caller.
+    await deliver(event);
+  } catch (error) {
+    console.error(`[issue-notify] delivering a ${event?.kind} event failed: ${describe(error)}`);
   }
+}
+
+/** A bulk board change can move many issues. Deliver its events sequentially in the background. */
+export function tellIssueEvents(events: IssueEvent[]): void {
+  const run = (async () => {
+    for (const event of events) await deliverSafely(event);
+  })();
+  pending.add(run);
+  void run.finally(() => pending.delete(run));
+}
+
+export function tellIssueEvent(event: IssueEvent): void {
+  tellIssueEvents([event]);
 }
 
 /** Resolves when every delivery started so far has ended; for tests. */

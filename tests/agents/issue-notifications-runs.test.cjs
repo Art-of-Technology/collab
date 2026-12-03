@@ -136,6 +136,16 @@ test('Slack messages for a run start and a reply to a stopped run, from real row
     assert.equal((await raw.issue.findUnique({ where: { id: target.id }, select: { statusId: true } })).statusId, `${A}-in_progress`);
   });
 
+  await t.test('starting a run reaches the seat owner with only seat status alerts enabled', async () => {
+    await choose({ mineReported: false, onSeatStatus: true });
+    const target = await issue(owner);
+    sent.length = 0;
+    const [status, reply] = await checkout(target);
+    assert.equal(status, 200, JSON.stringify(reply));
+    await quiet();
+    assert.deepEqual(sent, [{ url: HOOK, text: `*${seatName}* moved ${link(target)} from To Do to In Progress (your seat dev-a)` }]);
+  });
+
   await t.test("a reply to a stopped run reaches the reporter who has 'all comments'", async () => {
     // The issue's assignee is the seat whose run stopped, and a seat is never told: the person told is the reporter.
     await choose({ mineReported: true, comments: 'all' }, owner);

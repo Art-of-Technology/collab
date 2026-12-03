@@ -1,7 +1,7 @@
 {
   "format": "collab-empty-bootstrap-v1",
   "prismaVersion": "6.19.3",
-  "schemaSha256": "1999d523ae7d11826d56d10d7c0465894cbe6fd7ce26619e21db0895813353c5",
+  "schemaSha256": "bd40d6633ca63c0193cfd2545818bbe72ed66db368cf97607154f29954e930b7",
   "migrations": [
     {
       "name": "20250101000000_remove_task_relations_foreign_key",
@@ -178,6 +178,10 @@
     {
       "name": "20261127000100_issue_notification_settings",
       "sha256": "3316e763a854cdea1b9ef090eee51cafda1cfac497fc4d39802f27d2065d9481"
+    },
+    {
+      "name": "20261203000100_owned_seat_notifications",
+      "sha256": "a97f99b1ac362d0efce82f8f0de226255edcb4cb261cd5b9a97c8ba6dc7af65c"
     }
   ],
   "unmodeledCatalog": {

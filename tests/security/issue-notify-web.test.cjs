@@ -116,7 +116,7 @@ test('a status change tells status once, with both status ids', async () => {
   web.reset();
   const response = await web.put({ statusId: 'progress-id' });
   assert.equal(response.status, 200, JSON.stringify(response.body));
-  assert.deepEqual(web.told.events, [{ kind: 'status', issueId: 'issue', actorId: 'alice', fromStatusId: 'todo-id', toStatusId: 'progress-id' }]);
+  assert.deepEqual(web.told.events, [{ kind: 'status', issueId: 'issue', actorId: 'alice', assigneeId: null, fromStatusId: 'todo-id', toStatusId: 'progress-id' }]);
 });
 
 test('saving without a status change tells nothing', async () => {

@@ -15,6 +15,8 @@ export type IssueNotificationChoices = {
   mineFollowed: boolean;
   onStatus: boolean;
   onAssigned: boolean;
+  onSeatAssigned: boolean;
+  onSeatStatus: boolean;
   onReactions: boolean;
   comments: CommentsChoice;
 };
@@ -25,15 +27,15 @@ export type IssueNotificationView = IssueNotificationChoices & {
 
 export const NO_CHOICES: IssueNotificationChoices = Object.freeze({
   mineAssigned: false, mineReported: false, mineFollowed: false,
-  onStatus: false, onAssigned: false, onReactions: false, comments: 'off',
+  onStatus: false, onAssigned: false, onSeatAssigned: false, onSeatStatus: false, onReactions: false, comments: 'off',
 }) as IssueNotificationChoices;
 
 export const STARTING_SET: IssueNotificationChoices = Object.freeze({
   mineAssigned: true, mineReported: true, mineFollowed: true,
-  onStatus: true, onAssigned: true, onReactions: true, comments: 'mentions',
+  onStatus: true, onAssigned: true, onSeatAssigned: false, onSeatStatus: false, onReactions: true, comments: 'mentions',
 }) as IssueNotificationChoices;
 
-const BOOLEAN_KEYS = ['mineAssigned', 'mineReported', 'mineFollowed', 'onStatus', 'onAssigned', 'onReactions'] as const;
+const BOOLEAN_KEYS = ['mineAssigned', 'mineReported', 'mineFollowed', 'onStatus', 'onAssigned', 'onSeatAssigned', 'onSeatStatus', 'onReactions'] as const;
 const COMMENTS_CHOICES: readonly string[] = ['off', 'mentions', 'all'];
 // Shown when an address is stored but cannot be decrypted (for example after a key change).
 const UNREADABLE_MASK = 'https://hooks.slack.com/services/••••••';
@@ -49,6 +51,8 @@ type Row = {
   mineFollowed: boolean;
   onStatus: boolean;
   onAssigned: boolean;
+  onSeatAssigned: boolean;
+  onSeatStatus: boolean;
   onReactions: boolean;
   comments: string;
 };
@@ -82,6 +86,8 @@ async function view(row: Row | null): Promise<IssueNotificationView> {
     mineFollowed: row.mineFollowed,
     onStatus: row.onStatus,
     onAssigned: row.onAssigned,
+    onSeatAssigned: row.onSeatAssigned,
+    onSeatStatus: row.onSeatStatus,
     onReactions: row.onReactions,
     comments,
     slack: {
@@ -105,7 +111,7 @@ export async function readSettings(userId: string, workspaceId: string): Promise
   return view(await findRow(userId, workspaceId));
 }
 
-/** Checks a patch of choices: only the seven keys, each of its own type. */
+/** Checks a patch of choices: only known keys, each of its own type. */
 export function parseChoices(patch: unknown): Partial<IssueNotificationChoices> | null {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return null;
   const out: Partial<IssueNotificationChoices> = {};

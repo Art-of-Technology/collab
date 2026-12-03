@@ -12,7 +12,7 @@ import { publishEvent } from '@/lib/redis';
 import { extractMentionUserIds } from "@/utils/mentions";
 import { NotificationService, NotificationType } from "@/lib/notification-service";
 import { emitIssueCreated } from "@/lib/event-bus";
-import { tellIssueEvent } from "@/lib/notification-issue-events";
+import { tellIssueEvent, type IssueEvent } from "@/lib/notification-issue-events";
 import { buildIssueRelations, RelationMap } from "@/utils/issueRelations";
 import { assertAssignable, HandoffError } from "@/lib/issue-assignee";
 import { issueAccessWhere, issueReadAccessWhere } from "@/lib/issue-finder";
@@ -475,6 +475,7 @@ export async function POST(request: NextRequest) {
     await assertLegacyProjectWriteAllowed(project.id);
     if (parentId) await assertLegacyIssueWriteAllowed(parentId);
 
+    const labelEvents: IssueEvent[] = [];
     const created = await prisma.$transaction(async (tx) => {
       const issueKey = await allocateIssueKey(tx, projectId);
 
@@ -548,7 +549,7 @@ export async function POST(request: NextRequest) {
         },
       });
 
-      if (labels.length) await enqueueLabelHandoff(tx, session.user.id, newIssue, []);
+      if (labels.length) await enqueueLabelHandoff(tx, session.user.id, newIssue, [], labelEvents);
 
       // Create IssueAssignee record if issue is assigned to someone
       if (assigneeId) {
@@ -579,6 +580,7 @@ export async function POST(request: NextRequest) {
       return newIssue;
     });
 
+    labelEvents.forEach(tellIssueEvent);
     // The write is committed: tell the notifier, without waiting for it.
     if (created.assigneeId) {
       tellIssueEvent({ kind: 'assigned', issueId: created.id, actorId: session.user.id, assigneeId: created.assigneeId });
