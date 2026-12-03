@@ -288,21 +288,25 @@ async function deliver(event: IssueEvent) {
 
 const pending = new Set<Promise<void>>();
 
-/** Starts the Slack delivery for an event and returns at once; never throws, never awaited by callers. */
-export function tellIssueEvent(event: IssueEvent): void {
+async function deliverSafely(event: IssueEvent): Promise<void> {
   try {
-    const run = (async () => {
-      try {
-        await deliver(event);
-      } catch (error) {
-        console.error(`[issue-notify] delivering a ${event?.kind} event failed: ${describe(error)}`);
-      }
-    })().catch(() => {});
-    pending.add(run);
-    void run.finally(() => pending.delete(run));
-  } catch {
-    // Starting the delivery cannot fail a caller.
+    await deliver(event);
+  } catch (error) {
+    console.error(`[issue-notify] delivering a ${event?.kind} event failed: ${describe(error)}`);
   }
+}
+
+/** A bulk board change can move many issues. Deliver its events sequentially in the background. */
+export function tellIssueEvents(events: IssueEvent[]): void {
+  const run = (async () => {
+    for (const event of events) await deliverSafely(event);
+  })();
+  pending.add(run);
+  void run.finally(() => pending.delete(run));
+}
+
+export function tellIssueEvent(event: IssueEvent): void {
+  tellIssueEvents([event]);
 }
 
 /** Resolves when every delivery started so far has ended; for tests. */

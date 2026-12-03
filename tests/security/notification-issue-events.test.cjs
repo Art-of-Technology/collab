@@ -336,3 +336,20 @@ test("the loader's stub: a module that imports the events library loads through 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a bulk status move waits for each issue and continues after a failed delivery', async () => {
+  const seen = [];
+  const first = Promise.withResolvers();
+  const prisma = { issue: { async findUnique({ where }) {
+    seen.push(where.id);
+    if (where.id === 'first') await first.promise;
+    if (where.id === 'second') throw new Error('db error');
+    return null;
+  } } };
+  const events = lib({ prisma });
+  events.tellIssueEvents(['first', 'second', 'third'].map(issueId => ({ ...statusEvent, issueId })));
+  assert.deepEqual(seen, ['first']);
+  first.resolve();
+  await events.issueEventsSettled();
+  assert.deepEqual(seen, ['first', 'second', 'third']);
+});

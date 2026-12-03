@@ -1,4 +1,4 @@
-import { tellIssueEvent } from '@/lib/notification-issue-events';
+import { tellIssueEvents } from '@/lib/notification-issue-events';
 import { ForgeProjectWriteError, assertLegacyProjectWriteAllowed } from '@/lib/forge/legacy-write-guard';
 import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession } from '@/lib/request-session';
@@ -129,10 +129,10 @@ export async function DELETE(
       return NextResponse.json({ error: 'Status changed or has issues that cannot be moved; reload and choose a valid target' }, { status: 409 });
     }
 
-    for (const issue of result.movedIssues) {
-      tellIssueEvent({ kind: 'status', issueId: issue.id, actorId: userId, assigneeId: issue.assigneeId,
-        fromStatusId: statusId, toStatusId: targetStatusId ?? null });
-    }
+    tellIssueEvents(result.movedIssues.map(issue => ({
+      kind: 'status', issueId: issue.id, actorId: userId, assigneeId: issue.assigneeId,
+      fromStatusId: statusId, toStatusId: targetStatusId ?? null,
+    })));
     return NextResponse.json({
       success: true, 
       message: `Status deleted${targetStatusId ? ` and issues moved to target status` : ''}`,
