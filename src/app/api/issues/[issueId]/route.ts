@@ -91,7 +91,7 @@ export async function PUT(
     const { issue: updatedIssue, oldIssue, assigneeChanged, updateData } = result;
     // The write is committed: tell the notifier, without waiting for it.
     if (oldIssue.statusId !== updatedIssue.statusId) {
-      tellIssueEvent({ kind: 'status', issueId: updatedIssue.id, actorId: currentUser.id,
+      tellIssueEvent({ kind: 'status', assigneeId: updatedIssue.assigneeId, issueId: updatedIssue.id, actorId: currentUser.id,
         fromStatusId: oldIssue.statusId ?? null, toStatusId: updatedIssue.statusId ?? null });
     }
     if (assigneeChanged && updatedIssue.assigneeId) {

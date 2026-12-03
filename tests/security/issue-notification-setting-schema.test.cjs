@@ -9,7 +9,7 @@ const block = (schema.match(/^model IssueNotificationSetting \{[\s\S]*?^\}/m) ||
 
 test('every choice is off by default', () => {
   assert.ok(block, 'the model is in the schema');
-  for (const field of ['slackOn', 'slackEverOn', 'mineAssigned', 'mineReported', 'mineFollowed', 'onStatus', 'onAssigned', 'onReactions']) {
+  for (const field of ['slackOn', 'slackEverOn', 'mineAssigned', 'mineReported', 'mineFollowed', 'onStatus', 'onAssigned', 'onSeatAssigned', 'onSeatStatus', 'onReactions']) {
     assert.match(block, new RegExp(`^\\s+${field}\\s+Boolean\\s+@default\\(false\\)`, 'm'), `${field} is off by default`);
   }
   assert.match(block, /^\s+comments\s+String\s+@default\("off"\)/m);

@@ -46,6 +46,8 @@ The settings are kept per workspace. Under the choices, one sentence says in wor
 | --- | --- |
 | The status changes | A line when the status of one of the issues you ticked changes |
 | An issue is assigned to me | A line when an issue is assigned to you, also when it is created with you as assignee |
+| An issue is assigned to a seat I own | A line when someone assigns an issue to your seat, including at creation |
+| The status changes on an issue assigned to a seat I own | A line when that issue moves to a new status, including during an agent run |
 | Comments: Off | No comment lines |
 | Comments: Only comments that mention me | A line when a comment or an issue description mentions you, on any issue |
 | Comments: All comments | The same, and a line for every new comment or reply on the issues you ticked |

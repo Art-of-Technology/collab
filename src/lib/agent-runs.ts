@@ -462,7 +462,7 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app'>, in
     // Committed: people who follow the issue in Slack are told. Not waited for, and nothing of it reaches the run.
     const move = moved as { fromStatusId: string | null; toStatusId: string } | null;
     if (move) {
-      try { tellIssueEvent({ kind: 'status', issueId: found.id, actorId: me, ...move }); } catch { /* the notifier never fails a run */ }
+      try { tellIssueEvent({ kind: 'status', assigneeId: me, issueId: found.id, actorId: me, ...move }); } catch { /* the notifier never fails a run */ }
     }
     return started;
   } catch (error) {
@@ -772,7 +772,7 @@ async function finish(context: Caller, run: { id: string; issueId: string; seatI
   if (!result) throw fenced();
   // Committed: one status event for each issue the finish moved. Not waited for, and nothing of it reaches the run.
   for (const move of result.moves) {
-    try { tellIssueEvent({ kind: 'status', actorId: me, ...move }); } catch { /* the notifier never fails a run */ }
+    try { tellIssueEvent({ kind: 'status', assigneeId: me, actorId: me, ...move }); } catch { /* the notifier never fails a run */ }
   }
   // Started once the finish is committed and the issues are no longer held, and not waited for: the reply to the seat does not
   // take as long as the mail provider does. It catches and logs its own failures, so nothing of it reaches the caller.

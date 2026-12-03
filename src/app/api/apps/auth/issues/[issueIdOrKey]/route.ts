@@ -17,7 +17,7 @@ import { withAppAuth, AppAuthContext } from '@/lib/apps/auth-middleware';
 import { tokenIssueReadWhere } from '@/lib/issue-finder';
 import { z } from 'zod';
 import { emitIssueUpdated } from '@/lib/event-bus';
-import { tellIssueEvent } from '@/lib/notification-issue-events';
+import { tellIssueEvent, type IssueEvent } from '@/lib/notification-issue-events';
 import { TEMPLATE_FIELDS } from '@/lib/issue-templates';
 import { getWorkspaceTemplates } from '@/lib/issue-template-store';
 import { ISSUE_SHAPE_SELECT, TemplateRefused, issueShape, updateRefusal } from '@/lib/issue-template-enforcement';
@@ -365,6 +365,7 @@ export const PATCH = withAppAuth(
 
       // Update issue
       let placedByLead = false;
+      const labelEvents: IssueEvent[] = [];
       const updatedIssue = await prisma.$transaction(async tx => {
         if (updateData.milestoneId || updateData.type || updateData.startDate !== undefined || updateData.dueDate !== undefined) {
           const current = await tx.issue.findUniqueOrThrow({
@@ -463,7 +464,7 @@ export const PATCH = withAppAuth(
           context.user.id), id: { not: existingIssue.id } } }) >= LEAD_CAP) {
           throw new HandoffError('lead_cap', `${leadTarget.name} already has ${LEAD_CAP} open issues from ${leadTarget.projectId === null ? 'the leads' : 'the lead'}; one of them has to be done first`, 429);
         }
-        if (before) await enqueueLabelHandoff(tx, context.user.id, changed, before.labels.map(label => label.id));
+        if (before) await enqueueLabelHandoff(tx, context.user.id, changed, before.labels.map(label => label.id), labelEvents);
         if (updateData.assigneeId && updateData.assigneeId !== currentAssignee?.assigneeId) {
           const assignee = { role: 'ASSIGNEE', status: 'APPROVED', approvedAt: new Date(), approvedBy: context.user.id } as const;
           await tx.issueAssignee.upsert({
@@ -474,9 +475,10 @@ export const PATCH = withAppAuth(
         return changed;
       }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
+      labelEvents.forEach(tellIssueEvent);
       // The write is committed: tell the notifier, without waiting for it.
       if (existingIssue.statusId !== updatedIssue.statusId) {
-        tellIssueEvent({ kind: 'status', issueId: existingIssue.id, actorId: context.user.id,
+        tellIssueEvent({ kind: 'status', assigneeId: updatedIssue.assigneeId, issueId: existingIssue.id, actorId: context.user.id,
           fromStatusId: existingIssue.statusId ?? null, toStatusId: updatedIssue.statusId ?? null });
       }
       if (updatedIssue.assigneeId && updatedIssue.assigneeId !== existingIssue.assigneeId) {

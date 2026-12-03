@@ -327,6 +327,8 @@ export function IssueNotificationSettings() {
         <CardContent className="pt-0 space-y-3">
           {box("onStatus", "issue-notifications-on-status", "The status changes", "For example: moved from In Progress to In Review.")}
           {box("onAssigned", "issue-notifications-on-assigned", "An issue is assigned to me")}
+          {box("onSeatAssigned", "issue-notifications-on-seat-assigned", "An issue is assigned to a seat I own")}
+          {box("onSeatStatus", "issue-notifications-on-seat-status", "The status changes on an issue assigned to a seat I own")}
           <div className="space-y-2">
             <p id="issue-notifications-comments-label" className="text-sm">Comments</p>
             <RadioGroup

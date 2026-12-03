@@ -18,7 +18,7 @@ function store({ failUpdate } = {}) {
   const writes = [];
   const id = where => `${where.userId_workspaceId.userId}|${where.userId_workspaceId.workspaceId}`;
   const defaults = { slackUrlEnc: null, slackOn: false, slackEverOn: false, slackOffAt: null, slackFailedAt: null,
-    mineAssigned: false, mineReported: false, mineFollowed: false, onStatus: false, onAssigned: false, onReactions: false, comments: 'off' };
+    mineAssigned: false, mineReported: false, mineFollowed: false, onStatus: false, onAssigned: false, onSeatAssigned: false, onSeatStatus: false, onReactions: false, comments: 'off' };
   const table = {
     findUnique: async ({ where }) => (rows.has(id(where)) ? { ...rows.get(id(where)) } : null),
     upsert: async ({ where, create, update }) => {
@@ -55,7 +55,7 @@ function setup({ results, failUpdate, encryptThrows } = {}) {
 }
 
 const plain = value => JSON.parse(JSON.stringify(value));
-const OFF_VIEW = { mineAssigned: false, mineReported: false, mineFollowed: false, onStatus: false, onAssigned: false, onReactions: false,
+const OFF_VIEW = { mineAssigned: false, mineReported: false, mineFollowed: false, onStatus: false, onAssigned: false, onSeatAssigned: false, onSeatStatus: false, onReactions: false,
   comments: 'off', slack: { address: null, on: false, offAt: null, failedAt: null } };
 
 test('a person without a row has everything off, and reading writes nothing', async () => {
@@ -63,8 +63,8 @@ test('a person without a row has everything off, and reading writes nothing', as
   assert.deepEqual(plain(await lib.readSettings('u', 'w')), OFF_VIEW);
   assert.equal(db.writes.length, 0);
   assert.equal(db.rows.size, 0);
-  assert.deepEqual(plain(lib.NO_CHOICES), { mineAssigned: false, mineReported: false, mineFollowed: false, onStatus: false, onAssigned: false, onReactions: false, comments: 'off' });
-  assert.deepEqual(plain(lib.STARTING_SET), { mineAssigned: true, mineReported: true, mineFollowed: true, onStatus: true, onAssigned: true, onReactions: true, comments: 'mentions' });
+  assert.deepEqual(plain(lib.NO_CHOICES), { mineAssigned: false, mineReported: false, mineFollowed: false, onStatus: false, onAssigned: false, onSeatAssigned: false, onSeatStatus: false, onReactions: false, comments: 'off' });
+  assert.deepEqual(plain(lib.STARTING_SET), { mineAssigned: true, mineReported: true, mineFollowed: true, onStatus: true, onAssigned: true, onSeatAssigned: false, onSeatStatus: false, onReactions: true, comments: 'mentions' });
 });
 
 test('choices are saved one key at a time; an unknown key, a wrong type and a wrong word are refused and change nothing', async () => {
@@ -125,7 +125,7 @@ test('first switch-on with nothing ticked ticks the starting set', async () => {
   assert.equal(on.slack.offAt, null);
   assert.deepEqual({ ...plain(on), slack: undefined }, { ...plain(lib.STARTING_SET), slack: undefined });
   assert.equal(db.get().slackEverOn, true);
-  await lib.updateChoices('u', 'w', { onReactions: false, comments: 'off' });
+  await lib.updateChoices('u', 'w', { onSeatAssigned: false, onSeatStatus: false, onReactions: false, comments: 'off' });
   const off = await lib.setSlackOn('u', 'w', false);
   assert.equal(off.slack.on, false);
   assert.deepEqual(plain(db.writes.at(-1)), ['upsert', { slackOn: false }]);

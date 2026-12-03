@@ -1,3 +1,4 @@
+import { tellIssueEvent, type IssueEvent } from '@/lib/notification-issue-events';
 import { assertMilestoneHasNoIssues, InvalidMilestone, milestoneDateError, validateMilestone } from '@/lib/issue-milestones';
 import { ForgeProjectWriteError, assertLegacyProjectWriteAllowed } from '@/lib/forge/legacy-write-guard';
 import { z } from 'zod';
@@ -95,6 +96,7 @@ export async function updateIssue(userId: string, issueId: string, input: unknow
       updateData.description = normalizeDescriptionHTML(updateData.description);
     }
 
+    const labelEvents: IssueEvent[] = [];
     const result = await prisma.$transaction(async (tx) => {
       const current = await tx.issue.findFirst({
         where: {
@@ -209,7 +211,7 @@ export async function updateIssue(userId: string, issueId: string, input: unknow
         },
         include: getStandardIssueInclude(userId)
       });
-      if (labelIds) await enqueueLabelHandoff(tx, userId, issue, current.labels.map(label => label.id));
+      if (labelIds) await enqueueLabelHandoff(tx, userId, issue, current.labels.map(label => label.id), labelEvents);
       if (unseated) {
         await tx.issueAssignee.deleteMany({ where: { issueId: existingIssue.id, userId: unseated.userId } });
         await tx.issueActivity.create({ data: {
@@ -231,6 +233,7 @@ export async function updateIssue(userId: string, issueId: string, input: unknow
       return { issue };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     if ('error' in result) return { error: result.error, status: result.status };
+    labelEvents.forEach(tellIssueEvent);
     return { issue: result.issue, oldIssue, assigneeChanged, updateData };
 
   } catch (error) {

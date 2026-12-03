@@ -314,3 +314,15 @@ test('the choices are disabled while a choice is being saved', () => shown(view(
   assert.equal(byLabel('All comments').disabled, false);
   assert.equal(slackSwitch().disabled, false);
 }));
+
+for (const [key, label] of [
+  ['onSeatAssigned', 'An issue is assigned to a seat I own'],
+  ['onSeatStatus', 'The status changes on an issue assigned to a seat I own'],
+]) {
+  test(label, () => shown(view({}, { address: MASK }), async () => {
+    answers.update = [{ body: view({ [key]: true }, { address: MASK }) }];
+    await click(byLabel(label));
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['update', { [key]: true }]]);
+    assert.equal(byLabel(label).checked, true);
+  }));
+}

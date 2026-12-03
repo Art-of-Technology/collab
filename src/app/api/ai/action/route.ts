@@ -8,7 +8,7 @@ import { IssueType } from '@prisma/client';
 import { checkUserPermission, Permission } from '@/lib/permissions';
 import { findIssueByIdOrKey } from '@/lib/issue-finder';
 import { updateIssue } from '@/lib/issue-mutation';
-import { tellIssueEvent } from '@/lib/notification-issue-events';
+import { tellIssueEvent, type IssueEvent } from '@/lib/notification-issue-events';
 import { getWorkspaceTemplates } from '@/lib/issue-template-store';
 import { ISSUE_SHAPE_SELECT, createRefusal, issueShape, updateRefusal } from '@/lib/issue-template-enforcement';
 import { enqueueLabelHandoff, InvalidIssueLabels } from '@/lib/agent-label-triggers';
@@ -209,6 +209,7 @@ export async function POST(req: Request) {
         const refusal = enforced && createRefusal(templates, issueShape({ ...params, type: params.type || 'TASK' }));
         if (refusal) return NextResponse.json(refusal, { status: 422 });
 
+        const labelEvents: IssueEvent[] = [];
         const issue = await prisma.$transaction(async (tx) => {
           const issueKey = await allocateIssueKey(tx, project.id);
           const created = await tx.issue.create({
@@ -239,9 +240,10 @@ export async function POST(req: Request) {
               labels: { select: { id: true } },
             },
           });
-          if (params.labels?.length) await enqueueLabelHandoff(tx, currentUser.id, created, []);
+          if (params.labels?.length) await enqueueLabelHandoff(tx, currentUser.id, created, [], labelEvents);
           return created;
         });
+        labelEvents.forEach(tellIssueEvent);
         if (params.assigneeId) tellIssueEvent({ kind: 'assigned', issueId: issue.id, actorId: currentUser.id, assigneeId: params.assigneeId });
 
         return NextResponse.json({
@@ -281,7 +283,7 @@ export async function POST(req: Request) {
         const { id, title, issueKey, status, priority } = result.issue;
         // Told once the update is written; never waited for, and it never fails the action.
         if (result.oldIssue && result.oldIssue.statusId !== result.issue.statusId) {
-          tellIssueEvent({ kind: 'status', issueId: id, actorId: currentUser.id, fromStatusId: result.oldIssue.statusId, toStatusId: result.issue.statusId });
+          tellIssueEvent({ kind: 'status', assigneeId: result.issue.assigneeId, issueId: id, actorId: currentUser.id, fromStatusId: result.oldIssue.statusId, toStatusId: result.issue.statusId });
         }
         if (result.assigneeChanged && result.issue.assigneeId) {
           tellIssueEvent({ kind: 'assigned', issueId: id, actorId: currentUser.id, assigneeId: result.issue.assigneeId });

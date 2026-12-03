@@ -1,3 +1,4 @@
+import { tellIssueEvent, type IssueEvent } from '@/lib/notification-issue-events';
 import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
@@ -63,7 +64,8 @@ export async function agentModeState(db: DB, projectId: string) {
  */
 export async function setAgentMode(input: { workspaceId: string; projectId: string; actorId: string } & z.infer<typeof agentModeSchema>) {
   const { workspaceId, projectId, actorId } = input;
-  return prisma.$transaction(async tx => {
+  const assignments: IssueEvent[] = [];
+  const state = await prisma.$transaction(async tx => {
     // The lock that creating and retiring a seat take, so two switches, or a switch and a seat change, go one at a time.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`agent-seat:${projectId}`}))`;
     const project = await tx.project.findFirst({ where: { id: projectId, workspaceId }, select: { agentMode: true, membersMayAddSeats: true } });
@@ -104,6 +106,7 @@ export async function setAgentMode(input: { workspaceId: string; projectId: stri
         await assertAssignable(tx, { workspaceId, projectId, agentRequestRole: null }, carryTo.userId);
         const now = new Date();
         await tx.issue.update({ where: { id: issueId }, data: { assigneeId: carryTo.userId } });
+        if (claim.assigneeId !== carryTo.userId) assignments.push({ kind: 'assigned', issueId, actorId, assigneeId: carryTo.userId });
         await tx.issueAssignee.deleteMany({ where: { issueId, role: 'ASSIGNEE', userId: { not: carryTo.userId } } });
         await tx.issueAssignee.upsert({ where: { issueId_userId: { issueId, userId: carryTo.userId } },
           create: { issueId, userId: carryTo.userId, role: 'ASSIGNEE', status: 'APPROVED', assignedAt: now, approvedAt: now, approvedBy: actorId },
@@ -115,4 +118,6 @@ export async function setAgentMode(input: { workspaceId: string; projectId: stri
     }
     return agentModeState(tx, projectId);
   });
+  assignments.forEach(tellIssueEvent);
+  return state;
 }
