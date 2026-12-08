@@ -7,7 +7,8 @@ import { postWorkspaceAccessWhere } from '@/lib/post-access';
 import { readGitHubOAuthState, GITHUB_OAUTH_COOKIE, GITHUB_OAUTH_COOKIE_OPTIONS } from '@/lib/github/oauth-state';
 
 export async function GET(request: NextRequest) {
-  const redirectUrl = new URL('/projects', GITHUB_OAUTH_CONFIG.redirectUri);
+  // No project page is known here; the home page sends the user to their workspace ("/projects" does not exist).
+  const redirectUrl = new URL('/', GITHUB_OAUTH_CONFIG.redirectUri);
   const finish = () => {
     const response = NextResponse.redirect(redirectUrl);
     response.headers.set('Cache-Control', 'no-store');

@@ -78,7 +78,7 @@ test('project active member succeeds while revoked and foreign actors cannot iss
 });
 test('personal issuer and explicit local development cookie retain matching callback behavior', async () => {
   const f = fixture({ environment: 'development' }); const r = await f.issue(); const [name, cookie, opts] = r.cookies.values[0]; assert.equal(name, 'collab-github-oauth'); assert.equal(opts.secure, false); assert.equal(opts.httpOnly, true);
-  const done = await f.callback('code=ok&state=' + r.body.state, cookie); assert.equal(new URL(done.url).pathname, '/projects'); assert.equal(new URL(done.url).searchParams.get('github_connected'), 'true'); assert.ok(done.cookies.values.some(([key, value, options]) => key === name && value === '' && options.path === '/' && options.maxAge === 0));
+  const done = await f.callback('code=ok&state=' + r.body.state, cookie); assert.equal(new URL(done.url).pathname, '/'); assert.equal(new URL(done.url).searchParams.get('github_connected'), 'true'); assert.ok(done.cookies.values.some(([key, value, options]) => key === name && value === '' && options.path === '/' && options.maxAge === 0));
 });
 
 test('encryption failures log only fixed messages and preserve safe failure behavior', async () => {
@@ -135,7 +135,7 @@ test('invalid callback state redirects to the public origin without provider eff
   const response = await f.callback('code=unused&state=invalid');
   const url = new URL(response.headers.get('location'));
   assert.equal(url.origin, 'https://collab.example');
-  assert.equal(url.pathname, '/projects');
+  assert.equal(url.pathname, '/');
   assert.equal(url.searchParams.get('github_error'), 'Invalid or expired authorization state');
   assert.equal(response.headers.get('cache-control'), 'no-store');
   denied(f, response);
