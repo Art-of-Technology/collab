@@ -70,6 +70,7 @@ export interface AIContext {
 export interface AIAssistantConfig {
   provider: 'anthropic' | 'openai';
   model?: string;
+  /** Anthropic only: OpenAI's current reasoning models accept only their default temperature. */
   temperature?: number;
   maxTokens?: number;
 }
