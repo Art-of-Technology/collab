@@ -37,13 +37,12 @@ export const POST = withRateLimit(withAppAuth(
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         return NextResponse.json({ error: 'invalid_request', error_description: 'Expected a JSON object with name and contentBase64' }, { status: 400 });
       }
-      // The seat rule again, decided with the write (CLB-961): the issue's row stays locked while the file is stored, so a
-      // person's move either landed first and is refused here, or waits for the attachment. The file goes to the project
-      // the issue is in as locked. Storing it may take longer than a plain write, hence the longer limit.
-      const attached = await prisma.$transaction(async tx => {
-        const locked = (await lockSeatWrite(tx, context, { issueId: issue.id, commentOn: true }))!;
-        return attachToIssue(context.user.id, locked, body as { name?: unknown; contentBase64?: unknown });
-      }, { timeout: 30_000 });
+      // The seat rule again, decided with the write (CLB-961). The file's bytes are stored first, with nothing locked; then
+      // one short transaction locks the issue, checks the seat against it as it is now, and writes the folder and the file
+      // in the project the issue is in as locked. A person's move either landed first and is refused there, or waits for
+      // that transaction; a refusal leaves no row and the bytes are taken back out.
+      const attached = await attachToIssue(context.user.id, issue, body as { name?: unknown; contentBase64?: unknown },
+        async tx => (await lockSeatWrite(tx, context, { issueId: issue.id, commentOn: true }))!);
       return NextResponse.json(attached, { status: 201, headers: { 'Cache-Control': 'private, no-store' } });
     } catch (error) {
       if (error instanceof HandoffError) {

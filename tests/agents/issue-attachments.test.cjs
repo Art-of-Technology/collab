@@ -28,10 +28,12 @@ test('an agent attaches a file to an issue', async t => {
   });
   const { prisma } = db;
 
-  // The bucket: it keeps what it is sent.
+  // The bucket: it keeps what it is sent. A test that sets `slow` holds the next upload until it lets it go.
   const stored = new Map();
+  let slow = null;
   async function bucket(url, { method = 'GET', body } = {}) {
     const key = /^https:\/\/s3\.test\/collab\/(.+)$/.exec(String(url))?.[1];
+    if (method === 'PUT' && slow) { const held = slow; slow = null; held.storing(); await held.until; }
     if (method === 'PUT') { stored.set(key, Buffer.from(body)); return new Response(null, { status: 200 }); }
     if (method === 'DELETE') { stored.delete(key); return new Response(null, { status: 204 }); }
     return stored.has(key) ? new Response(stored.get(key), { status: 200 }) : new Response(null, { status: 404 });
@@ -112,6 +114,32 @@ test('an agent attaches a file to an issue', async t => {
     assert.deepEqual([other.status, other.body.error], [403, 'wrong_project']);
     assert.equal(stored.size, before);
     assert.equal(await prisma.contextFolder.count({ where: { projectId: B } }), 0);
+  });
+
+  await t.test('the issue is not locked while the file is stored, and a move in that time refuses it and leaves nothing behind', async () => {
+    // Storing the bytes may take long: a person's move of the issue goes through meanwhile, and the attachment is then
+    // decided on the issue as it is now. Its bytes are taken back out and no row of it is left.
+    const target = await issue('w', A);
+    const before = stored.size, rows = await prisma.contextFile.count(), folders = await prisma.contextFolder.count();
+    let storing, letGo;
+    const started = new Promise(resolve => { storing = resolve; });
+    slow = { storing, until: new Promise(resolve => { letGo = resolve; }) };
+    const pending = attach(devA, target.id, { name: 'shot.png', contentBase64: b64(PNG) });
+    let move;
+    try {
+      await started;
+      move = prisma.issue.update({ where: { id: target.id }, data: { projectId: B } });
+      const moved = await Promise.race([move.then(() => 'moved'), new Promise(resolve => setTimeout(resolve, 3000, 'waiting'))]);
+      assert.equal(moved, 'moved', "the person's move waits while the seat's file is stored");
+    } finally {
+      letGo();
+      await move;
+    }
+    const late = await pending;
+    assert.deepEqual([late.status, late.body.error], [403, 'wrong_project'], JSON.stringify(late.body));
+    assert.equal(stored.size, before);
+    assert.equal(await prisma.contextFile.count(), rows);
+    assert.equal(await prisma.contextFolder.count(), folders);
   });
 
   await t.test('an issue of another workspace is not found, and a token without both scopes is refused', async () => {

@@ -59,8 +59,11 @@ test('seat write windows', async t => {
     '@/lib/apps/auth-middleware': middleware,
     '@/lib/event-bus': { emitIssueCreated: async () => {}, emitIssueUpdated: async () => {}, emitIssueDeleted: async () => {} },
     '@/lib/redis': { publishEvent: async () => {} },
-    // An attachment is stored by the Context file code, tested on its own: here it is only recorded.
-    '@/lib/issue-attachments': { attachToIssue: async (userId, issue) => { attached.push(issue.id); return { file: { id: 'file' }, markdown: '' }; } },
+    // An attachment is stored by the Context file code, tested on its own: here its transaction runs the route's lock and is recorded.
+    '@/lib/issue-attachments': { attachToIssue: async (userId, issue, input, lock) => {
+      await prisma.$transaction(async tx => attached.push((await lock(tx)).id));
+      return { file: { id: 'file' }, markdown: '' };
+    } },
     '@/lib/agent-context-folders': { agentContextFailure: error => ({ status: 500, body: { error: String(error) } }) },
     '@/lib/rate-limit': { withRateLimit: handler => handler, mediaUploadRateLimit: {} },
   };
