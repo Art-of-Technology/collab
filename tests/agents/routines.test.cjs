@@ -35,10 +35,23 @@ test('routines: save, list, change and switch off, with the template check', asy
     { id: 'seat-wide', workspaceId: 'w', projectId: null, role: 'reviewer', userId: wide, name: 'Wide' },
     { id: 'seat-x', workspaceId: 'x', projectId: 'xp', role: 'developer', userId: strangerSeat, name: 'X dev' }] });
 
+  // The routines library gets a client whose transactions can be held between the seat check and the routine's write:
+  // a test that sets `between` runs it there, while the transaction holds what it locked.
+  let between = null;
+  const hold = async () => { const step = between; between = null; if (step) await step(); };
+  const gatedTx = tx => new Proxy(tx, { get: (target, key) => {
+    const value = target[key];
+    if (key !== 'agentRoutine') return typeof value === 'function' ? value.bind(target) : value;
+    return new Proxy(value, { get: (model, op) => ['create', 'update'].includes(op) ? async args => { await hold(); return model[op](args); }
+      : typeof model[op] === 'function' ? model[op].bind(model) : model[op] });
+  } });
+  const gated = new Proxy(prisma, { get: (target, key) => key === '$transaction' ? (work, options) => target.$transaction(tx => work(gatedTx(tx)), options)
+    : typeof target[key] === 'function' ? target[key].bind(target) : target[key] });
+
   let user = owner;
   const plain = value => JSON.parse(JSON.stringify(value));
   const templates = load('src/lib/issue-templates.ts', { '@/lib/comment-html': load('src/lib/comment-html.ts', { 'isomorphic-dompurify': { default: require('isomorphic-dompurify') }, marked: require('marked') }) });
-  const deps = { zod: require('zod'), 'next/server': { NextResponse: Response }, '@/lib/prisma': { prisma },
+  const deps = { zod: require('zod'), 'next/server': { NextResponse: Response }, '@/lib/prisma': { prisma: gated },
     '@/lib/request-session': { getServerSession: async () => user ? { user: { id: user } } : null }, '@/lib/auth-options': { authOptions: {} },
     '@/lib/permissions': load('src/lib/permissions.ts', { './prisma': { prisma } }),
     '@/lib/slug-resolvers': load('src/lib/slug-resolvers.ts', { '@/lib/prisma': { prisma }, '@/lib/url-utils': load('src/lib/url-utils.ts') }),
@@ -174,6 +187,87 @@ test('routines: save, list, change and switch off, with the template check', asy
     assert.deepEqual(await remove(owner, first.id), [200, { id: first.id }]);
     assert.equal((await remove(owner, first.id))[0], 404);
     assert.deepEqual((await stored()).map(row => row.id), [second.id]);
+  });
+
+  await t.test('a retirement and a save are decided one after the other, and a save that fails leaves nothing', async () => {
+    await prisma.agentSeat.update({ where: { id: 'seat-dev' }, data: { retiredAt: null } });
+    // The routines the earlier steps left stay as they are; this step looks only at the ones it saves.
+    const kept = (await stored()).map(row => row.id);
+    const mine = async () => (await stored()).filter(row => !kept.includes(row.id));
+    // Resolves when a statement of another transaction waits for a row lock: the order is then decided by the database.
+    const lockWaiter = async () => {
+      for (let tries = 0; tries < 200; tries++) {
+        const [{ waiting }] = await prisma.$queryRaw`SELECT count(*)::int AS waiting FROM pg_stat_activity WHERE "wait_event_type" = 'Lock'`;
+        if (waiting) return true;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      return false;
+    };
+    const settled = async promise => { let done = false; promise.finally(() => { done = true; }).catch(() => {}); await new Promise(resolve => setTimeout(resolve, 50)); return done; };
+    /** A retirement of the seat that is under way, holding the seat's row until `end` commits it or rolls it back. */
+    const retiring = seatId => {
+      let started, end;
+      const ready = new Promise(resolve => { started = resolve; });
+      const finished = new Promise(resolve => { end = resolve; });
+      const done = prisma.$transaction(async tx => {
+        await tx.agentSeat.update({ where: { id: seatId }, data: { retiredAt: new Date() } });
+        started();
+        if (await finished === 'rollback') throw new Error('rolled back');
+      }, { timeout: 20_000 }).catch(error => error.message);
+      return { ready, done, commit: () => end('commit'), rollback: () => end('rollback') };
+    };
+
+    // A retirement under way: a save waits for it, and is refused once it commits.
+    let retirement = retiring('seat-dev');
+    await retirement.ready;
+    let saving = save(owner, routine);
+    assert.equal(await lockWaiter(), true, 'the save waits for the retirement');
+    assert.equal(await settled(saving), false);
+    retirement.commit();
+    await retirement.done;
+    assert.deepEqual((await saving).map((part, index) => index ? part.error : part), [422, 'seat_unavailable']);
+    assert.deepEqual(await mine(), []);
+    // One that rolls back leaves the seat as it was, and the save that waited for it goes through.
+    await prisma.agentSeat.update({ where: { id: 'seat-dev' }, data: { retiredAt: null } });
+    retirement = retiring('seat-dev');
+    await retirement.ready;
+    saving = save(owner, routine);
+    assert.equal(await lockWaiter(), true);
+    retirement.rollback();
+    assert.equal(await retirement.done, 'rolled back');
+    const [created, { routine: saved }] = await saving;
+    assert.equal(created, 201);
+
+    // A save under way, past its seat check: a retirement waits for it to be written. A change that switches a routine
+    // on is held the same way.
+    await prisma.agentRoutine.update({ where: { id: saved.id }, data: { enabled: false } });
+    for (const [write, status] of [[() => save(owner, routine), 201], [() => change(owner, saved.id, { enabled: true }), 200]]) {
+      let release, reached;
+      const checked = new Promise(resolve => { reached = resolve; });
+      between = () => { reached(); return new Promise(resolve => { release = resolve; }); };
+      const writing = write();
+      await checked;
+      // A Prisma query runs only once it is awaited or chained: `then` sends it now.
+      const retire = prisma.agentSeat.update({ where: { id: 'seat-dev' }, data: { retiredAt: new Date() } }).then(row => row);
+      assert.equal(await lockWaiter(), true, 'the retirement waits for the save');
+      assert.equal(await settled(retire), false);
+      release();
+      assert.equal((await writing)[0], status);
+      assert.ok((await retire).retiredAt);
+      await prisma.agentSeat.update({ where: { id: 'seat-dev' }, data: { retiredAt: null } });
+    }
+
+    // A save whose write fails after the seat check leaves no routine and no lock: the transaction is rolled back.
+    const before = plain(await mine());
+    between = async () => { throw new Error('write failed'); };
+    await assert.rejects(save(owner, routine), /write failed/);
+    between = async () => { throw new Error('write failed'); };
+    await assert.rejects(change(owner, saved.id, { title: 'Never saved', seatId: 'seat-self' }), /write failed/);
+    assert.deepEqual(plain(await mine()), before);
+    const retired = await prisma.agentSeat.update({ where: { id: 'seat-dev' }, data: { retiredAt: new Date() } });
+    assert.ok(retired.retiredAt);
+    await prisma.agentSeat.update({ where: { id: 'seat-dev' }, data: { retiredAt: null } });
+    await prisma.agentRoutine.deleteMany({ where: { id: { notIn: kept } } });
   });
 
   await t.test('the library lists the routines of a set of projects', async () => {
