@@ -328,7 +328,7 @@ const amount = z.number().finite().nonnegative(), tally = z.number().int().nonne
 const finishSchema = z.object({
   event: z.literal('finish'), generation: text(128), outcome: z.enum(['done', 'in_review', 'blocked']), note: text(16_000),
   status: text(64).optional(), reviewRequest: text(128).optional(), askedUser: text(128).optional(), blockedBy: text(128).optional(),
-  verdict: z.enum(['passed', 'failed']).optional(), reviewed: text(200).optional(),
+  verdict: z.enum(['passed', 'failed', 'approved', 'changes_requested']).optional(), reviewed: text(200).optional(),
   // Checked in `exitFacts`, so a wrong one is refused like a missing heading, with its name.
   pullRequest: z.string().trim().optional(), headCommit: z.string().trim().optional(), nextStep: z.string().trim().optional(),
   // Checked in `askOf`, so a wrong one is refused like a wrong fact, with the place it is wrong in.
@@ -593,6 +593,14 @@ export async function answerRunQuestion(userId: string, issueIdOrKey: string, ru
 }
 
 type Finish = z.infer<typeof finishSchema>;
+/**
+ * CLB-1306: the requests that finish done with a verdict, the words each takes, the entry filing writes on the request
+ * (it names the issue the request is for) and the entry the verdict is written as.
+ */
+const VERDICT_OF: Record<string, { role: string; words: readonly string[]; asked: string; action: string } | undefined> = {
+  review: { role: 'review', words: ['approved', 'changes_requested'], asked: 'REVIEW_REQUESTED', action: 'REVIEW_VERDICT' },
+  security: { role: 'security', words: ['passed', 'failed'], asked: 'SECURITY_REQUESTED', action: 'SECURITY_VERDICT' },
+};
 const PULL_REQUEST = /^[\w.-]{1,100}\/[\w.-]{1,100}#[1-9]\d{0,9}$/, COMMIT = /^[0-9a-f]{40}$/;
 const FACTS = ['pullRequest', 'headCommit', 'nextStep'] as const;
 
@@ -655,8 +663,8 @@ const ISSUE = { id: true, issueKey: true, projectId: true, assigneeId: true, sta
  * `exitFacts` checks, and says what an issue in review or blocked waits for. It is accepted from the session that
  * holds the run (its account and generation) while the run is not lost and the issue is still the caller's. Anything else is fenced and changes
  * neither the run nor the issue; the note of a run that had not finished is kept on the timeline, so the work is
- * not lost. A security request finishes done only with its verdict, passed or failed, and what was reviewed (a commit
- * or a pull request); the verdict is written to the request's timeline and to that of the issue it was filed for.
+ * not lost. Review and security requests finish done with a verdict, pull request and full commit. The verdict is
+ * written to the request's timeline and to that of the issue it was filed for.
  * Returns whether the project had no status to move the issue to.
  */
 async function finish(context: Caller, run: { id: string; issueId: string; seatId: string | null; runner: string; seat: { role: string } | null }, input: Finish) {
@@ -668,7 +676,7 @@ async function finish(context: Caller, run: { id: string; issueId: string; seatI
   const given = (['reviewRequest', 'askedUser', 'blockedBy'] as const).filter(name => input[name]);
   const stray = given.filter(name => !waitsFor.includes(name));
   if (stray.length) throw new HandoffError('invalid_request', `A run that finishes ${input.outcome} does not take ${stray.join(' or ')}`);
-  if (input.outcome !== 'done' && (input.verdict || input.reviewed)) throw new HandoffError('invalid_request', 'Only a security request that finishes done takes a verdict');
+  if (input.outcome !== 'done' && (input.verdict || input.reviewed)) throw new HandoffError('invalid_request', 'Only a review or security request that finishes done takes a verdict');
   const ask = askOf(input);
   // A lead waits for the children of its issue: blocked with nothing named. Whether one of them is open is decided with the finish, below.
   const forChildren = input.outcome === 'blocked' && !given.length && run.seat?.role === 'lead';
@@ -731,25 +739,32 @@ async function finish(context: Caller, run: { id: string; issueId: string; seatI
       waits.askedUser = asked.id;
     }
 
-    const security = issue.agentRequestRole === 'security' && input.outcome === 'done';
-    const lacking = security ? (['verdict', 'reviewed'] as const).filter(name => !input[name]) : [];
-    if (lacking.length) throw incomplete('exit_state_required', 'A security request is finished done with a verdict, passed or failed, and reviewed: the commit or pull request that was read', lacking);
-    if (!security && (input.verdict || input.reviewed)) throw new HandoffError('invalid_request', 'Only a security request that finishes done takes a verdict');
+    const judging = input.outcome === 'done' ? VERDICT_OF[issue.agentRequestRole ?? ''] : undefined;
+    if (!judging && (input.verdict || input.reviewed)) throw new HandoffError('invalid_request', 'Only a review or security request that finishes done takes a verdict');
+    if (judging) {
+      const lacking = (['verdict', 'pullRequest', 'headCommit'] as const).filter(name => !input[name]);
+      if (lacking.length) throw incomplete('exit_state_required', `A ${judging.role} request finishes done with a verdict, ${judging.words.join(' or ')}, `
+        + 'and pullRequest and headCommit: the pull request and the full 40-character commit that were read', lacking);
+      if (input.verdict && !judging.words.includes(input.verdict)) throw new HandoffError('invalid_request', `A ${judging.role} request's verdict is ${judging.words.join(' or ')}`);
+    }
 
     // Every issue here is in one project: when it has no status for the outcome, the first issue already says so.
     const { unmapped, moved } = await settle(tx, me, workspaceId, issue, input, now);
     const moves = moved ? [moved] : [];
     await entry(issue, 'AGENT_RUN_FINISHED', { runId: run.id, ...waits, ...(ask && { ask }) });
-    if (security) {
+    if (judging && input.verdict) {
       // The issue the request was filed for is read from what filing wrote, never from the request's links: a link
       // somebody added later would put a verdict on an issue nobody reviewed. A request that asked for a review of
-      // its own has a second such entry, which names that request and no issue it is for.
-      const filedFor = (await tx.issueActivity.findMany({ where: { itemType: 'ISSUE', itemId: issue.id, action: 'SECURITY_REQUESTED' }, select: { details: true } }))
+      // its own has a second such entry, which names that request and no issue it is for. A review request filed
+      // before filing wrote one (CLB-1306) has its verdict on its own timeline only.
+      const filedFor = (await tx.issueActivity.findMany({ where: { itemType: 'ISSUE', itemId: issue.id, action: judging.asked }, select: { details: true } }))
         .map(row => JSON.parse(row.details ?? '{}')).find(details => typeof details.forIssueId === 'string');
       const source = filedFor ? await tx.issue.findFirst({ where: { id: filedFor.forIssueId, workspaceId }, select: { id: true, projectId: true } }) : null;
       // The request's own entry also names the issue it was filed for, so each timeline links to the other side.
-      await tx.issueActivity.createMany({ data: [issue, ...(source ? [source] : [])].map(target => ({ action: 'SECURITY_VERDICT', itemType: 'ISSUE', itemId: target.id,
-        userId: me, workspaceId, projectId: target.projectId, details: JSON.stringify({ verdict: input.verdict, reviewed: input.reviewed,
+      // `reviewed` is the line people read; the pull request and the commit are the fields a reader checks (CLB-1306).
+      await tx.issueActivity.createMany({ data: [issue, ...(source ? [source] : [])].map(target => ({ action: judging.action, itemType: 'ISSUE', itemId: target.id,
+        userId: me, workspaceId, projectId: target.projectId, details: JSON.stringify({ verdict: input.verdict, reviewed: input.reviewed ?? `${input.pullRequest} at ${input.headCommit}`,
+          pullRequest: input.pullRequest, commit: input.headCommit,
           requestId: issue.id, requestKey: issue.issueKey ?? issue.id, runId: run.id, seatId: run.seatId, ...(target === issue && source && { forIssueKey: filedFor.forIssueKey }) }) })) });
     }
     for (const { id } of extras) {
@@ -896,16 +911,16 @@ export async function runContext(context: Caller, issueIdOrKey: string) {
     ...issue.targetRelations.map(relation => ({ blocksMe: relation.relationType === 'BLOCKS', filedFor: false, issue: relation.sourceIssue })),
   ];
   const key = issue.issueKey ?? issue.id;
-  const reviewed = others.filter(other => other.issue.agentRequestRole === 'security').map(other => other.issue.id);
+  const reviewed = others.filter(other => VERDICT_OF[other.issue.agentRequestRole ?? '']).map(other => other.issue.id);
   // Oldest first, so a request that was reopened and judged again shows its last verdict.
-  const verdicts = new Map<string, { verdict: string; reviewed: string }>();
-  for (const row of reviewed.length ? await prisma.issueActivity.findMany({ where: { itemType: 'ISSUE', itemId: { in: reviewed }, action: 'SECURITY_VERDICT' },
+  const verdicts = new Map<string, { verdict: string; reviewed: string; pullRequest?: string; commit?: string }>();
+  for (const row of reviewed.length ? await prisma.issueActivity.findMany({ where: { itemType: 'ISSUE', itemId: { in: reviewed }, action: { in: ['SECURITY_VERDICT', 'REVIEW_VERDICT'] } },
     orderBy: { createdAt: 'asc' }, select: { itemId: true, details: true } }) : []) {
     const details = JSON.parse(row.details ?? '{}');
     if (details.requestId === row.itemId) verdicts.set(row.itemId, details);
   }
   const history = asLead ? await prisma.issueActivity.findMany({ where: { itemType: 'ISSUE', itemId: { in: issue.children.map(child => child.id) }, action: { in: ['LEAD_ASSIGNED', 'STORY_MOVED'] }, oldValue: { not: '' } }, select: { itemId: true, oldValue: true } }) : [];
-  const security = issue.agentRequestRole === 'security';
+  const judging = VERDICT_OF[issue.agentRequestRole ?? ''];
   return {
     issue: { id: issue.id, issueKey: issue.issueKey, title: issue.title, description: issue.description, type: issue.type, priority: issue.priority, projectId: issue.projectId,
       status: issue.projectStatus?.name ?? null, category: categoryOf(issue.projectStatus), assigneeId: issue.assigneeId, agentRequestRole: issue.agentRequestRole },
@@ -924,7 +939,8 @@ export async function runContext(context: Caller, issueIdOrKey: string) {
     blockers: others.filter(other => other.blocksMe).map(other => toRef(other.issue)),
     requests: others.filter(other => other.issue.agentRequestRole).map(other => {
       const judged = verdicts.get(other.issue.id);
-      return { ...toRef(other.issue), ...(judged && { verdict: judged.verdict, reviewed: judged.reviewed }) };
+      return { ...toRef(other.issue), ...(judged && { verdict: judged.verdict, reviewed: judged.reviewed,
+        ...(judged.pullRequest && { pullRequest: judged.pullRequest, commit: judged.commit }) }) };
     }),
     // Filing a request links it to its source from the request's side: it blocks the source or relates to it.
     requestFor: issue.agentRequestRole ? others.filter(other => other.filedFor && !other.issue.agentRequestRole).map(other => toRef(other.issue)) : [],
@@ -938,7 +954,7 @@ export async function runContext(context: Caller, issueIdOrKey: string) {
     commands: [`collab context get --project-id ${issue.projectId}`, `collab comments list ${key}`, `collab issues activity ${key}`,
       `collab seat request --from-issue ${key} --role review|release|security|developer --title TITLE --body-file FILE`,
       ...(lead ? ['collab issues update CHILD_KEY --assignee-id SEAT_USER_ID'] : []),
-      `collab run finish RUN_ID --generation GENERATION --outcome done|in_review|blocked --note-file FILE --next-step 'ONE LINE' [--pull-request OWNER/REPO#NUMBER --head-commit FULL_HASH]${security ? ' --verdict passed|failed --reviewed COMMIT_OR_PULL_REQUEST' : ''}`],
+      `collab run finish RUN_ID --generation GENERATION --outcome done|in_review|blocked --note-file FILE --next-step 'ONE LINE' [--pull-request OWNER/REPO#NUMBER --head-commit FULL_HASH]${judging ? ` --verdict ${judging.words.join('|')}` : ''}`],
   };
 }
 
@@ -963,6 +979,51 @@ export async function securityReviews(issue: { id: string; workspaceId: string }
   const waiting = [...reviews].filter(([, review]) => review.state === 'open').map(([id]) => id);
   const open = new Set((waiting.length ? await prisma.issue.findMany({ where: { id: { in: waiting }, workspaceId: issue.workspaceId, ...NOT_DONE }, select: { id: true } }) : []).map(row => row.id));
   return [...reviews].map(([id, review]) => review.state === 'open' && !open.has(id) ? { ...review, state: 'closed' } : review);
+}
+
+/** CLB-1306: a repository as `owner/name`, and either the full commit or the pull request's number. */
+export const verdictQuerySchema = z.object({
+  repository: z.string().trim().regex(/^[\w.-]{1,100}\/[\w.-]{1,100}$/, 'repository is owner/name'),
+  commit: z.string().trim().toLowerCase().regex(COMMIT, 'commit is the full 40-character commit').optional(),
+  pullRequest: z.string().trim().regex(/^[1-9]\d{0,9}$/, 'pullRequest is the number of the pull request').optional(),
+}).strict().refine(query => !query.commit !== !query.pullRequest, 'Give commit or pullRequest, one of them');
+
+/**
+ * CLB-1306: the review and security verdicts that name a repository's commit or pull request, oldest first, each once:
+ * the request's key and role, the verdict, the pull request and commit it names, the issue it was filed for and when it
+ * was given. A verdict counts only when finishing wrote it as fields, and only from the timeline of a project the
+ * repository is connected to (the request's own, or that of the issue it was filed for): a seat of another project that
+ * names this repository adds nothing. The request is one the token may read, by the issue read rule; nothing else is
+ * read. A request judged twice has both verdicts; the reader takes the one it needs.
+ */
+export async function verdictsFor(context: Caller, query: z.infer<typeof verdictQuerySchema>) {
+  const workspaceId = context.workspace.id, path = { equals: query.repository, mode: 'insensitive' as const };
+  const projects = (await prisma.project.findMany({ where: { workspaceId, OR: [{ repository: { fullName: path, isActive: true } },
+    { gitConnections: { some: { repositoryPath: path, isActive: true } } }] }, select: { id: true } })).map(project => project.id);
+  if (!projects.length) return { verdicts: [] };
+  const rows = await prisma.issueActivity.findMany({ where: { workspaceId, itemType: 'ISSUE', projectId: { in: projects }, action: { in: ['REVIEW_VERDICT', 'SECURITY_VERDICT'] },
+    // Narrowed in the database, then checked exactly on each row.
+    details: { contains: query.commit ?? `#${query.pullRequest}"` } }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { itemId: true, action: true, details: true, createdAt: true } });
+  // One verdict is written on two timelines, the request's and the issue's it was filed for: the run that gave it makes it one.
+  const given = new Map<string, { requestId: string; on: string[]; entry: { requestKey: string; role: string; verdict: string; pullRequest: string; commit: string; givenAt: string } }>();
+  for (const row of rows) {
+    const details = JSON.parse(row.details ?? '{}');
+    const [, repository, number] = typeof details.pullRequest === 'string' ? details.pullRequest.match(/^(.+)#(\d+)$/) ?? [] : [];
+    if (typeof details.commit !== 'string' || typeof details.requestId !== 'string' || repository?.toLowerCase() !== query.repository.toLowerCase()
+      || (query.commit ? details.commit !== query.commit : number !== query.pullRequest)) continue;
+    const key = `${details.requestId} ${details.runId}`;
+    if (given.has(key)) { given.get(key)!.on.push(row.itemId); continue; }
+    given.set(key, { requestId: details.requestId, on: [row.itemId], entry: { requestKey: details.requestKey, role: row.action === 'REVIEW_VERDICT' ? 'review' : 'security',
+      verdict: details.verdict, pullRequest: details.pullRequest, commit: details.commit, givenAt: row.createdAt.toISOString() } });
+  }
+  const ids = [...new Set([...given.values()].flatMap(verdict => [verdict.requestId, ...verdict.on]))];
+  const readable = new Map((ids.length ? await prisma.issue.findMany({ where: { ...tokenIssueReadWhere(context), id: { in: ids } }, select: { id: true, issueKey: true } }) : [])
+    .map(issue => [issue.id, issue.issueKey ?? issue.id]));
+  // A copy on another issue than the request is on the issue the request was filed for.
+  return { verdicts: [...given.values()].filter(verdict => readable.has(verdict.requestId) && verdict.on.some(id => readable.has(id))).map(verdict => {
+    const filedFor = verdict.on.find(id => id !== verdict.requestId && readable.has(id));
+    return { ...verdict.entry, ...(filedFor && { forIssueKey: readable.get(filedFor) }) };
+  }) };
 }
 
 /**

@@ -62,7 +62,7 @@ Choose one outcome:
 
 | Outcome | Use it when | It must name |
 | --- | --- | --- |
-| `done` | The work is finished. | Nothing more. On a security request: the verdict, `--verdict passed` or `--verdict failed`, and `--reviewed`, the commit or pull request you read. |
+| `done` | The work is finished. | Nothing more. On a review request: `--verdict approved` or `--verdict changes_requested`. On a security request: `--verdict passed` or `--verdict failed`. Both with `--pull-request` and `--head-commit`, the pull request and the full commit you read. |
 | `in_review` | The work waits for a review. | The review request you filed, or the person you asked. |
 | `blocked` | The work cannot go on. | The issue that blocks it, or the person you asked. |
 

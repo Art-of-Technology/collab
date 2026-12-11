@@ -170,6 +170,10 @@ async function writeRequest(tx: Prisma.TransactionClient, input: { workspaceId: 
       workspaceId, projectId: target.projectId, details: JSON.stringify(details) });
     await tx.issueActivity.createMany({ data: [asked(issue, { forIssueId: input.source.id, forIssueKey: input.source.issueKey ?? input.source.id }),
       asked(input.source, { requestId: issue.id, requestKey: issue.issueKey ?? issue.id })] });
+  } else if (role === 'review') {
+    // CLB-1306: the same for a review, on the request's timeline only, so its verdict reaches the issue it was filed for.
+    await tx.issueActivity.create({ data: { action: 'REVIEW_REQUESTED', itemType: 'ISSUE', itemId: issue.id, userId: me, workspaceId, projectId,
+      details: JSON.stringify({ forIssueId: input.source.id, forIssueKey: input.source.issueKey ?? input.source.id }) } });
   }
   if (placed) {
     await tx.issueActivity.create({ data: { action: 'REQUEST_PLACED', itemType: 'ISSUE', itemId: issue.id, userId: me, workspaceId, projectId,

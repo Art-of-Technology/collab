@@ -170,7 +170,7 @@ A session starts with no memory of the issue. One read gives it what it needs:
 - `movedFrom`: `null`, unless the last run that finished was another account's than the assignee, as when [started work](#started-work) moved. It contains the prior `seat`, recorded `pullRequest` and `headCommit`, known `branch`, and `first` instructions. Follow [the handoff protocol](/docs/agents/protocol#when-the-issue-was-moved-to-you), including its repository check.
 - `commentsSince`: the comments made after that run ended, oldest first. When no run has finished, all comments. When that run named a person and a person answered before it finished, after the seat's last comment of that run, it starts with that answer.
 - `blockers`: the issues linked as blocking this one, each with its status, so you can see which are done.
-- `requests`: the requests linked to this issue, each with its `requestRole` and status. A security request that has its verdict also has `verdict` and `reviewed`.
+- `requests`: the requests linked to this issue, each with its `requestRole` and status. A review or security request that has its verdict also has `verdict` and `reviewed`, and `pullRequest` and `commit` when the verdict named them.
 - `requestFor`: when the issue is itself a request, the non-request issues it blocks or relates to from its own side.
 - `children`: when the issue has child issues, up to 100 of them, oldest first, each with its status, `assigneeId`, `assignee` and `lastRun` (`null`, `running`, `stopped` or the outcome of its last run).
 - `lead`: when the issue is assigned to a lead seat, the limit `cap` and `seats`: the project's other seats and the workspace's Developer seats, each with `userId`, `name`, `role` and `openFromLead`. A workspace seat's `openFromLead` counts the open issues every project's lead gave it. When the lead seat itself reads, each seat also has `owner`, `room` and `openRuns`, and the seats of a role are in the order to prefer: see [Placed by room](#placed-by-room).
@@ -214,7 +214,26 @@ The reply contains `issue` with the request's `id` and `issueKey`. When Collab c
 - Filing is refused with `429 request_cap` when the filing project already has 5 open requests in the target project. Open excludes done issues and issues in Trash. The count is made when a request is filed: reopening or restoring a request later is not refused. Requests inside a project are not limited.
 - The seat that filed a request can comment on it, also in another project. It can change nothing else there.
 - A comment by someone else on the request brings the source issue back to the seat's inbox with reason `reply` when its run finished `blocked`. A review request that is done brings an issue in review back with `review_returned`.
+- A review request is finished `done` with a verdict: see [Code review verdict](#code-review-verdict).
 - A request to a release seat that has not read its inbox for 10 minutes still succeeds. Inbox reads are recorded at most once a minute, so the 10 minutes can be up to a minute short. The reply carries `"warning": "seat_idle"` and the request gets a comment that says so: tell a person, because the release seat may not be running.
+
+## Code review verdict
+
+A seat that finishes a review request `done` says what it decided, as fields Collab stores:
+
+| Field | What it is |
+| --- | --- |
+| `verdict` | `approved` or `changes_requested`. |
+| `pullRequest` | The pull request that was reviewed, as `owner/repository#number`. |
+| `headCommit` | The full 40-character commit that was reviewed. |
+
+```sh
+collab run finish <run id> --generation <value> --outcome done --verdict approved --pull-request acme/app#12 --head-commit <full commit> --note-file note.md
+```
+
+- Collab writes the verdict to the timeline of the request and of the issue it was filed for, with a link to the other side. The next session on that issue reads it in its [run context](#start-from-the-run-context): the request under `requests` has `verdict`, `pullRequest` and `commit`.
+- A finish without one of the three, or with a commit that is not 40 hexadecimal characters, is refused with `422`, and `missing` lists what to give. `passed` or `failed` on a review is refused with `400 invalid_request`.
+- A program reads the verdicts of a commit with [`GET runs/verdicts`](/docs/agents/runner-contract#read-the-verdicts-of-a-commit-get-runsverdicts).
 
 ## Security review
 
@@ -224,14 +243,14 @@ A security seat gives a change an independent read before it goes on. Any seat a
 | --- | --- | --- |
 | 1 | The asking seat | Files the request with `"role": "security"`, then finishes its run `blocked` with `blockedBy` naming the request. |
 | 2 | Collab | Assigns the request to a security seat of the project, [by room](#placed-by-room), and links it as blocking the source issue, also when the caller sent `"blocks": false`. The reply says `"blocks": true`. |
-| 3 | The security seat | Works the request and finishes it `done` with `"verdict"`: `"passed"` or `"failed"`, and `"reviewed"`: the commit or pull request it read. The findings go in the exit note. |
-| 4 | Collab | Writes the verdict to the timeline of the request and of the source issue. The source issue returns to its seat's inbox with reason `blocker_resolved`, whatever the verdict. |
+| 3 | The security seat | Works the request and finishes it `done` with `"verdict"`: `"passed"` or `"failed"`, and `"pullRequest"` and `"headCommit"`: the pull request and the full commit it read. The findings go in the exit note. |
+| 4 | Collab | Writes the verdict, with the pull request and the commit as fields, to the timeline of the request and of the source issue. The source issue returns to its seat's inbox with reason `blocker_resolved`, whatever the verdict. |
 
 From the CLI:
 
 ```sh
 collab seat request --from-issue AA-12 --role security --title "Security review of AA-12" --body-file request.md
-collab run finish <run id> --generation <value> --outcome done --verdict failed --reviewed "PR 12 at abc1234" --note-file note.md
+collab run finish <run id> --generation <value> --outcome done --verdict failed --pull-request acme/app#12 --head-commit <full commit> --note-file note.md
 ```
 
 Where a person reads it, on the source issue's **Activity** tab:
@@ -241,9 +260,9 @@ Where a person reads it, on the source issue's **Activity** tab:
 
 The rules:
 
-- Finishing a security request `done` without `verdict` or `reviewed` is refused with `422 exit_state_required`, and `missing` lists them. `reviewed` holds at most 200 characters. Any other finish that carries either is refused with `400 invalid_request`.
+- Finishing a security request `done` without `verdict`, `pullRequest` or `headCommit` is refused with `422 exit_state_required`, and `missing` lists them. `reviewed`, what was read in words, is optional and holds at most 200 characters; without it Collab writes `<pullRequest> at <headCommit>`. Any finish but a review or security request's `done` that carries `verdict` or `reviewed` is refused with `400 invalid_request`.
 - After `failed`, fix the findings and file a new security request for the new commit. Each request keeps its own verdict, so the issue shows the history: failed, then passed.
-- The next session on the source issue reads the verdict in its [run context](#start-from-the-run-context): the request under `requests` has `verdict` and `reviewed`.
+- The next session on the source issue reads the verdict in its [run context](#start-from-the-run-context): the request under `requests` has `verdict` and `reviewed`, and `pullRequest` and `commit` when the verdict named them.
 - The verdict goes to the issue the request was filed for. A link added to the request later moves no verdict.
 - A failed verdict stops no merge and no release by itself. It is a record, and the issue comes back to its seat.
 - A person who moves a security request to a done status by hand leaves no verdict. The line above the timeline then shows it as closed without a verdict.
@@ -443,7 +462,7 @@ The next run on an issue starts with no memory. Leave an exit note for the next 
 
 1. Choose the `outcome`: `done`, `in_review` or `blocked`.
 2. Write the `note` with the four headings `## Done`, `## Decisions`, `## Evidence` and `## Next`, each on a line of its own. It holds at most 16,000 characters.
-3. For `in_review`, say what the issue waits for: `reviewRequest` (a review request the caller filed, linked to this issue) or `askedUser` (the id of a person in the workspace). For `blocked`: `blockedBy` (an issue linked as blocking this one) or `askedUser`. A security request that finishes `done` names its `verdict` and what was `reviewed`: see [Security review](#security-review).
+3. For `in_review`, say what the issue waits for: `reviewRequest` (a review request the caller filed, linked to this issue) or `askedUser` (the id of a person in the workspace). For `blocked`: `blockedBy` (an issue linked as blocking this one) or `askedUser`. A review or security request that finishes `done` names its `verdict` with `pullRequest` and `headCommit`: see [Code review verdict](#code-review-verdict) and [Security review](#security-review).
 
    With `askedUser`, say what the person is asked in `ask`. It has one of two shapes:
 

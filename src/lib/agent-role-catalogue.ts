@@ -16,8 +16,8 @@ const branchWork = `2. Do the work on the current branch. Commit as you go and p
 4. If you cannot go on, finish as \`blocked\` naming the blocking issue in \`blockedBy\`, or the person you asked in \`askedUser\`.`;
 
 const securityWork = `2. Read the change the request names: the commit or pull request, and what it touches. Change nothing in the repository and push nothing.
-3. Finish as \`done\` with your \`verdict\`, \`passed\` or \`failed\`, and with \`reviewed\`: the commit or pull request you read. The findings go in the note.
-4. If you cannot give a verdict, finish as \`blocked\` naming the blocking issue in \`blockedBy\`, or the person you asked in \`askedUser\`, and leave \`verdict\` and \`reviewed\` out.`;
+3. Finish as \`done\` with your \`verdict\`, \`passed\` or \`failed\`, and with \`pullRequest\` (\`owner/repo#number\`) and \`headCommit\` (the full 40-character commit): the pull request and the commit you read. The findings go in the note.
+4. If you cannot give a verdict, finish as \`blocked\` naming the blocking issue in \`blockedBy\`, or the person you asked in \`askedUser\`, and leave \`verdict\` out.`;
 
 const leadWork = `2. You decide which seat works which issue. Do none of the work yourself. The run context lists the issue's children and, under \`lead\`, the project's seats with their \`userId\`.
 3. Give a child issue to a seat with \`collab issues update <key> --assignee-id <the seat's userId>\`. If Collab refuses one (\`lead_cap\`, \`assign_by_person\`), leave it as it is and say so in the note.
