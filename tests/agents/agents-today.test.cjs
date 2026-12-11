@@ -33,7 +33,9 @@ before(async () => {
   const templates = load('src/lib/issue-templates.ts', { '@/lib/comment-html': load('src/lib/comment-html.ts', { 'isomorphic-dompurify': { default: require('isomorphic-dompurify') }, marked: require('marked') }) });
   const routines = load('src/lib/agent-routines.ts', { zod: require('zod'), 'next/server': { NextResponse: Response }, '@/lib/prisma': { prisma },
     '@/lib/request-session': { getServerSession: async () => null }, '@/lib/auth-options': { authOptions: {} }, '@/lib/permissions': {}, '@/lib/slug-resolvers': {},
-    '@/lib/issue-finder': finder, '@/lib/issue-templates': templates, '@/lib/issue-template-store': {} }, { Date });
+    '@/lib/issue-finder': finder, '@/lib/issue-templates': templates, '@/lib/issue-template-store': {},
+    // This page fires no routine, so nothing is announced.
+    '@/lib/event-bus': {} }, { Date });
   const page = load('src/lib/agents-today.ts', { '@/lib/prisma': { prisma }, '@/lib/post-access': load('src/lib/post-access.ts'), '@/lib/issue-finder': finder,
     '@/lib/agent-routines': routines,
     // The real rule Project Burn uses for who sees spend (CLB-826).
