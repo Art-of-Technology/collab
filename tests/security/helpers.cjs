@@ -105,6 +105,8 @@ function load(file, dependencies = {}, globals = {}) {
       }
       // A fixture that says nothing about seats has no project that uses them, so labels go to their subscribers, and no request to move.
       if (!(name in dependencies) && name === '@/lib/agent-requests') return { labelRequests: async () => false, moveUnstarted: async () => {} };
+      // A fixture that says nothing about routines has none due: `tests/agents/routines.test.cjs` fires the real ones.
+      if (!(name in dependencies) && name === '@/lib/agent-routines') return { fireDueRoutines: async () => [] };
       if (!(name in dependencies) && name === '@/lib/issue-templates') {
         return load('src/lib/issue-templates.ts', { '@/lib/comment-html': load('src/lib/comment-html.ts', { 'isomorphic-dompurify': { default: require('isomorphic-dompurify') }, marked: require('marked') }) });
       }

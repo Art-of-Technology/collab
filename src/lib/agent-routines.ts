@@ -1,5 +1,5 @@
 // Routines (seats rule 11): a task a seat is given again and again, every so many minutes. This file saves, lists,
-// changes and deletes them; firing a due routine is the seat's inbox read (CLB-964). A routine is saved only by a
+// changes and deletes them; a due routine fires on its seat's own inbox read (`fireDueRoutines`, CLB-964). A routine is saved only by a
 // person who may assign issues in its project, only for a seat of that project that is not retired, and only with a
 // body that has every section the workspace's Task template requires: it is refused when saved, never when it fires.
 import { z } from 'zod';
@@ -13,6 +13,11 @@ import { resolveWorkspaceSlug } from '@/lib/slug-resolvers';
 import { issueAccessWhere } from '@/lib/issue-finder';
 import { getWorkspaceTemplates } from '@/lib/issue-template-store';
 import { missingSections } from '@/lib/issue-templates';
+import { assertAssignable, HandoffError } from '@/lib/issue-assignee';
+import { allocateIssueKey } from '@/lib/issue-key-allocation';
+import { DEFAULT_STATUS_ORDER } from '@/constants/project-statuses';
+import { assertLegacyProjectWriteAllowed, ForgeProjectWriteError } from '@/lib/forge/legacy-write-guard';
+import { emitIssueCreated } from '@/lib/event-bus';
 
 /** The shortest interval: a seat's run usually takes up to an hour, so a routine is not due again before it ends. */
 export const ROUTINE_MIN_MINUTES = 60;
@@ -147,6 +152,81 @@ export async function deleteRoutine(scope: RoutineScope, routineId: string) {
   const { count } = await prisma.agentRoutine.deleteMany({ where: { id: routineId, projectId: scope.projectId } });
   if (!count) throw new RoutineError('not_found', 'Routine not found', 404);
   return { id: routineId };
+}
+
+/** What the timeline of an issue a routine filed records: the routine's id, which the daily and spend caps count by. */
+export const ROUTINE_CREATED = 'AGENT_ROUTINE_CREATED';
+const routineMark = (routineId: string) => `"routineId":${JSON.stringify(routineId)}`;
+
+type DueRoutine = Pick<Row, 'id' | 'title' | 'body' | 'everyMinutes' | 'dailyCap' | 'nextDueAt'> & { workspaceId: string; projectId: string; createdById: string };
+
+/**
+ * The seat's own inbox read is the clock (CLB-964): no scheduler runs in the app, and a person's view of a seat's inbox
+ * (`inboxOf`) never comes here. Each routine of the reading seat that is on and due files its Task once; see `fire`.
+ * Nothing is filed in a Forge-connected project. Returns the issues filed.
+ */
+export async function fireDueRoutines(caller: { user: { id: string }; workspace: { id: string; name: string; slug: string } }) {
+  const seat = await prisma.agentSeat.findUnique({ where: { userId: caller.user.id }, select: { id: true, workspaceId: true, retiredAt: true } });
+  if (!seat || seat.retiredAt || seat.workspaceId !== caller.workspace.id) return [];
+  const due = await prisma.agentRoutine.findMany({ where: { seatId: seat.id, enabled: true, nextDueAt: { lte: new Date() } },
+    orderBy: [{ nextDueAt: 'asc' }, { id: 'asc' }],
+    select: { id: true, workspaceId: true, projectId: true, title: true, body: true, everyMinutes: true, dailyCap: true, nextDueAt: true, createdById: true } });
+  const filed: Prisma.IssueGetPayload<object>[] = [];
+  for (const routine of due) {
+    try { await assertLegacyProjectWriteAllowed(routine.projectId); } catch (error) {
+      if (error instanceof ForgeProjectWriteError) continue;
+      throw error;
+    }
+    // One routine that fails is logged and left due, so a later read tries it again; the seat's others still fire.
+    const issue = await prisma.$transaction(tx => fire(tx, routine, seat.id))
+      .catch(error => { console.error('Firing routine failed', routine.id, error); return null; });
+    if (!issue) continue;
+    filed.push(issue);
+    // Fire-and-forget, as for every new issue: this is what makes it searchable.
+    emitIssueCreated(issue, { userId: routine.createdById, workspaceId: routine.workspaceId, workspaceName: caller.workspace.name,
+      workspaceSlug: caller.workspace.slug, source: 'agent-routine' }, { async: true }).catch(() => {});
+  }
+  return filed;
+}
+
+/**
+ * One statement moves the routine's `nextDueAt` past now, only while it still has the value read: of reads at the same
+ * moment only the one whose statement changed the row goes on, and the others wait for its transaction. A routine due
+ * several times since the last read files once and keeps its time of day. In the same transaction the caller files a
+ * Task with the routine's title and body, reported by the person who saved it and assigned to the seat, with an
+ * `AGENT_ROUTINE_CREATED` activity naming the routine; not when the routine filed `dailyCap` issues this UTC day, nor
+ * when its seat is retired or cannot be assigned the Task. The moved time stays in each of those cases.
+ */
+async function fire(tx: Prisma.TransactionClient, routine: DueRoutine, seatId: string) {
+  const now = new Date(), step = routine.everyMinutes * 60_000;
+  const next = new Date(routine.nextDueAt.getTime() + (Math.floor((now.getTime() - routine.nextDueAt.getTime()) / step) + 1) * step);
+  const { count } = await tx.agentRoutine.updateMany({ where: { id: routine.id, seatId, enabled: true, nextDueAt: routine.nextDueAt }, data: { nextDueAt: next } });
+  if (!count) return null;
+  // Held until the issue is written: a retirement waits for it, or this one sees it.
+  const [seat] = await tx.$queryRaw<{ userId: string }[]>`
+    SELECT "userId" FROM "AgentSeat" WHERE "id" = ${seatId} AND "projectId" = ${routine.projectId} AND "retiredAt" IS NULL FOR SHARE`;
+  if (!seat) return null;
+  const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const filedToday = await tx.issueActivity.count({ where: { action: ROUTINE_CREATED, projectId: routine.projectId, createdAt: { gte: today },
+    details: { contains: routineMark(routine.id) } } });
+  if (filedToday >= routine.dailyCap) return null;
+  const { workspaceId, projectId, createdById } = routine;
+  try {
+    await assertAssignable(tx, { workspaceId, projectId, agentRequestRole: null }, seat.userId);
+  } catch (error) {
+    if (error instanceof HandoffError) return null;
+    throw error;
+  }
+  const issueKey = await allocateIssueKey(tx, projectId);
+  const status = await tx.projectStatus.findFirst({ where: { projectId, isDefault: true }, orderBy: DEFAULT_STATUS_ORDER, select: { id: true, name: true } });
+  const issue = await tx.issue.create({ data: {
+    workspaceId, projectId, issueKey, type: 'TASK', title: routine.title, description: routine.body,
+    statusId: status?.id, statusValue: status?.name, status: status?.name, reporterId: createdById, assigneeId: seat.userId,
+  } });
+  await tx.issueAssignee.create({ data: { issueId: issue.id, userId: seat.userId, role: 'ASSIGNEE', status: 'APPROVED', assignedAt: now, approvedAt: now, approvedBy: createdById } });
+  await tx.issueActivity.create({ data: { action: ROUTINE_CREATED, itemType: 'ISSUE', itemId: issue.id, userId: createdById, workspaceId, projectId,
+    details: JSON.stringify({ routineId: routine.id }) } });
+  return issue;
 }
 
 /** Answers a routine route: its result, a refusal with its code, or 400 for a malformed body. */
