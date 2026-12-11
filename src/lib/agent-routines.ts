@@ -17,6 +17,7 @@ import { assertAssignable, HandoffError } from '@/lib/issue-assignee';
 import { allocateIssueKey } from '@/lib/issue-key-allocation';
 import { DEFAULT_STATUS_ORDER } from '@/constants/project-statuses';
 import { assertLegacyProjectWriteAllowed, ForgeProjectWriteError } from '@/lib/forge/legacy-write-guard';
+import { emitIssueCreated } from '@/lib/event-bus';
 
 /** The shortest interval: a seat's run usually takes up to an hour, so a routine is not due again before it ends. */
 export const ROUTINE_MIN_MINUTES = 60;
@@ -164,20 +165,24 @@ type DueRoutine = Pick<Row, 'id' | 'title' | 'body' | 'everyMinutes' | 'dailyCap
  * (`inboxOf`) never comes here. Each routine of the reading seat that is on and due files its Task once; see `fire`.
  * Nothing is filed in a Forge-connected project. Returns the issues filed.
  */
-export async function fireDueRoutines(caller: { user: { id: string }; workspace: { id: string } }) {
+export async function fireDueRoutines(caller: { user: { id: string }; workspace: { id: string; name: string; slug: string } }) {
   const seat = await prisma.agentSeat.findUnique({ where: { userId: caller.user.id }, select: { id: true, workspaceId: true, retiredAt: true } });
   if (!seat || seat.retiredAt || seat.workspaceId !== caller.workspace.id) return [];
   const due = await prisma.agentRoutine.findMany({ where: { seatId: seat.id, enabled: true, nextDueAt: { lte: new Date() } },
     orderBy: [{ nextDueAt: 'asc' }, { id: 'asc' }],
     select: { id: true, workspaceId: true, projectId: true, title: true, body: true, everyMinutes: true, dailyCap: true, nextDueAt: true, createdById: true } });
-  const filed: { id: string; issueKey: string | null }[] = [];
+  const filed: Prisma.IssueGetPayload<object>[] = [];
   for (const routine of due) {
     try { await assertLegacyProjectWriteAllowed(routine.projectId); } catch (error) {
       if (error instanceof ForgeProjectWriteError) continue;
       throw error;
     }
     const issue = await prisma.$transaction(tx => fire(tx, routine, seat.id));
-    if (issue) filed.push(issue);
+    if (!issue) continue;
+    filed.push(issue);
+    // Fire-and-forget, as for every new issue: this is what makes it searchable.
+    emitIssueCreated(issue, { userId: routine.createdById, workspaceId: routine.workspaceId, workspaceName: caller.workspace.name,
+      workspaceSlug: caller.workspace.slug, source: 'agent-routine' }, { async: true }).catch(() => {});
   }
   return filed;
 }
@@ -212,7 +217,7 @@ async function fire(tx: Prisma.TransactionClient, routine: DueRoutine, seatId: s
   }
   const issueKey = await allocateIssueKey(tx, projectId);
   const status = await tx.projectStatus.findFirst({ where: { projectId, isDefault: true }, orderBy: DEFAULT_STATUS_ORDER, select: { id: true, name: true } });
-  const issue = await tx.issue.create({ select: { id: true, issueKey: true }, data: {
+  const issue = await tx.issue.create({ data: {
     workspaceId, projectId, issueKey, type: 'TASK', title: routine.title, description: routine.body,
     statusId: status?.id, statusValue: status?.name, status: status?.name, reporterId: createdById, assigneeId: seat.userId,
   } });

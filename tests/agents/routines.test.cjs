@@ -51,7 +51,7 @@ test('routines: save, list, change and switch off, with the template check', asy
   let user = owner;
   const plain = value => JSON.parse(JSON.stringify(value));
   const templates = load('src/lib/issue-templates.ts', { '@/lib/comment-html': load('src/lib/comment-html.ts', { 'isomorphic-dompurify': { default: require('isomorphic-dompurify') }, marked: require('marked') }) });
-  const deps = { zod: require('zod'), 'next/server': { NextResponse: Response }, '@/lib/prisma': { prisma: gated },
+  const deps = { zod: require('zod'), 'next/server': { NextResponse: Response }, '@/lib/prisma': { prisma: gated }, '@/lib/event-bus': { emitIssueCreated: async () => {} },
     '@/lib/request-session': { getServerSession: async () => user ? { user: { id: user } } : null }, '@/lib/auth-options': { authOptions: {} },
     '@/lib/permissions': load('src/lib/permissions.ts', { './prisma': { prisma } }),
     '@/lib/slug-resolvers': load('src/lib/slug-resolvers.ts', { '@/lib/prisma': { prisma }, '@/lib/url-utils': load('src/lib/url-utils.ts') }),
@@ -408,7 +408,8 @@ test('a due routine files its issue once, and the daily cap stops it', async t =
     '@/lib/apps/crypto': crypto, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'), '@/lib/post-access': load('src/lib/post-access.ts'),
     '@/lib/auth-error-diagnostics': load('src/lib/auth-error-diagnostics.ts'), '@/lib/prisma': { prisma } }, globals);
   const permissions = load('src/lib/permissions.ts', { './prisma': { prisma } });
-  const deps = { zod, 'next/server': response, '@/lib/prisma': { prisma, issueTrashPrisma: raw }, '@/lib/issue-finder': finder, '@/lib/issue-assignee': assignee,
+  const created = [];
+  const deps = { zod, '@/lib/event-bus': { emitIssueCreated: async (issue, context) => { created.push([issue.id, context.workspaceSlug, context.source]); } }, 'next/server': response, '@/lib/prisma': { prisma, issueTrashPrisma: raw }, '@/lib/issue-finder': finder, '@/lib/issue-assignee': assignee,
     '@/lib/agent-seats': seats, '@/lib/agent-tokens': tokens, '@/lib/agent-handoffs': handoffs, '@/lib/apps/auth-middleware': middleware, '@/lib/permissions': permissions,
     '@/lib/agent-handoff-http': load('src/lib/agent-handoff-http.ts', { zod, 'next/server': response, './agent-handoffs': handoffs }, globals),
     '@/lib/request-session': { getServerSession: async () => null }, '@/lib/auth-options': { authOptions: {} },
@@ -452,6 +453,8 @@ test('a due routine files its issue once, and the daily cap stops it', async t =
     assert.equal(activities.length, 1);
     assert.equal(activities[0].itemId, issue.id);
     assert.equal(JSON.parse(activities[0].details).routineId, routine.id);
+    // Announced once, as every new issue is: that is what makes it searchable.
+    assert.deepEqual(created, [[issue.id, 'w', 'agent-routine']]);
     // The read that filed it, and every read that waited for it, lists the new issue.
     for (const reply of replies) assert.deepEqual(reply.body.items.map(item => [item.issueKey, item.reason]), [['AA-1', 'assigned']]);
     // The routine is due one interval after it was, and the next read files nothing.
@@ -494,7 +497,7 @@ test('a due routine files its issue once, and the daily cap stops it', async t =
     assert.equal((await filed()).length, 4);
     await raw.agentRoutine.update({ where: { id: routine.id }, data: { enabled: true } });
     await raw.agentSeat.update({ where: { id: seat.id }, data: { retiredAt: new Date() } });
-    await routines.fireDueRoutines({ user: { id: seat.userId }, workspace: { id: 'w' } });
+    await routines.fireDueRoutines({ user: { id: seat.userId }, workspace: { id: 'w', name: 'w', slug: 'w' } });
     assert.equal((await filed()).length, 4);
   });
 });
