@@ -125,7 +125,9 @@ export async function createRoutine(scope: RoutineScope, input: z.infer<typeof r
 export async function updateRoutine(scope: RoutineScope, routineId: string, input: z.infer<typeof routineUpdateSchema>) {
   if (input.body !== undefined) await checkBody(scope.workspaceId, input.body);
   return prisma.$transaction(async tx => {
-    const routine = await tx.agentRoutine.findFirst({ where: { id: routineId, projectId: scope.projectId }, select: { seatId: true, enabled: true } });
+    // Locked until the write: another change or a delete of the routine waits, so the seat checked is the one it keeps.
+    const [routine] = await tx.$queryRaw<{ seatId: string; enabled: boolean }[]>`
+      SELECT "seatId", "enabled" FROM "AgentRoutine" WHERE "id" = ${routineId} AND "projectId" = ${scope.projectId} FOR UPDATE`;
     if (!routine) throw new RoutineError('not_found', 'Routine not found', 404);
     if (input.seatId !== undefined || (input.enabled ?? routine.enabled)) await checkSeat(tx, scope.projectId, input.seatId ?? routine.seatId);
     return routineView(await tx.agentRoutine.update({ where: { id: routineId }, select: VIEW, data: {
@@ -133,7 +135,7 @@ export async function updateRoutine(scope: RoutineScope, routineId: string, inpu
       ...(input.everyMinutes !== undefined && { nextDueAt: dueAfter(input.everyMinutes) }),
       ...(input.enabled && { pausedReason: null }),
     } }).catch(error => {
-      // Deleted since it was read: Prisma's "record to update not found".
+      // Prisma's "record to update not found": the row is locked since it was read, so this is only a safeguard.
       if ((error as { code?: string }).code === 'P2025') throw new RoutineError('not_found', 'Routine not found', 404);
       throw error;
     }));

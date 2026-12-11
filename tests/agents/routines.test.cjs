@@ -292,11 +292,69 @@ test('routines: save, list, change and switch off, with the template check', asy
     assert.ok(retired.retiredAt);
     await prisma.agentSeat.update({ where: { id: 'seat-dev' }, data: { retiredAt: null } });
 
-    // A routine deleted while a change of it is under way: the change finds no routine, a 404 rather than a failure.
-    between = () => prisma.agentRoutine.delete({ where: { id: saved.id } });
-    assert.deepEqual((await change(owner, saved.id, { title: 'Too late' })).map((part, index) => index ? part.error : part), [404, 'not_found']);
-    assert.equal(await prisma.agentRoutine.findUnique({ where: { id: saved.id } }), null);
     await prisma.agentRoutine.deleteMany({ where: { id: { notIn: kept } } });
+  });
+
+  await t.test('two changes of one routine are decided one after the other, and a delete waits for a change or a change for it', async () => {
+    const kept = (await stored()).map(row => row.id);
+    const lockWaiter = async () => {
+      for (let tries = 0; tries < 200; tries++) {
+        const [{ waiting }] = await prisma.$queryRaw`SELECT count(*)::int AS waiting FROM pg_stat_activity WHERE "wait_event_type" = 'Lock'`;
+        if (waiting) return true;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      return false;
+    };
+    const holdNext = () => {
+      let release, reached;
+      const checked = new Promise(resolve => { reached = resolve; });
+      between = () => { reached(); return new Promise(resolve => { release = resolve; }); };
+      return { checked, release: () => release() };
+    };
+    const outcome = reply => reply.map((part, index) => index ? part.error : part);
+    const [, { routine: saved }] = await save(owner, routine);
+    await prisma.agentRoutine.update({ where: { id: saved.id }, data: { enabled: false } });
+
+    // A change switching the routine on is past its check of the seat it read. A change moving it to another seat
+    // waits for it, and then checks the seat it names: that seat was retired meanwhile, so the move is refused, and
+    // the routine stays on with a seat that is not retired.
+    let held = holdNext();
+    const enabling = change(owner, saved.id, { enabled: true });
+    await held.checked;
+    const moving = change(owner, saved.id, { seatId: 'seat-self' });
+    assert.equal(await lockWaiter(), true, 'a change waits for the other change of the same routine');
+    await prisma.agentSeat.update({ where: { id: 'seat-self' }, data: { retiredAt: new Date() } });
+    held.release();
+    assert.equal((await enabling)[0], 200);
+    assert.deepEqual(outcome(await moving), [422, 'seat_unavailable']);
+    const row = await prisma.agentRoutine.findUnique({ where: { id: saved.id }, include: { seat: true } });
+    assert.deepEqual([row.enabled, row.seatId, row.seat.retiredAt], [true, 'seat-dev', null]);
+    await prisma.agentSeat.update({ where: { id: 'seat-self' }, data: { retiredAt: null } });
+
+    // A delete while a change is under way waits for it, then deletes the changed routine.
+    held = holdNext();
+    const renaming = change(owner, saved.id, { title: 'Renamed' });
+    await held.checked;
+    const removing = remove(owner, saved.id);
+    assert.equal(await lockWaiter(), true, 'the delete waits for the change');
+    held.release();
+    assert.equal((await renaming)[1].routine.title, 'Renamed');
+    assert.deepEqual(await removing, [200, { id: saved.id }]);
+
+    // A change while a delete is under way waits for it, then finds no routine: a 404 rather than a failure.
+    const [, { routine: other }] = await save(owner, routine);
+    let end;
+    const deleting = prisma.$transaction(async tx => {
+      await tx.agentRoutine.delete({ where: { id: other.id } });
+      await new Promise(resolve => { end = resolve; });
+    }, { timeout: 20_000 });
+    while (!end) await new Promise(resolve => setTimeout(resolve, 10));
+    const late = change(owner, other.id, { title: 'Too late' });
+    assert.equal(await lockWaiter(), true, 'the change waits for the delete');
+    end();
+    await deleting;
+    assert.deepEqual(outcome(await late), [404, 'not_found']);
+    assert.deepEqual((await stored()).map(entry => entry.id), kept);
   });
 
   await t.test('the library lists the routines of a set of projects', async () => {
