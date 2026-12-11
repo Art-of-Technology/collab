@@ -243,4 +243,35 @@ test('the Agents page reads the seats a person may see, what each works on and w
     await raw.rolePermission.deleteMany({ where: { workspaceId: 'w' } });
     assert.equal((await rooms(member))['o-dev'], null);
   });
+
+  await t.test('the Routines tab scopes the list to the workspace and offers controls only to people who may assign', async () => {
+    const routines = load('src/lib/agent-routines.ts', {
+      zod: require('zod'), 'next/server': {}, '@/lib/prisma': { prisma }, '@/lib/request-session': {}, '@/lib/auth-options': {},
+      '@/lib/permissions': {}, '@/lib/slug-resolvers': {}, '@/lib/issue-finder': finder,
+      '@/lib/issue-template-store': {}, '@/lib/issue-templates': {},
+    });
+    const { readRoutines } = load('src/app/(main)/[workspaceId]/agents/[[...tab]]/read-routines.ts', {
+      '@/lib/agent-routines': routines, '@/lib/prisma': { prisma }, '@/lib/issue-finder': finder,
+      '@/lib/permissions': load('src/lib/permissions.ts', { './prisma': { prisma } }),
+    });
+    const due = new Date('2026-12-12T12:00:00Z');
+    const routine = (id, workspaceId, projectId, seatId, createdById) => raw.agentRoutine.create({ data: {
+      id, title: id, workspaceId, projectId, seatId, createdById, body: 'Routine body', everyMinutes: 120, nextDueAt: due,
+    } });
+    await routine('retired-seat-routine', 'w', A, 'old-a', owner);
+    await routine('elsewhere-routine', 'w2', 'cprojectc001', 'dev-c', stranger);
+    await raw.workspaceMember.create({ data: { workspaceId: 'w', userId: dev.userId, role: 'ADMIN' } });
+    await raw.rolePermission.create({ data: { workspaceId: 'w', role: 'ADMIN', permission: 'ASSIGN_TASK' } });
+
+    assert.equal(await readRoutines(stranger, 'team'), null);
+    for (const reader of [member, dev.userId]) {
+      const view = await readRoutines(reader, 'team');
+      assert.equal(view.projects.length, 0);
+      assert.deepEqual(plain(view.routines.map(row => [row.id, row.project, row.seat, row.body, row.nextDueAt])),
+        [['retired-seat-routine', 'Alpha', 'old-a', null, due.toISOString()]]);
+    }
+    const view = await readRoutines(owner, 'team');
+    assert.equal(view.routines[0].body, 'Routine body');
+    assert.deepEqual(plain(view.projects.find(project => project.id === A).seats.map(seat => seat.id)), ['dev-a', 'lead-a', 'rev-a']);
+  });
 });
