@@ -237,7 +237,7 @@ test('routines: save, list, change and switch off, with the template check', asy
       ['archived', { isArchived: true, agentMode: 'seats' }],
       ['handoffs mode', { isArchived: false, agentMode: 'handoffs' }],
     ]) {
-      await t.test(`a person can stop or delete a routine in ${label}`, async t => {
+      await t.test(`a person can stop a routine in ${label} and other mutations are refused`, async t => {
         await prisma.project.update({ where: { id: 'p' }, data: { isArchived: false, agentMode: 'seats' } });
         const [created, disposable] = await save(owner, { ...routine, seatId: 'seat-self' });
         assert.equal(created, 201);
@@ -253,7 +253,10 @@ test('routines: save, list, change and switch off, with the template check', asy
         assert.equal(disabled, 200);
         assert.deepEqual([stopped.routine.enabled, stopped.routine.body], [false, null]);
         assert.equal((await change(owner, disposable.routine.id, { enabled: true }))[0], 403);
-        assert.deepEqual(await remove(owner, disposable.routine.id), [200, { id: disposable.routine.id }]);
+        const [removed, refusal] = await remove(owner, disposable.routine.id);
+        assert.deepEqual([removed, refusal.error], [403, 'forbidden']);
+        const saved = await prisma.agentRoutine.findUnique({ where: { id: disposable.routine.id } });
+        assert.equal(saved.enabled, false);
       });
     }
   });

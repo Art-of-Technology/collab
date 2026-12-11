@@ -19,10 +19,12 @@ export async function PATCH(request: NextRequest, { params }: Params) {
   });
 }
 
-// DELETE - delete a routine. The issues it made stay.
+// DELETE removes a routine in an active seats project. The issues it made stay.
 export async function DELETE(request: NextRequest, { params }: Params) {
   return routineResponse(async () => {
     fromCollab(request, false);
-    return deleteRoutine(await routineScope(params, true), (await params).routineId);
+    const scope = await routineScope(params, true);
+    requireEditableRoutineProject(scope);
+    return deleteRoutine(scope, (await params).routineId);
   });
 }
