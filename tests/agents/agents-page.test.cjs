@@ -247,12 +247,11 @@ test('the Agents page reads the seats a person may see, what each works on and w
   await t.test('the Routines tab scopes the list to the workspace and offers controls only to people who may assign', async () => {
     const routines = load('src/lib/agent-routines.ts', {
       zod: require('zod'), 'next/server': {}, '@/lib/prisma': { prisma }, '@/lib/request-session': {}, '@/lib/auth-options': {},
-      '@/lib/permissions': {}, '@/lib/slug-resolvers': {}, '@/lib/issue-finder': finder,
+      '@/lib/permissions': load('src/lib/permissions.ts', { './prisma': { prisma } }), '@/lib/slug-resolvers': {}, '@/lib/issue-finder': finder,
       '@/lib/issue-template-store': {}, '@/lib/issue-templates': {}, '@/lib/event-bus': {},
     });
     const { readRoutines } = load('src/app/(main)/[workspaceId]/agents/[[...tab]]/read-routines.ts', {
       '@/lib/agent-routines': routines, '@/lib/prisma': { prisma }, '@/lib/issue-finder': finder,
-      '@/lib/permissions': load('src/lib/permissions.ts', { './prisma': { prisma } }),
     });
     const due = new Date('2026-12-12T12:00:00Z');
     const routine = (id, workspaceId, projectId, seatId, createdById) => raw.agentRoutine.create({ data: {

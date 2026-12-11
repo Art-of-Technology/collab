@@ -9,8 +9,9 @@ type Params = { params: Promise<{ workspaceId: string; projectSlug: string }> };
 // GET /api/workspaces/[workspaceId]/projects/[projectSlug]/routines - the project's routines, for a member of its workspace.
 export async function GET(_request: NextRequest, { params }: Params) {
   return routineResponse(async () => {
-    const { projectId } = await routineScope(params, false);
-    return { routines: (await listRoutines(prisma, [projectId])).map(({ projectId: _project, ...routine }) => routine) };
+    const { projectId, canEdit } = await routineScope(params, false);
+    const routines = await listRoutines(prisma, [projectId]);
+    return { routines: routines.map(({ projectId: _project, body, ...routine }) => ({ ...routine, body: canEdit ? body : null })) };
   });
 }
 

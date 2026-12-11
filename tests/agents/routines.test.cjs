@@ -27,6 +27,7 @@ test('routines: save, list, change and switch off, with the template check', asy
       { id: 'xp', workspaceId: 'x', name: 'XP', slug: 'p', issuePrefix: 'XP' }] });
   });
   const { prisma } = db;
+  await prisma.project.updateMany({ where: { workspaceId: 'w' }, data: { agentMode: 'seats' } });
   await prisma.agentSeat.createMany({ data: [
     { id: 'seat-dev', workspaceId: 'w', projectId: 'p', role: 'developer', userId: dev, name: 'Dev' },
     { id: 'seat-self', workspaceId: 'w', projectId: 'p', role: 'developer', userId: seatAccount, name: 'Self' },
@@ -211,6 +212,39 @@ test('routines: save, list, change and switch off, with the template check', asy
     assert.deepEqual(await remove(owner, first.id), [200, { id: first.id }]);
     assert.equal((await remove(owner, first.id))[0], 404);
     assert.deepEqual((await stored()).map(row => row.id), [second.id]);
+  });
+
+  await t.test('routine details follow the edit policy while read-only access keeps the list', async t => {
+    const [row] = await stored();
+    const summary = [{ id: row.id, title: row.title, body: null }];
+    const readSummary = async as => {
+      const [status, reply] = await read(as);
+      assert.equal(status, 200);
+      assert.deepEqual(reply.routines.map(({ id, title, body }) => ({ id, title, body })), summary, as);
+    };
+    t.after(() => prisma.project.update({ where: { id: 'p' }, data: { isArchived: false, agentMode: 'seats' } }));
+
+    for (const as of [owner, assigner]) {
+      const [status, reply] = await read(as);
+      assert.equal(status, 200);
+      assert.equal(reply.routines[0].body, row.body);
+    }
+
+    await t.test('a read-only member receives the routine summary', () => readSummary(member));
+    await t.test('a seat account receives the routine summary', () => readSummary(seatAccount));
+
+    for (const [label, project] of [
+      ['archived', { isArchived: true, agentMode: 'seats' }],
+      ['handoffs mode', { isArchived: false, agentMode: 'handoffs' }],
+    ]) {
+      await t.test(`the routine is read-only in ${label}`, async () => {
+        await prisma.project.update({ where: { id: 'p' }, data: project });
+        await readSummary(owner);
+        assert.equal((await save(owner, routine))[0], 403);
+        assert.equal((await change(owner, row.id, { enabled: false }))[0], 403);
+        assert.equal((await remove(owner, row.id))[0], 403);
+      });
+    }
   });
 
   await t.test('a retirement and a save are decided one after the other, and a save that fails leaves nothing', async () => {

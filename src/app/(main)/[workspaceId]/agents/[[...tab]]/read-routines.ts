@@ -1,6 +1,5 @@
-import { listRoutines, ROUTINE_MAX_DAILY_CAP, ROUTINE_MAX_MINUTES, ROUTINE_MIN_MINUTES } from '@/lib/agent-routines';
+import { canManageRoutines, isRoutineProjectEditable, listRoutines, ROUTINE_MAX_DAILY_CAP, ROUTINE_MAX_MINUTES, ROUTINE_MIN_MINUTES } from '@/lib/agent-routines';
 import { issueAccessWhere } from '@/lib/issue-finder';
-import { checkUserPermission, Permission } from '@/lib/permissions';
 import { postWorkspaceAccessWhere } from '@/lib/post-access';
 import { prisma } from '@/lib/prisma';
 
@@ -10,7 +9,7 @@ export async function readRoutines(userId: string, workspaceIdOrSlug: string) {
     select: { id: true, slug: true },
   });
   if (!workspace) return null;
-  const [projects, permission, actorSeat] = await Promise.all([
+  const [projects, canEdit] = await Promise.all([
     prisma.project.findMany({
       where: { workspaceId: workspace.id, ...issueAccessWhere(userId) },
       orderBy: [{ name: 'asc' }, { id: 'asc' }],
@@ -19,12 +18,9 @@ export async function readRoutines(userId: string, workspaceIdOrSlug: string) {
         agentSeats: { orderBy: [{ name: 'asc' }, { id: 'asc' }], select: { id: true, name: true, retiredAt: true } },
       },
     }),
-    checkUserPermission(userId, workspace.id, Permission.ASSIGN_TASK),
-    prisma.agentSeat.findUnique({ where: { userId }, select: { id: true } }),
+    canManageRoutines(userId, workspace.id),
   ]);
-  const editable = !actorSeat && permission.hasPermission
-    ? projects.filter(project => project.agentMode === 'seats' && !project.isArchived)
-    : [];
+  const editable = canEdit ? projects.filter(isRoutineProjectEditable) : [];
   const editableIds = new Set(editable.map(project => project.id));
   const projectsById = new Map(projects.map(project => [project.id, project]));
   const seatNames = new Map(projects.flatMap(project => project.agentSeats.map(seat => [seat.id, seat.name] as const)));
