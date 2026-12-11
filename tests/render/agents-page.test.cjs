@@ -422,6 +422,15 @@ test('the Routines list shows each routine with its seat, interval, caps and sta
   assert.match(text(editable), /Add routine.*Nightly triage.*Edit.*Switch off.*Release sweep.*Edit.*Switch on/);
 });
 
+test('an enabled routine in an inactive project offers its eligible viewer only Switch off', async () => {
+  const [routine, stopped] = routinesView.routines.map(row => ({ ...row, body: null }));
+  const view = { ...routinesView, projects: [], routines: [{ ...routine, stopProjectSlug: 'collab' }, stopped] };
+  const document = new (require('jsdom').JSDOM)(await page({ routinesView: view }).open('routines')).window.document;
+  const rows = [...document.querySelectorAll('ul[aria-label="Routines"] > li')];
+  assert.deepEqual(rows.map(row => [...row.querySelectorAll('button')].map(button => button.textContent)), [['Switch off'], []]);
+  assert.doesNotMatch(document.body.textContent, /Add routine/);
+});
+
 test('a refused save shows which template section is missing', async () => {
   const { JSDOM } = require('jsdom');
   const dom = new JSDOM('<div id="root"></div>');

@@ -22,7 +22,7 @@ function RoutineForm({ projects, routine, limits, busy, error, save, cancel }: {
   limits: RoutinesView['limits'];
   busy: boolean;
   error?: string;
-  save: (project: Project, change: Change, routine?: Routine) => void;
+  save: (projectSlug: string, change: Change, routine?: Routine) => void;
   cancel: () => void;
 }) {
   const [projectId, setProjectId] = useState(routine?.projectId ?? projects[0].id);
@@ -45,7 +45,7 @@ function RoutineForm({ projects, routine, limits, busy, error, save, cancel }: {
     const change = routine
       ? Object.fromEntries(Object.entries(fields).filter(([key, value]) => key === 'body' || routine[key as keyof RoutineFields] !== value))
       : fields;
-    save(project, change, routine);
+    save(project.slug, change, routine);
   }
 
   return <form onSubmit={submit} className="rounded-lg border p-4 text-sm" aria-label={routine ? 'Edit routine' : 'Add routine'}>
@@ -110,14 +110,14 @@ export function AgentRoutinesView({ view }: { view: RoutinesView }) {
     setEditing(null);
   }
 
-  async function save(project: Project, change: Change, routine?: Routine) {
+  async function save(projectSlug: string, change: Change, routine?: Routine) {
     if (change.spendCapUSD === 0) {
       setError({ routineId: routine?.id, message: 'Enter a spend cap greater than zero or leave it blank.' });
       return;
     }
     setSaving(true);
     setError(null);
-    const path = `/api/workspaces/${encodeURIComponent(view.workspace.id)}/projects/${encodeURIComponent(project.slug)}/routines`;
+    const path = `/api/workspaces/${encodeURIComponent(view.workspace.id)}/projects/${encodeURIComponent(projectSlug)}/routines`;
     try {
       const response = await fetch(routine ? `${path}/${encodeURIComponent(routine.id)}` : path, {
         method: routine ? 'PATCH' : 'POST',
@@ -148,6 +148,7 @@ export function AgentRoutinesView({ view }: { view: RoutinesView }) {
     {view.routines.length === 0 ? <p className="rounded-lg border p-4 text-sm text-muted-foreground">No routines in the projects you can read.</p> :
       <ul aria-label="Routines" className="space-y-4">{view.routines.map(routine => {
         const project = projects.get(routine.projectId);
+        const switchProjectSlug = project?.slug ?? routine.stopProjectSlug;
         const rowError = error?.routineId === routine.id ? error.message : undefined;
         return <li key={routine.id} className="space-y-3 rounded-lg border p-4 text-sm">
           <div className="flex flex-wrap items-start justify-between gap-3">
@@ -155,11 +156,11 @@ export function AgentRoutinesView({ view }: { view: RoutinesView }) {
               <h2 className="font-medium">{routine.title}</h2>
               <p className="text-muted-foreground">{routine.seat ?? routine.seatId}{routine.project && ` · ${routine.project}`}</p>
             </div>
-            {project && <div className="flex flex-wrap gap-2">
-              <Button type="button" variant="outline" size="sm" disabled={busy || !!editing} onClick={() => openEditor(routine.id)}>Edit</Button>
-              <Button type="button" variant="outline" size="sm" disabled={busy || !!editing} onClick={() => save(project, { enabled: !routine.enabled }, routine)}>
+            {(project || switchProjectSlug) && <div className="flex flex-wrap gap-2">
+              {project && <Button type="button" variant="outline" size="sm" disabled={busy || !!editing} onClick={() => openEditor(routine.id)}>Edit</Button>}
+              {switchProjectSlug && <Button type="button" variant="outline" size="sm" disabled={busy || !!editing} onClick={() => save(switchProjectSlug, { enabled: !routine.enabled }, routine)}>
                 {routine.enabled ? 'Switch off' : 'Switch on'}
-              </Button>
+              </Button>}
             </div>}
           </div>
           <dl className="flex flex-wrap gap-x-5 gap-y-2">

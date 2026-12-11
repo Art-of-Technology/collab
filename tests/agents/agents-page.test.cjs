@@ -266,6 +266,7 @@ test('the Agents page reads the seats a person may see, what each works on and w
     for (const reader of [member, dev.userId]) {
       const view = await readRoutines(reader, 'team');
       assert.equal(view.projects.length, 0);
+      assert.equal(view.routines[0].stopProjectSlug, null);
       assert.deepEqual(plain(view.routines.map(row => [row.id, row.project, row.seat, row.body, row.nextDueAt])),
         [['retired-seat-routine', 'Alpha', 'old-a', null, due.toISOString()]]);
     }
@@ -278,6 +279,9 @@ test('the Agents page reads the seats a person may see, what each works on and w
       const readOnly = await readRoutines(owner, 'team');
       assert.equal(readOnly.projects.some(project => project.id === A), false);
       assert.deepEqual(plain(readOnly.routines.map(row => [row.id, row.body])), [['retired-seat-routine', null]]);
+      assert.equal(readOnly.routines[0].stopProjectSlug, A);
     }
+    await raw.agentRoutine.update({ where: { id: 'retired-seat-routine' }, data: { enabled: false } });
+    assert.equal((await readRoutines(owner, 'team')).routines[0].stopProjectSlug, null);
   });
 });
