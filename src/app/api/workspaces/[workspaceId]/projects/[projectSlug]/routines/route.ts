@@ -6,7 +6,9 @@ export const dynamic = 'force-dynamic';
 
 type Params = { params: Promise<{ workspaceId: string; projectSlug: string }> };
 
-// GET /api/workspaces/[workspaceId]/projects/[projectSlug]/routines - the project's routines, for a member of its workspace.
+// GET /api/workspaces/[workspaceId]/projects/[projectSlug]/routines returns { routines } for readers of the project.
+// Each routine includes body: string | null. The body is available to people who can assign issues in
+// an active seats project. Other project readers receive a summary with body: null.
 export async function GET(_request: NextRequest, { params }: Params) {
   return routineResponse(async () => {
     const { projectId, canEdit } = await routineScope(params, false);
@@ -15,7 +17,8 @@ export async function GET(_request: NextRequest, { params }: Params) {
   });
 }
 
-// POST - save a routine for a seat of the project: refused without the assign permission or a section the Task template requires.
+// POST creates a routine in an active seats project for a person who can assign issues.
+// A body missing required Task template sections returns 422 template_required with missingSections.
 export async function POST(request: NextRequest, { params }: Params) {
   return routineResponse(async () => {
     fromCollab(request, true);
