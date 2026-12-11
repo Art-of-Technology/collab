@@ -1,5 +1,5 @@
 import OpenAI from 'openai';
-import { OPENAI_TEXT_MODEL, openAIOutputLimit } from '@/lib/ai/openai-model';
+import { OPENAI_TEXT_MODEL, OPENAI_REASONING_EFFORT, openAIOutputLimit } from '@/lib/ai/openai-model';
 import { IssueType, AIPRReviewSeverity } from '@prisma/client';
 
 interface IssueData {
@@ -40,6 +40,7 @@ export class AIContentGenerator {
     try {
       const response = await this.openai.chat.completions.create({
         model: OPENAI_TEXT_MODEL,
+        reasoning_effort: OPENAI_REASONING_EFFORT,
         messages: [
           {
             role: 'system',
@@ -74,6 +75,7 @@ export class AIContentGenerator {
     try {
       const response = await this.openai.chat.completions.create({
         model: OPENAI_TEXT_MODEL,
+        reasoning_effort: OPENAI_REASONING_EFFORT,
         messages: [
           {
             role: 'system',
@@ -113,6 +115,7 @@ export class AIContentGenerator {
       
       const response = await this.openai.chat.completions.create({
         model: OPENAI_TEXT_MODEL,
+        reasoning_effort: OPENAI_REASONING_EFFORT,
         messages: [
           {
             role: 'system',
@@ -171,6 +174,7 @@ export class AIContentGenerator {
 
       const response = await this.openai.chat.completions.create({
         model: OPENAI_TEXT_MODEL,
+        reasoning_effort: OPENAI_REASONING_EFFORT,
         messages: [
           {
             role: 'system',
@@ -221,6 +225,7 @@ export class AIContentGenerator {
     try {
       const response = await this.openai.chat.completions.create({
         model: OPENAI_TEXT_MODEL,
+        reasoning_effort: OPENAI_REASONING_EFFORT,
         messages: [
           {
             role: 'system',
@@ -267,6 +272,7 @@ export class AIContentGenerator {
     try {
       const response = await this.openai.chat.completions.create({
         model: OPENAI_TEXT_MODEL,
+        reasoning_effort: OPENAI_REASONING_EFFORT,
         messages: [
           {
             role: 'system',

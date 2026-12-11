@@ -1,6 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
-import { OPENAI_TEXT_MODEL, openAIOutputLimit } from '@/lib/ai/openai-model';
+import { OPENAI_TEXT_MODEL, OPENAI_REASONING_EFFORT, openAIOutputLimit } from '@/lib/ai/openai-model';
 import type { AgentDefinition, AgentAction, AgentSuggestion } from './agents/types';
 import { getAgent, getDefaultAgent } from './agents/registry';
 // Tools removed — MCP connector handles tools now via stream route
@@ -284,6 +284,7 @@ export class AgentAssistant {
 
       const stream = await this.openai.chat.completions.create({
         model: this.config.model || OPENAI_TEXT_MODEL,
+        reasoning_effort: OPENAI_REASONING_EFFORT,
         max_completion_tokens: openAIOutputLimit(this.config.maxTokens || 2048),
         messages,
         stream: true,
@@ -436,6 +437,7 @@ You have access to tools that let you query real data from the workspace. Use th
 
     const response = await this.openai.chat.completions.create({
       model: this.config.model || OPENAI_TEXT_MODEL,
+      reasoning_effort: OPENAI_REASONING_EFFORT,
       max_completion_tokens: openAIOutputLimit(this.config.maxTokens || 2048),
       messages,
     });

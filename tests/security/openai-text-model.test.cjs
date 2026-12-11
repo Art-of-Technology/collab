@@ -1,16 +1,19 @@
-// CLB-1301: every OpenAI text call asks for the one current model, with the
-// parameters that model accepts. GPT-6.x reasoning models answer 400 to
-// `max_tokens` and to any `temperature` but the default, and count their hidden
-// reasoning against `max_completion_tokens`.
+// CLB-1301: every OpenAI text call asks for the one current model (Cem's pick,
+// gpt-6.2-sol), with the parameters that model accepts. GPT-6.x reasoning models
+// answer 400 to `max_tokens`, to any `temperature` but the default and to
+// reasoning effort `none`, and count their hidden reasoning against
+// `max_completion_tokens`. These short text tasks ask for low reasoning effort.
 const { test, assert, load } = require('./helpers.cjs');
 const { NextResponse } = require('next/server');
 
-const MODEL = 'gpt-6.2-astra';
+const MODEL = 'gpt-6.2-sol';
+const REASONING_EFFORT = 'low';
 const REASONING_ROOM = 16_000;
 
 // Checks one request body sent to OpenAI's Chat Completions.
 function assertRequest(body, label, visibleTokens) {
   assert.equal(body.model, MODEL, `${label}: model`);
+  assert.equal(body.reasoning_effort, REASONING_EFFORT, `${label}: reasoning effort`);
   assert.ok(!('temperature' in body), `${label}: sends no temperature`);
   assert.ok(!('max_tokens' in body), `${label}: sends no max_tokens`);
   if (visibleTokens) {
@@ -38,10 +41,11 @@ const quiet = { log() {}, error() {}, warn() {} };
 test('the shared constant names the current OpenAI text model', () => {
   const shared = load('src/lib/ai/openai-model.ts');
   assert.equal(shared.OPENAI_TEXT_MODEL, MODEL);
+  assert.equal(shared.OPENAI_REASONING_EFFORT, REASONING_EFFORT);
   assert.ok(shared.openAIOutputLimit(100) >= 100 + REASONING_ROOM);
 });
 
-test('Improve sends the current model without temperature', async () => {
+test('Improve sends the current model with low reasoning effort and no temperature', async () => {
   const sent = [];
   const axios = { default: { post: async (url, body) => { sent.push(body); return { data: { choices: [{ message: { content: 'This sentence has two mistakes.' } }] } }; } } };
   const route = load('src/app/api/ai/improve/route.ts', { axios, '@/lib/session': signedIn, 'next/server': { NextResponse } },
@@ -52,7 +56,7 @@ test('Improve sends the current model without temperature', async () => {
   assertRequest(sent[0], 'improve');
 });
 
-test('Shorten sends the current model without temperature', async () => {
+test('Shorten sends the current model with low reasoning effort and no temperature', async () => {
   const sent = [];
   const axios = { default: { post: async (url, body) => { sent.push(body); return { data: { choices: [{ message: { content: '{"message":"Short.","category":"Update","invalid_content":false}' } }] } }; } } };
   const route = load('src/app/api/ai/shorten/route.ts', { axios, '@/lib/session': signedIn, 'next/server': { NextResponse } },

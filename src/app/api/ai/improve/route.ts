@@ -1,7 +1,7 @@
 import axios from "axios"
 import { getCurrentUser } from "@/lib/session";
 import { NextResponse } from "next/server";
-import { OPENAI_TEXT_MODEL } from "@/lib/ai/openai-model";
+import { OPENAI_TEXT_MODEL, OPENAI_REASONING_EFFORT } from "@/lib/ai/openai-model";
 
 
 
@@ -42,6 +42,7 @@ FAILURE TO FOLLOW ANY RULE IS NOT PERMITTED.`,
             endpoint,
             {
                 model: OPENAI_TEXT_MODEL,
+                reasoning_effort: OPENAI_REASONING_EFFORT,
                 messages: messages,
             },
             {

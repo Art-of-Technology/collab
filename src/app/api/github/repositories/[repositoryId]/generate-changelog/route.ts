@@ -5,7 +5,7 @@ import { versionAccessWhere } from "@/lib/github/version-access";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import OpenAI from 'openai';
-import { OPENAI_TEXT_MODEL, openAIOutputLimit } from '@/lib/ai/openai-model';
+import { OPENAI_TEXT_MODEL, OPENAI_REASONING_EFFORT, openAIOutputLimit } from '@/lib/ai/openai-model';
 
 // POST /api/github/repositories/[repositoryId]/generate-changelog - Generate AI changelog
 export async function POST(
@@ -266,6 +266,7 @@ export async function POST(
 
     const completion = await openai.chat.completions.create({
       model: OPENAI_TEXT_MODEL,
+      reasoning_effort: OPENAI_REASONING_EFFORT,
       messages: [
         {
           role: 'system',
@@ -296,6 +297,7 @@ ${format === 'plain' ? '- Use plain text with clear structure and bullet points'
     // Generate a shorter summary
     const summaryCompletion = await openai.chat.completions.create({
       model: OPENAI_TEXT_MODEL,
+      reasoning_effort: OPENAI_REASONING_EFFORT,
       messages: [
         {
           role: 'system',

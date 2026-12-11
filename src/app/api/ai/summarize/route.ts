@@ -3,7 +3,7 @@ import { getCurrentUser } from "@/lib/session";
 import { prisma } from "@/lib/prisma";
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
-import { OPENAI_TEXT_MODEL, openAIOutputLimit } from '@/lib/ai/openai-model';
+import { OPENAI_TEXT_MODEL, OPENAI_REASONING_EFFORT, openAIOutputLimit } from '@/lib/ai/openai-model';
 
 // Initialize AI clients
 function getAnthropicClient(): Anthropic | null {
@@ -53,6 +53,7 @@ async function generateSummary(prompt: string, data: string): Promise<string> {
     try {
       const response = await openai.chat.completions.create({
         model: OPENAI_TEXT_MODEL,
+        reasoning_effort: OPENAI_REASONING_EFFORT,
         max_completion_tokens: openAIOutputLimit(1024),
         messages: [
           { role: 'system', content: SUMMARIZE_PROMPT },
