@@ -108,14 +108,14 @@ export async function createRoutine(scope: RoutineScope, input: z.infer<typeof r
 
 /**
  * Changes a routine of the project. A new interval is due one interval from now; switching it on clears the reason
- * it was paused. A routine that stays on must name a seat of the project that is not retired.
+ * it was paused. A new seat, and the seat of a routine that stays on, must be a seat of the project that is not retired.
  */
 export async function updateRoutine(scope: RoutineScope, routineId: string, input: z.infer<typeof routineUpdateSchema>) {
   if (input.body !== undefined) await checkBody(scope.workspaceId, input.body);
   return prisma.$transaction(async tx => {
     const routine = await tx.agentRoutine.findFirst({ where: { id: routineId, projectId: scope.projectId }, select: { seatId: true, enabled: true } });
     if (!routine) throw new RoutineError('not_found', 'Routine not found', 404);
-    if (input.enabled ?? routine.enabled) await checkSeat(tx, scope.projectId, input.seatId ?? routine.seatId);
+    if (input.seatId !== undefined || (input.enabled ?? routine.enabled)) await checkSeat(tx, scope.projectId, input.seatId ?? routine.seatId);
     return routineView(await tx.agentRoutine.update({ where: { id: routineId }, select: VIEW, data: {
       ...input,
       ...(input.everyMinutes !== undefined && { nextDueAt: dueAfter(input.everyMinutes) }),

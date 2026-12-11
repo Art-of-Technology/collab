@@ -165,6 +165,9 @@ test('routines: save, list, change and switch off, with the template check', asy
     await prisma.agentRoutine.update({ where: { id: first.id }, data: { enabled: false } });
     await prisma.agentSeat.update({ where: { id: 'seat-dev' }, data: { retiredAt: new Date() } });
     assert.equal((await change(owner, first.id, { enabled: true }))[1].error, 'seat_unavailable');
+    // A routine that is off names no seat outside the project either.
+    for (const seatId of ['seat-q', 'seat-x', 'seat-retired']) assert.equal((await change(owner, first.id, { seatId }))[1].error, 'seat_unavailable', seatId);
+    assert.equal((await stored()).find(row => row.id === first.id).seatId, 'seat-dev');
     assert.equal((await change(owner, first.id, { enabled: true, seatId: 'seat-self' }))[1].routine.seatId, 'seat-self');
 
     assert.equal((await change(owner, 'nope', { enabled: false }))[0], 404);
