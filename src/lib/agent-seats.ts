@@ -420,8 +420,11 @@ export async function seatWriteGuard(db: DB, context: Pick<AppAuthContext, 'user
     : "A seat writes only to its own project's issues", 403);
 }
 
-/** What `lockSeatWrite` decides on: an existing issue, or the project an issue is being created in. */
-export type SeatWriteTarget = ({ issueId: string } | { project: { workspaceId: string; projectId: string } }) & { assigneeId?: string | null };
+/**
+ * What `lockSeatWrite` decides on: an existing issue, or the project an issue is being created in. With `commentOn`, a
+ * comment or an attachment, the seat may also write to a request it filed (Rule 8 of `seatWriteGuard`), read on the issue as locked.
+ */
+export type SeatWriteTarget = ({ issueId: string; commentOn?: boolean } | { project: { workspaceId: string; projectId: string } }) & { assigneeId?: string | null };
 
 /**
  * The seat rules and the write they allow, in one transaction (CLB-957). Call it first inside the transaction that writes.
@@ -434,14 +437,14 @@ export type SeatWriteTarget = ({ issueId: string } | { project: { workspaceId: s
 export async function lockSeatWrite(tx: Prisma.TransactionClient, context: Pick<AppAuthContext, 'user'>, target: SeatWriteTarget) {
   const accounts = [context.user.id, ...(target.assigneeId ? [target.assigneeId] : [])];
   await tx.$queryRaw`SELECT "id" FROM "AgentSeat" WHERE "userId" = ANY(${accounts}) ORDER BY "id" FOR SHARE`;
-  let issue: { id: string; workspaceId: string; projectId: string; agentRequestRole: string | null; assigneeId: string | null } | null = null;
+  let issue: { id: string; workspaceId: string; projectId: string; agentRequestRole: string | null; assigneeId: string | null; reporterId: string | null } | null = null;
   if ('issueId' in target) {
-    [issue] = await tx.$queryRaw<NonNullable<typeof issue>[]>`SELECT "id", "workspaceId", "projectId", "agentRequestRole", "assigneeId" FROM "Issue"
+    [issue] = await tx.$queryRaw<NonNullable<typeof issue>[]>`SELECT "id", "workspaceId", "projectId", "agentRequestRole", "assigneeId", "reporterId" FROM "Issue"
       WHERE "id" = ${target.issueId} FOR NO KEY UPDATE`;
     if (!issue) throw new HandoffError('not_found', 'Issue not found', 404);
   }
   const at = issue ?? { ...(target as { project: { workspaceId: string; projectId: string } }).project, agentRequestRole: null };
-  await seatWriteGuard(tx, context, at.projectId);
+  await seatWriteGuard(tx, context, at.projectId, issue && 'commentOn' in target && target.commentOn ? issue : undefined);
   if (target.assigneeId) await assertAssignable(tx, at, target.assigneeId);
   return issue;
 }

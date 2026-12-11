@@ -83,12 +83,13 @@ test('agent/API comments publish the same workspace event as browser comments', 
   const { POST } = load('src/app/api/apps/auth/issues/[issueIdOrKey]/comments/route.ts', {
     'next/server': { NextResponse: Response }, zod: require('zod'),
     '@/lib/apps/auth-middleware': { withAppAuth: handler => handler },
-    '@/lib/agent-seats': { HandoffError: class extends Error {}, seatWriteGuard: async () => {} },
+    '@/lib/agent-seats': { HandoffError: class extends Error {}, seatWriteGuard: async () => {}, lockSeatWrite: async () => null },
     '@/lib/forge/legacy-write-guard': { ForgeProjectWriteError: class extends Error {}, assertLegacyIssueWriteAllowed: async () => {} },
     '@/lib/prisma': { prisma: {
       issue: { findFirst: async () => ({ id: 'i', projectId: 'p' }) },
       issueComment: { create: async () => { order.push('write'); return { id: 'c' }; } },
       issueActivity: { create: async () => { order.push('activity'); } },
+      $transaction(work) { return work(this); },
     } },
     '@/lib/redis': { publishEvent: async (channel, event) => {
       assert.equal(channel, 'workspace:w:events');
