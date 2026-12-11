@@ -367,3 +367,134 @@ test('routines: save, list, change and switch off, with the template check', asy
     assert.deepEqual(plain(await routines.listRoutines(prisma, [])), []);
   });
 });
+
+let firing;
+after(() => firing?.stop());
+
+test('a due routine files its issue once, and the daily cap stops it', async t => {
+  const { Prisma } = require('@prisma/client');
+  const A = 'cprojecta001', person = 'cperson0001';
+  const scopes = ['issues:read', 'issues:write', 'user:read'];
+  const ago = minutes => new Date(Date.now() - minutes * 60_000);
+  firing = await seatsDatabase(async prisma => {
+    await prisma.user.createMany({ data: [owner, person].map(id => ({ id, name: id, email: `${id}@example.test` })) });
+    await prisma.workspace.create({ data: { id: 'w', name: 'w', slug: 'w', ownerId: owner } });
+    await prisma.workspaceMember.create({ data: { workspaceId: 'w', userId: person } });
+    await prisma.project.create({ data: { id: A, workspaceId: 'w', name: A, slug: A, issuePrefix: 'AA' } });
+    await prisma.projectStatus.createMany({ data: ['to_do', 'in_progress', 'done'].map((name, order) => ({ id: `${A}-${name}`, projectId: A, name, displayName: name,
+      order, isDefault: !order, isFinal: name === 'done' })) });
+    for (const [id, slug] of [['agent-app', 'collab-agent'], ['person-app', 'collab-cli']]) {
+      await prisma.app.create({ data: { id, name: slug, slug, publisherId: 'system', status: 'PUBLISHED', visibility: 'PRIVATE', isSystemApp: true,
+        scopes: { create: scopes.map(scope => ({ scope })) } } });
+    }
+  });
+  // The application's client, so Trash is hidden here as it is in production.
+  const raw = firing.prisma;
+  const prisma = raw.$extends(load('src/lib/issue-visibility.ts').issueVisibilityExtension(Prisma.dmmf.datamodel.models));
+
+  const crypto = { encryptToken: async value => Buffer.from(value), decryptToken: async data => Buffer.from(data).toString(), getEncryptionKey: () => {} };
+  const zod = require('zod');
+  const response = { NextResponse: Response };
+  const globals = { console, URL, Date, Buffer, process: { env: { NEXTAUTH_URL: 'https://collab.test' } } };
+  const finder = load('src/lib/issue-finder.ts', { '@/lib/prisma': { prisma } });
+  const handoffs = load('src/lib/agent-handoffs.ts', { 'node:crypto': require('node:crypto'), 'node:buffer': require('node:buffer'), zod,
+    '@/lib/prisma': { prisma }, '@/lib/issue-finder': finder, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts') }, { Date });
+  const tokens = load('src/lib/agent-tokens.ts', { crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/apps/crypto': crypto }, { Buffer, Date });
+  const assignee = load('src/lib/issue-assignee.ts', { './agent-handoffs': handoffs });
+  const seats = load('src/lib/agent-seats.ts', { '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens, '@/lib/issue-assignee': assignee }, { Date });
+  const runners = load('src/lib/agent-runners.ts', { crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens,
+    '@/lib/agent-seats': seats }, { Date });
+  const middleware = load('src/lib/apps/auth-middleware.ts', { crypto: require('node:crypto'), 'next/server': response,
+    '@/lib/apps/crypto': crypto, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'), '@/lib/post-access': load('src/lib/post-access.ts'),
+    '@/lib/auth-error-diagnostics': load('src/lib/auth-error-diagnostics.ts'), '@/lib/prisma': { prisma } }, globals);
+  const permissions = load('src/lib/permissions.ts', { './prisma': { prisma } });
+  const deps = { zod, 'next/server': response, '@/lib/prisma': { prisma, issueTrashPrisma: raw }, '@/lib/issue-finder': finder, '@/lib/issue-assignee': assignee,
+    '@/lib/agent-seats': seats, '@/lib/agent-tokens': tokens, '@/lib/agent-handoffs': handoffs, '@/lib/apps/auth-middleware': middleware, '@/lib/permissions': permissions,
+    '@/lib/agent-handoff-http': load('src/lib/agent-handoff-http.ts', { zod, 'next/server': response, './agent-handoffs': handoffs }, globals),
+    '@/lib/request-session': { getServerSession: async () => null }, '@/lib/auth-options': { authOptions: {} },
+    '@/lib/slug-resolvers': load('src/lib/slug-resolvers.ts', { '@/lib/prisma': { prisma }, '@/lib/url-utils': load('src/lib/url-utils.ts') }) };
+  const routines = deps['@/lib/agent-routines'] = load('src/lib/agent-routines.ts', deps, globals);
+  deps['@/lib/agent-runs'] = load('src/lib/agent-runs.ts', deps, { Date });
+  const inboxRoute = load('src/app/api/apps/auth/seats/me/inbox/route.ts', deps, globals);
+  const page = load('src/lib/agents-page.ts', { '@/lib/prisma': { prisma }, '@/lib/post-access': load('src/lib/post-access.ts'), '@/lib/issue-finder': finder,
+    '@/lib/agent-runs': deps['@/lib/agent-runs'], '@/lib/agent-runners': runners, '@/lib/agent-seats': seats, '@/lib/permissions': permissions }, { Date });
+
+  const made = await seats.createSeat({ workspaceId: 'w', actorId: owner, projectId: A, role: 'developer', ownerId: person, name: 'dev', expiresInDays: 30 });
+  const seat = { ...made.seat, token: made.token.token };
+  /** The seat reads its own inbox, as `GET seats/me/inbox` and the `seat_inbox` tool do. */
+  const read = async () => {
+    const reply = await inboxRoute.GET(new Request('https://collab.test/api', { headers: { Authorization: `Bearer ${seat.token}` } }), { params: Promise.resolve({}) });
+    return { status: reply.status, body: await reply.json() };
+  };
+  const filed = () => raw.issue.findMany({ where: { projectId: A }, orderBy: { createdAt: 'asc' } });
+  const routine = await raw.agentRoutine.create({ data: { workspaceId: 'w', projectId: A, seatId: seat.id, title: 'Tidy branches', body,
+    everyMinutes: 60, dailyCap: 2, nextDueAt: ago(1), createdById: owner } });
+
+  await t.test("a person's view of the Agents page creates nothing", async () => {
+    const view = await page.readSeats(owner, 'w');
+    assert.ok(view, 'the owner sees the Agents page');
+    assert.deepEqual(await filed(), []);
+    const after = await raw.agentRoutine.findUniqueOrThrow({ where: { id: routine.id } });
+    assert.equal(after.nextDueAt.getTime(), routine.nextDueAt.getTime(), 'the routine is still due');
+    assert.equal(await raw.issueActivity.count({ where: { action: 'AGENT_ROUTINE_CREATED' } }), 0);
+  });
+
+  await t.test('ten inbox reads at the same moment on a due routine create exactly one issue, assigned to its seat, with an AGENT_ROUTINE_CREATED activity', async () => {
+    const replies = await Promise.all(Array.from({ length: 10 }, read));
+    assert.deepEqual(replies.map(reply => reply.status), Array(10).fill(200));
+    const issues = await filed();
+    assert.equal(issues.length, 1);
+    const [issue] = issues;
+    assert.deepEqual([issue.type, issue.title, issue.description, issue.assigneeId, issue.reporterId, issue.statusId, issue.agentRequestRole],
+      ['TASK', 'Tidy branches', body, seat.userId, owner, `${A}-to_do`, null]);
+    assert.equal(issue.issueKey, 'AA-1');
+    const activities = await raw.issueActivity.findMany({ where: { action: 'AGENT_ROUTINE_CREATED' } });
+    assert.equal(activities.length, 1);
+    assert.equal(activities[0].itemId, issue.id);
+    assert.equal(JSON.parse(activities[0].details).routineId, routine.id);
+    // The read that filed it, and every read that waited for it, lists the new issue.
+    for (const reply of replies) assert.deepEqual(reply.body.items.map(item => [item.issueKey, item.reason]), [['AA-1', 'assigned']]);
+    // The routine is due one interval after it was, and the next read files nothing.
+    const after = await raw.agentRoutine.findUniqueOrThrow({ where: { id: routine.id } });
+    assert.equal(after.nextDueAt.getTime(), routine.nextDueAt.getTime() + 60 * 60_000);
+    await read();
+    assert.equal((await filed()).length, 1);
+  });
+
+  await t.test('after dailyCap issues in one UTC day no more are created', async () => {
+    const due = () => raw.agentRoutine.update({ where: { id: routine.id }, data: { nextDueAt: ago(1) } });
+    await due();
+    await read();
+    assert.equal((await filed()).length, 2);
+    // The cap of 2 is reached: the routine is due again later, but files nothing more today.
+    await due();
+    await read();
+    assert.equal((await filed()).length, 2);
+    assert.ok((await raw.agentRoutine.findUniqueOrThrow({ where: { id: routine.id } })).nextDueAt > new Date(), 'the routine still moves on');
+    // An issue it filed on an earlier UTC day does not count today.
+    const [first] = await raw.issueActivity.findMany({ where: { action: 'AGENT_ROUTINE_CREATED' }, orderBy: { createdAt: 'asc' } });
+    await raw.issueActivity.update({ where: { id: first.id }, data: { createdAt: ago(25 * 60) } });
+    await due();
+    await read();
+    assert.equal((await filed()).length, 3);
+  });
+
+  await t.test('a routine due several times while nobody read files one issue; one switched off or of a retired seat files none', async () => {
+    await raw.issueActivity.updateMany({ where: { action: 'AGENT_ROUTINE_CREATED' }, data: { createdAt: ago(25 * 60) } });
+    const missed = ago(3 * 60 + 1);
+    await raw.agentRoutine.update({ where: { id: routine.id }, data: { nextDueAt: missed } });
+    await read();
+    assert.equal((await filed()).length, 4);
+    const next = (await raw.agentRoutine.findUniqueOrThrow({ where: { id: routine.id } })).nextDueAt;
+    assert.ok(next > new Date(), 'due again only in the future');
+    assert.equal((next.getTime() - missed.getTime()) % (60 * 60_000), 0, 'at the same minute of the hour as before');
+
+    await raw.agentRoutine.update({ where: { id: routine.id }, data: { nextDueAt: ago(1), enabled: false } });
+    await read();
+    assert.equal((await filed()).length, 4);
+    await raw.agentRoutine.update({ where: { id: routine.id }, data: { enabled: true } });
+    await raw.agentSeat.update({ where: { id: seat.id }, data: { retiredAt: new Date() } });
+    await routines.fireDueRoutines({ user: { id: seat.userId }, workspace: { id: 'w' } });
+    assert.equal((await filed()).length, 4);
+  });
+});
