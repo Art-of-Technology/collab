@@ -8,7 +8,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { withAppAuth, AppAuthContext } from '@/lib/apps/auth-middleware';
 import { tokenIssueReadWhere } from '@/lib/issue-finder';
-import { HandoffError, seatWriteGuard } from '@/lib/agent-seats';
+import { HandoffError, lockSeatWrite, seatWriteGuard } from '@/lib/agent-seats';
 
 /**
  * DELETE /api/apps/auth/issues/:issueIdOrKey/relations/:relationId
@@ -66,9 +66,13 @@ export const DELETE = withAppAuth(
       for (const end of ends) await seatWriteGuard(prisma, context, end.projectId);
       await assertLegacyIssueWriteAllowed(relation.sourceIssueId, relation.targetIssueId);
 
-      // Delete the relation
-      await prisma.issueRelation.delete({
-        where: { id: relationId },
+      // Delete the relation, with both ends decided again on the issues as they are now (CLB-961): an end moved out of the
+      // seat's project since the checks above is refused here. Locked in id order, as a new link locks them.
+      await prisma.$transaction(async tx => {
+        for (const id of [relation.sourceIssueId, relation.targetIssueId].sort()) await lockSeatWrite(tx, context, { issueId: id });
+        await tx.issueRelation.delete({
+          where: { id: relationId },
+        });
       });
 
       // Log activity

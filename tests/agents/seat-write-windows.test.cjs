@@ -7,7 +7,7 @@ const { seatsDatabase } = require('./seats-db.cjs');
 // either lands first and is seen by the check, or waits for the write. Token-facing routes accept only cuid-shaped ids.
 const owner = 'cowner00001', person = 'cperson0001';
 const A = 'cprojecta001', B = 'cprojectb001';
-const scopes = ['issues:read', 'issues:write', 'projects:read', 'projects:write', 'workspace:read', 'workspace:write', 'user:read'];
+const scopes = ['issues:read', 'issues:write', 'projects:read', 'projects:write', 'workspace:read', 'workspace:write', 'user:read', 'context:write'];
 
 let db;
 after(() => db?.stop());
@@ -58,9 +58,19 @@ test('seat write windows', async t => {
     '@/lib/forge/legacy-write-guard': forgeGuard,
     '@/lib/apps/auth-middleware': middleware,
     '@/lib/event-bus': { emitIssueCreated: async () => {}, emitIssueUpdated: async () => {}, emitIssueDeleted: async () => {} },
+    '@/lib/redis': { publishEvent: async () => {} },
+    // An attachment is stored by the Context file code, tested on its own: here it is only recorded.
+    '@/lib/issue-attachments': { attachToIssue: async (userId, issue) => { attached.push(issue.id); return { file: { id: 'file' }, markdown: '' }; } },
+    '@/lib/agent-context-folders': { agentContextFailure: error => ({ status: 500, body: { error: String(error) } }) },
+    '@/lib/rate-limit': { withRateLimit: handler => handler, mediaUploadRateLimit: {} },
   };
+  const attached = [];
   const route = path => load(`src/app/api/apps/auth/${path}/route.ts`, deps, globals);
   const issues = route('issues'), item = route('issues/[issueIdOrKey]'), assign = route('issues/[issueIdOrKey]/assign');
+  const comments = route('issues/[issueIdOrKey]/comments'), relations = route('issues/[issueIdOrKey]/relations'),
+    relation = route('issues/[issueIdOrKey]/relations/[relationId]'), restore = route('issues/[issueIdOrKey]/restore'),
+    workLogs = route('issues/[issueIdOrKey]/work-logs'), workLog = route('issues/[issueIdOrKey]/work-logs/[workLogId]'),
+    attachments = route('issues/[issueIdOrKey]/attachments');
 
   const send = async (handler, token, method, { body, params = {}, query = '' } = {}) => {
     const response = await handler(new Request(`https://collab.test/api${query}`, { method, headers: { Authorization: `Bearer ${token}` },
@@ -127,6 +137,92 @@ test('seat write windows', async t => {
     const again = await send(item.PATCH, devA.token, 'PATCH', { params: { issueIdOrKey: moving.id }, body: { title: 'seat edit' } });
     assert.equal(again.status, 403);
     assert.equal(again.body.error, 'wrong_project');
+  });
+
+  /** A seat's write sent while a person's move of `target` to project B is under way: it must wait for the move. */
+  const duringMove = async (target, request) => {
+    const move = await hold(tx => tx.issue.update({ where: { id: target.id }, data: { projectId: B } }));
+    let pending;
+    try {
+      pending = request();
+      assert.ok(await waits('%Issue%'), "the seat's write waits for the person's move");
+    } finally {
+      move.release();
+      await move.done;
+    }
+    return pending;
+  };
+
+  await t.test("a seat's comment waits for a person's move of the issue to another project and is then refused", async () => {
+    const target = await issue(A);
+    const late = await duringMove(target, () => send(comments.POST, devA.token, 'POST', { params: { issueIdOrKey: target.id }, body: { content: 'seat comment' } }));
+    assert.equal(late.status, 403, JSON.stringify(late.body));
+    assert.equal(late.body.error, 'wrong_project');
+    assert.equal(await prisma.issueComment.count({ where: { issueId: target.id } }), 0);
+    // Nothing else changes in what is allowed: a request the seat filed in another project still takes its comment.
+    const filed = await issue(B, { reporterId: devA.userId, agentRequestRole: 'review' });
+    const reply = await send(comments.POST, devA.token, 'POST', { params: { issueIdOrKey: filed.id }, body: { content: 'on my request' } });
+    assert.equal(reply.status, 201, JSON.stringify(reply.body));
+  });
+
+  await t.test('the same for a relation, a restore, a work log and an attachment', async st => {
+    const other = await issue(A);
+    const spent = async target => (await prisma.issue.findUniqueOrThrow({ where: { id: target.id } })).timeSpentMinutes;
+    const ways = {
+      'relation add': {
+        request: target => send(relations.POST, devA.token, 'POST', { params: { issueIdOrKey: target.id }, body: { targetIssueId: other.id, relationType: 'RELATES_TO' } }),
+        unchanged: async target => assert.equal(await prisma.issueRelation.count({ where: { OR: [{ sourceIssueId: target.id }, { targetIssueId: target.id }] } }), 0),
+      },
+      'relation delete': {
+        setup: target => prisma.issueRelation.create({ data: { sourceIssueId: target.id, targetIssueId: other.id, relationType: 'RELATES_TO', createdBy: owner } }),
+        request: (target, made) => send(relation.DELETE, devA.token, 'DELETE', { params: { issueIdOrKey: target.id, relationId: made.id } }),
+        unchanged: async (target, made) => assert.ok(await prisma.issueRelation.findUnique({ where: { id: made.id } })),
+      },
+      restore: {
+        data: { deletedAt: new Date(), deletedById: person },
+        request: target => send(restore.POST, devA.token, 'POST', { params: { issueIdOrKey: target.id }, query: `?projectId=${A}` }),
+        // A restore runs in a serializable transaction, so the move it waited for is a conflict to reload, as for a delete.
+        refused: [409, 'issue_conflict'],
+        unchanged: async target => assert.notEqual((await prisma.issue.findUniqueOrThrow({ where: { id: target.id } })).deletedAt, null),
+      },
+      'work log add': {
+        request: target => send(workLogs.POST, devA.token, 'POST', { params: { issueIdOrKey: target.id }, body: { timeSpent: 15 } }),
+        unchanged: async target => {
+          assert.equal(await prisma.workLog.count({ where: { issueId: target.id } }), 0);
+          assert.equal(await spent(target), 0);
+        },
+      },
+      'work log change': {
+        data: { timeSpentMinutes: 30 },
+        setup: target => prisma.workLog.create({ data: { issueId: target.id, userId: devA.userId, workspaceId: 'w', timeSpent: 30 } }),
+        request: (target, made) => send(workLog.PATCH, devA.token, 'PATCH', { params: { issueIdOrKey: target.id, workLogId: made.id }, body: { timeSpent: 45 } }),
+        unchanged: async (target, made) => {
+          assert.equal((await prisma.workLog.findUniqueOrThrow({ where: { id: made.id } })).timeSpent, 30);
+          assert.equal(await spent(target), 30);
+        },
+      },
+      'work log delete': {
+        data: { timeSpentMinutes: 30 },
+        setup: target => prisma.workLog.create({ data: { issueId: target.id, userId: devA.userId, workspaceId: 'w', timeSpent: 30 } }),
+        request: (target, made) => send(workLog.DELETE, devA.token, 'DELETE', { params: { issueIdOrKey: target.id, workLogId: made.id } }),
+        unchanged: async (target, made) => {
+          assert.ok(await prisma.workLog.findUnique({ where: { id: made.id } }));
+          assert.equal(await spent(target), 30);
+        },
+      },
+      attachment: {
+        request: target => send(attachments.POST, devA.token, 'POST', { params: { issueIdOrKey: target.id }, body: { name: 'note.txt', contentBase64: 'aGk=' } }),
+        unchanged: async target => assert.ok(!attached.includes(target.id)),
+      },
+    };
+    for (const [way, { data, setup, request, refused = [403, 'wrong_project'], unchanged }] of Object.entries(ways)) await st.test(way, async () => {
+      const target = await issue(A, data);
+      const made = await setup?.(target);
+      const late = await duringMove(target, () => request(target, made));
+      assert.equal(late.status, refused[0], `${way}: ${JSON.stringify(late.body)}`);
+      assert.equal(late.body.error, refused[1], way);
+      await unchanged(target, made);
+    });
   });
 
   await t.test('retiring a seat waits for an assignment to it, and the issue ends unassigned', async () => {
