@@ -248,7 +248,7 @@ test('the Agents page reads the seats a person may see, what each works on and w
     const routines = load('src/lib/agent-routines.ts', {
       zod: require('zod'), 'next/server': {}, '@/lib/prisma': { prisma }, '@/lib/request-session': {}, '@/lib/auth-options': {},
       '@/lib/permissions': {}, '@/lib/slug-resolvers': {}, '@/lib/issue-finder': finder,
-      '@/lib/issue-template-store': {}, '@/lib/issue-templates': {},
+      '@/lib/issue-template-store': {}, '@/lib/issue-templates': {}, '@/lib/event-bus': {},
     });
     const { readRoutines } = load('src/app/(main)/[workspaceId]/agents/[[...tab]]/read-routines.ts', {
       '@/lib/agent-routines': routines, '@/lib/prisma': { prisma }, '@/lib/issue-finder': finder,
@@ -273,5 +273,12 @@ test('the Agents page reads the seats a person may see, what each works on and w
     const view = await readRoutines(owner, 'team');
     assert.equal(view.routines[0].body, 'Routine body');
     assert.deepEqual(plain(view.projects.find(project => project.id === A).seats.map(seat => seat.id)), ['dev-a', 'lead-a', 'rev-a']);
+
+    for (const data of [{ agentMode: 'seats', isArchived: true }, { agentMode: 'handoffs', isArchived: false }]) {
+      await raw.project.update({ where: { id: A }, data });
+      const readOnly = await readRoutines(owner, 'team');
+      assert.equal(readOnly.projects.some(project => project.id === A), false);
+      assert.deepEqual(plain(readOnly.routines.map(row => [row.id, row.body])), [['retired-seat-routine', null]]);
+    }
   });
 });
