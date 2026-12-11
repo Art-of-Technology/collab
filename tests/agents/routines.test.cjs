@@ -431,15 +431,6 @@ test('a due routine files its issue once, and the daily cap stops it', async t =
   const routine = await raw.agentRoutine.create({ data: { workspaceId: 'w', projectId: A, seatId: seat.id, title: 'Tidy branches', body,
     everyMinutes: 60, dailyCap: 2, nextDueAt: ago(1), createdById: owner } });
 
-  await t.test("a person's view of the Agents page creates nothing", async () => {
-    const view = await page.readSeats(owner, 'w');
-    assert.ok(view, 'the owner sees the Agents page');
-    assert.deepEqual(await filed(), []);
-    const after = await raw.agentRoutine.findUniqueOrThrow({ where: { id: routine.id } });
-    assert.equal(after.nextDueAt.getTime(), routine.nextDueAt.getTime(), 'the routine is still due');
-    assert.equal(await raw.issueActivity.count({ where: { action: 'AGENT_ROUTINE_CREATED' } }), 0);
-  });
-
   await t.test('ten inbox reads at the same moment on a due routine create exactly one issue, assigned to its seat, with an AGENT_ROUTINE_CREATED activity', async () => {
     const replies = await Promise.all(Array.from({ length: 10 }, read));
     assert.deepEqual(replies.map(reply => reply.status), Array(10).fill(200));
@@ -499,5 +490,32 @@ test('a due routine files its issue once, and the daily cap stops it', async t =
     await raw.agentSeat.update({ where: { id: seat.id }, data: { retiredAt: new Date() } });
     await routines.fireDueRoutines({ user: { id: seat.userId }, workspace: { id: 'w', name: 'w', slug: 'w' } });
     assert.equal((await filed()).length, 4);
+  });
+
+  await t.test("a person's view of the Agents page creates nothing", async () => {
+    // A due routine of a seat that is not retired, under its cap: the seat's own read would file it.
+    await raw.agentSeat.update({ where: { id: seat.id }, data: { retiredAt: null } });
+    await raw.issueActivity.updateMany({ where: { action: 'AGENT_ROUTINE_CREATED' }, data: { createdAt: ago(25 * 60) } });
+    const due = ago(1);
+    await raw.agentRoutine.update({ where: { id: routine.id }, data: { nextDueAt: due, enabled: true } });
+    const before = (await filed()).length;
+    const activities = () => raw.issueActivity.count({ where: { action: 'AGENT_ROUTINE_CREATED' } });
+    const marked = await activities();
+
+    // The owner's view of the Agents page reads every seat's inbox, this one's too, and files nothing.
+    const view = await page.readSeats(owner, 'w');
+    assert.ok(view, 'the owner sees the Agents page');
+    assert.ok(view.seats.some(entry => entry.id === seat.id), "the page shows the routine's seat");
+    assert.equal((await filed()).length, before);
+    assert.equal((await raw.agentRoutine.findUniqueOrThrow({ where: { id: routine.id } })).nextDueAt.getTime(), due.getTime(), 'the routine is still due');
+    assert.equal(await activities(), marked);
+
+    // Only the seat's own read is the clock: at the same moment, it files the routine's issue.
+    const reply = await read();
+    assert.equal(reply.status, 200);
+    const issues = await filed();
+    assert.equal(issues.length, before + 1, "the seat's own read files the routine that the page left due");
+    assert.equal(issues.at(-1).assigneeId, seat.userId);
+    assert.equal(await activities(), marked + 1);
   });
 });
