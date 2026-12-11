@@ -57,6 +57,15 @@ test('issue mutations reject mass assignment, foreign relations and read-only us
     '@/lib/event-bus': { emitIssueUpdated: async () => {}, emitIssueDeleted: async () => {} },
     '@/utils/html-normalizer': { normalizeDescriptionHTML: value => value },
   };
+  // The seat lock runs the assignment rule in the write's transaction (CLB-965); its row locks need PostgreSQL and are
+  // tested in tests/agents/seat-write-windows.test.cjs. This fixture has no seats, so here it is the rule alone.
+  const rule = load('src/lib/issue-assignee.ts', { './agent-handoffs': { HandoffError: class HandoffError extends Error {
+    constructor(code, message, status = 400) { super(message); this.code = code; this.status = status; } } } });
+  dependencies['@/lib/issue-assignee'] = rule;
+  dependencies['@/lib/agent-seats'] = { lockSeatWrite: async (tx, _caller, { assigneeId }) => {
+    if (assigneeId) await rule.assertAssignable({ ...tx, agentSeat: { findUnique: async () => null } }, { workspaceId: 'own', projectId: 'project', agentRequestRole: null }, assigneeId);
+    return null;
+  } };
   const route = load('src/app/api/issues/[issueId]/route.ts', dependencies, { URL, console });
   const context = { params: Promise.resolve({ issueId: 'issue' }) };
   for (const body of [

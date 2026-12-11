@@ -12,7 +12,8 @@ import { tellIssueEvent, type IssueEvent } from '@/lib/notification-issue-events
 import { getWorkspaceTemplates } from '@/lib/issue-template-store';
 import { ISSUE_SHAPE_SELECT, createRefusal, issueShape, updateRefusal } from '@/lib/issue-template-enforcement';
 import { enqueueLabelHandoff, InvalidIssueLabels } from '@/lib/agent-label-triggers';
-import { assertAssignable, HandoffError } from '@/lib/issue-assignee';
+import { HandoffError } from '@/lib/issue-assignee';
+import { lockSeatWrite } from '@/lib/agent-seats';
 
 const storyPoints = z.number().int().positive();
 
@@ -199,9 +200,6 @@ export async function POST(req: Request) {
           }, { status: 404 });
         }
 
-        if (params.assigneeId) {
-          await assertAssignable(prisma, { workspaceId: workspace.id, projectId: project.id, agentRequestRole: null }, params.assigneeId);
-        }
         await assertLegacyProjectWriteAllowed(project.id);
 
         // The assistant is an agent: it is held to the workspace's issue templates.
@@ -211,6 +209,8 @@ export async function POST(req: Request) {
 
         const labelEvents: IssueEvent[] = [];
         const issue = await prisma.$transaction(async (tx) => {
+          // Who may be assigned, decided with the write (CLB-965): retiring the assignee's seat waits for this transaction.
+          if (params.assigneeId) await lockSeatWrite(tx, { user: { id: currentUser.id } }, { project: { workspaceId: workspace.id, projectId: project.id }, assigneeId: params.assigneeId });
           const issueKey = await allocateIssueKey(tx, project.id);
           const created = await tx.issue.create({
             data: {
