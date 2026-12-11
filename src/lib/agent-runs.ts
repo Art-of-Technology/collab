@@ -745,7 +745,7 @@ async function finish(context: Caller, run: { id: string; issueId: string; seatI
     // (`reviewed`), as before; a review that gives a verdict always gives the pull request and the commit with it.
     const judging = input.outcome === 'done' ? VERDICT_OF[issue.agentRequestRole ?? ''] : undefined;
     if (!judging && (input.verdict || input.reviewed)) throw new HandoffError('invalid_request', 'Only a review or security request that finishes done takes a verdict');
-    const strict = process.env.COLLAB_VERDICT_FIELDS_REQUIRED === 'true';
+    const strict = !!judging && process.env.COLLAB_VERDICT_FIELDS_REQUIRED === 'true';
     const judged = !!judging && (strict || judging.role === 'security' || !!input.verdict || !!input.reviewed);
     const inWords = !strict && judging?.role === 'security' && !!input.reviewed;
     const lacking = judged ? (['verdict', ...inWords ? [] : ['pullRequest', 'headCommit'] as const] as const).filter(name => !input[name]) : [];

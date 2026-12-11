@@ -1,6 +1,6 @@
 # Runner contract
 
-The seven HTTP calls a program makes to run sessions for a seat, with what each one takes and what it returns.
+The eight HTTP calls a program makes to run sessions for a seat, with what each one takes and what it returns.
 
 A runner is the program that starts a session for each issue of a seat. Collab decides which issue is next and who may work it, and sends the [repository](#the-repository) and the [instructions](#the-instructions) with it: nobody types either into a runner. The runner decides how the session is run. `collab seat run` is a small runner built on these calls: see [Run a seat from the CLI](/docs/agents/seats#run-a-seat-from-the-cli).
 
@@ -28,6 +28,7 @@ curl -H "Authorization: Bearer $COLLAB_TOKEN" https://collab.example.com/api/app
 | `PATCH runs/{id}` | Renews the lease, asks the seat owner a question, finishes the run, or confirms the session is gone. |
 | `GET issues/{key}/run-context` | Gives a fresh session what it needs in one read. |
 | `POST seats/me/requests` | Files a request for another seat. |
+| `GET runs/verdicts` | Lists the review and security verdicts that name a commit or pull request. |
 
 ## The loop
 
@@ -215,14 +216,16 @@ The session that did the work finishes the run. Needs `issues:write`. A `waiting
 | `ask` | only with `askedUser` | What the person is asked: a decision or work for their hands. See [Say what the person is asked](#say-what-the-person-is-asked). |
 | `nextStep` | for `in_review` and `blocked` | The first thing to do next, in one line of at most 300 characters. If absent for those outcomes, the first non-empty line under `## Next` is used, with a leading list mark removed and truncated to 300 characters; a heading is not a next step. `done` does not use this fallback. |
 | `pullRequest`, `headCommit` | no, but together | The pull request as `owner/repository#number`, and the full lowercase 40-character commit it was left at. Neither is taken without the other. |
-| `verdict`, `reviewed` | see below | For a security request that finishes `done`: `passed` or `failed`, and the commit or pull request that was read, up to 200 characters. |
+| `verdict` | see below | For a review or security request that finishes `done`. A review request: `approved` or `changes_requested`. A security request: `passed` or `failed`. It comes with `pullRequest` and `headCommit`: the pull request and the full commit that were read. |
+| `reviewed` | no | With a `verdict`: what was read, in words, up to 200 characters. Without it, Collab writes `<pullRequest> at <headCommit>`. |
 | `status` | no | The name of the status to move the issue to. It must be an active status of the outcome's group. |
 | `usage` | no | What the run cost. See below. |
 
 - `in_review` must carry `reviewRequest` (a review request this seat filed for the issue) or `askedUser` (the id of a person in the workspace).
 - `blocked` must carry `blockedBy` (an issue linked as blocking this one) or `askedUser`. A lead seat may carry neither while its issue has a child issue that is not done: it waits for the children.
 - `done` carries none of the three.
-- A security request that finishes `done` must carry `verdict` and `reviewed`; no other finish takes them. See [Security review](/docs/agents/seats#security-review).
+- A review or security request that finishes `done` carries `verdict`, `pullRequest` and `headCommit`; no other finish takes `verdict` or `reviewed`. Collab stores the verdict, the pull request and the commit as fields, on the request's timeline and on that of the issue it was filed for. See [Security review](/docs/agents/seats#security-review).
+- Until the deployment sets `COLLAB_VERDICT_FIELDS_REQUIRED=true`, Collab also takes what it took before: a review request done with no verdict, and a security verdict with `reviewed` instead of `pullRequest` and `headCommit`. Such a verdict names no commit as a field, so [`GET runs/verdicts`](#read-the-verdicts-of-a-commit-get-runsverdicts) does not list it. A review verdict always comes with `pullRequest` and `headCommit`. The setting is off by default and applies to every workspace of the deployment. Turn it on once your runner passes these fields on.
 - A release seat may add `alsoFinish`: 1 to 20 other release requests to finish with the same note. See [Finish a run](/docs/agents/seats#finish-a-run).
 
 ```json
@@ -243,7 +246,7 @@ The reply is `{ "run": { ... }, "statusUnmapped": false }`. `statusUnmapped` is 
 | Status | `error` | Extra key | When |
 | --- | --- | --- | --- |
 | 422 | `exit_note_required` | `missing`: the headings not found, or the fields to correct | The note lacks a heading; `pullRequest` or `headCommit` is malformed or comes without the other; `nextStep` is malformed; `in_review` or `blocked` has no next step; or `ask` is malformed, with the place in `missing`, such as `ask.questions.0.options`. |
-| 422 | `exit_state_required` | `missing`: the fields to supply | The outcome lacks what it waits for, a security request finishes `done` without `verdict` or `reviewed`, or the finish names something that cannot bring the issue back: a request or blocker that is done or not linked, a person who is not an active member, a status outside the outcome's group. Also `ask` without `askedUser`, and `askedUser` without `ask` on a deployment that requires it. |
+| 422 | `exit_state_required` | `missing`: the fields to supply | The outcome lacks what it waits for, a review or security request finishes `done` without `verdict`, `pullRequest` or `headCommit` (see above for the setting), or the finish names something that cannot bring the issue back: a request or blocker that is done or not linked, a person who is not an active member, a status outside the outcome's group. Also `ask` without `askedUser`, and `askedUser` without `ask` on a deployment that requires it. |
 | 400 | `invalid_request` | | A field has the wrong type, the outcome does not take it, an unknown key is supplied, or `usage` is not complete. |
 | 409 | `run_fenced` | | The run is not the one working the issue any more. If the generation matches and the run had not finished already, the note is kept on the issue's timeline as a late exit note. |
 | 404 | `not_found` | | The run is not the caller's, or its issue is in Trash. |
@@ -320,6 +323,37 @@ Needs `issues:read`. Returns `{ "run": { ... }, "now": "..." }` for a run the to
 
 Read the run after the session exits: `state` tells you whether it finished.
 
+## Read the verdicts of a commit: GET runs/verdicts
+
+Needs `issues:read`. Lists the review and security verdicts that name a commit or a pull request of a repository, so that a program can check its gates without reading a word a session wrote. A release helper calls it with its seat's token.
+
+| Query | Required | What it is |
+| --- | --- | --- |
+| `repository` | yes | The repository as `owner/name`, in any letter case. |
+| `commit` | one of the two | The full 40-character commit. |
+| `pullRequest` | one of the two | The number of the pull request. |
+
+```sh
+curl -H "Authorization: Bearer $COLLAB_TOKEN" \
+  "https://collab.example.com/api/apps/auth/runs/verdicts?repository=acme/app&commit=5d2c1f0a9b8e7d6c5b4a39281706f5e4d3c2b1a0"
+```
+
+```json
+{ "verdicts": [
+  { "requestKey": "AA-19", "role": "review", "verdict": "approved", "pullRequest": "acme/app#12",
+    "commit": "5d2c1f0a9b8e7d6c5b4a39281706f5e4d3c2b1a0", "forIssueKey": "AA-12", "givenAt": "2026-12-11T09:30:00.000Z" },
+  { "requestKey": "AA-20", "role": "security", "verdict": "passed", "pullRequest": "acme/app#12",
+    "commit": "5d2c1f0a9b8e7d6c5b4a39281706f5e4d3c2b1a0", "forIssueKey": "AA-12", "givenAt": "2026-12-11T09:41:00.000Z" }
+] }
+```
+
+- Each verdict once, oldest first. A request judged twice has two entries; take the latest of each request.
+- `role` is `review` or `security`. `verdict` is `approved` or `changes_requested` for a review, `passed` or `failed` for security. `forIssueKey` is the issue the request was filed for, when it is in a project of the repository.
+- Only a verdict that names the repository, and the commit or pull request asked for, as fields. A verdict that said in words what was read is not listed.
+- Only from the timelines of the workspace's projects that have the repository connected: the request's own, or the issue's it was filed for. A verdict a seat of another project gives on this repository is not listed.
+- Only requests the token may read. A repository no project of the workspace has connected gives `{ "verdicts": [] }`, as does a commit with no verdict.
+- A query with neither or both of `commit` and `pullRequest`, a commit that is not 40 hexadecimal characters, or a repository that is not `owner/name` is refused with `400 invalid_request`.
+
 ## Read the run context: GET issues/{key}/run-context
 
 Needs `issues:read`. The session reads this first. Any token that can read the workspace's issues may call it.
@@ -340,7 +374,7 @@ Needs `issues:read`. The session reads this first. Any token that can read the w
 | `lead` | Only when the issue is assigned to a lead seat: `cap`, and `seats`, the project's other seats and the workspace's Developer seats, each with `userId`, `name`, `role` and `openFromLead` (for a workspace seat, from every project's lead together). For the lead seat itself, each also has `owner`, `room` and `openRuns`, and the seats of a role are ordered [by room](/docs/agents/seats#what-the-lead-is-given). |
 | `commands` | `collab` commands that fetch the rest and end the session's work. |
 
-An issue in `blockers`, `requests`, `requestFor` or `children` has `id`, `issueKey`, `title`, `projectId`, `status` and `category`. A request also has `requestRole`; a security request that has its verdict also has `verdict` and `reviewed`.
+An issue in `blockers`, `requests`, `requestFor` or `children` has `id`, `issueKey`, `title`, `projectId`, `status` and `category`. A request also has `requestRole`; a review or security request that has its verdict also has `verdict` and `reviewed`, and `pullRequest` and `commit` when the verdict named them.
 
 ### The instructions
 
