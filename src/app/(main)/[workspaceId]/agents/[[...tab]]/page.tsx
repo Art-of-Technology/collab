@@ -3,15 +3,17 @@ import { getServerSession } from '@/lib/request-session';
 import { authOptions } from '@/lib/auth';
 import { readRunnersTab, readSeats, usesHandoffs } from '@/lib/agents-page';
 import { readAgentFloor } from '@/lib/agent-floor';
+import { readToday } from '@/lib/agents-today';
 import { AgentSeatsView } from '@/components/agents/AgentSeatsView';
 import { AgentRunnersView } from '@/components/agents/AgentRunnersView';
+import { AgentsTodayView } from '@/components/agents/AgentsTodayView';
 import { SeatRuleSwitch } from '@/components/agents/SeatRuleSwitch';
 import { AgentsTabs } from '@/components/agents/AgentsTabs';
 import { OrganisationFloor } from '@/components/agents/floor/OrganisationFloor';
 
 export const dynamic = 'force-dynamic';
 
-// The Agents page: /agents is the Seats tab, /agents/inbox, /agents/floor and /agents/runners the others. The old handoff inbox stays at /agent-inbox.
+// The Agents page: /agents is the Seats tab, /agents/inbox, /agents/today, /agents/floor and /agents/runners the others. The old handoff inbox stays at /agent-inbox.
 export default async function AgentsPage({ params }: { params: Promise<{ workspaceId: string; tab?: string[] }> }) {
   const session = await getServerSession(authOptions);
   if (!session?.user?.id) redirect('/login');
@@ -36,6 +38,11 @@ export default async function AgentsPage({ params }: { params: Promise<{ workspa
       <SeatRuleSwitch workspaceId={view.workspace.id} />
       <AgentRunnersView workspaceId={view.workspace.id} me={session.user.id} people={view.people} />
     </main>;
+  }
+  if (tab === 'today') {
+    const view = await readToday(session.user.id, workspaceId);
+    if (!view) notFound();
+    return <AgentsTodayView view={view} handoffs={await usesHandoffs(view.workspace.id)} />;
   }
   if (tab !== 'seats' && tab !== 'inbox') notFound();
   const view = await readSeats(session.user.id, workspaceId);
