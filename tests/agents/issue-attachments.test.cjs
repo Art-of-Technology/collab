@@ -130,7 +130,7 @@ test('an agent attaches a file to an issue', async t => {
       await started;
       move = prisma.issue.update({ where: { id: target.id }, data: { projectId: B } });
       const moved = await Promise.race([move.then(() => 'moved'), new Promise(resolve => setTimeout(resolve, 3000, 'waiting'))]);
-      assert.equal(moved, 'moved', "the person's move waits while the seat's file is stored");
+      assert.equal(moved, 'moved', "the person's move must not wait while the seat's file is stored");
     } finally {
       letGo();
       await move;
