@@ -22,7 +22,7 @@ import { TEMPLATE_FIELDS } from '@/lib/issue-templates';
 import { getWorkspaceTemplates } from '@/lib/issue-template-store';
 import { ISSUE_SHAPE_SELECT, TemplateRefused, issueShape, updateRefusal } from '@/lib/issue-template-enforcement';
 import { assertAssignable, HandoffError } from '@/lib/issue-assignee';
-import { assertTokenMayAssign, fromLeads, LEAD_CAP, leadPlaces, NOT_DONE, seatWriteGuard } from '@/lib/agent-seats';
+import { assertTokenMayAssign, fromLeads, LEAD_CAP, leadPlaces, lockSeatWrite, NOT_DONE, seatWriteGuard } from '@/lib/agent-seats';
 
 class InvalidMilestoneDates extends Error {}
 
@@ -367,6 +367,9 @@ export const PATCH = withAppAuth(
       let placedByLead = false;
       const labelEvents: IssueEvent[] = [];
       const updatedIssue = await prisma.$transaction(async tx => {
+        // The seat rules again, decided with the write on the issue as it is now (CLB-957): moved to another project or
+        // given a retired seat since the checks above, it is refused here.
+        await lockSeatWrite(tx, context, { issueId: existingIssue.id, assigneeId: updateData.assigneeId });
         if (updateData.milestoneId || updateData.type || updateData.startDate !== undefined || updateData.dueDate !== undefined) {
           const current = await tx.issue.findUniqueOrThrow({
             where: { id: existingIssue.id }, select: { projectId: true, workspaceId: true, type: true, startDate: true, dueDate: true },
@@ -560,11 +563,15 @@ export const DELETE = withAppAuth(
       if (!projectId) throw new IssueTrashError(400, 'Project is required');
       await seatWriteGuard(prisma, context, projectId);
       const deletedIssue = await changeIssueTrash({ idOrKey: (await params).issueIdOrKey,
-        workspaceId: context.workspace.id, projectId, action: 'TRASHED',
+        workspaceId: context.workspace.id, projectId, action: 'TRASHED', guard: (tx, issue) => lockSeatWrite(tx, context, { issueId: issue.id }),
         actor: { userId: context.user.id, client: 'app', appId: context.app.id, installationId: context.installation.id } });
       return NextResponse.json({ message: 'Issue moved to Trash', deletedIssue });
     } catch (error) {
       if (error instanceof HandoffError) return NextResponse.json({ error: error.code, error_description: error.message }, { status: error.status });
+      // A lost race reported by the seat check's row lock, as in PATCH.
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2010' && error.meta?.code === '40001') {
+        return NextResponse.json({ error: 'issue_conflict', error_description: 'Issue changed; reload and retry' }, { status: 409 });
+      }
       return issueTrashErrorResponse(error, 'app');
     }
   },

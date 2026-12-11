@@ -66,6 +66,8 @@ export async function changeIssueTrash(input: {
   action: 'TRASHED' | 'RESTORED' | 'PURGED';
   actor: IssueDeletionActor;
   confirmIssueKey?: string;
+  /** Runs in the transaction on the issue found, before anything is written: a seat's write is checked there (CLB-957). */
+  guard?: (tx: Prisma.TransactionClient, issue: { id: string }) => Promise<unknown>;
 }) {
   const { actor, action } = input;
   if (action === 'PURGED' && actor.client !== 'browser') throw new IssueTrashError(403, 'Permanent deletion requires an administrator browser session');
@@ -77,6 +79,7 @@ export async function changeIssueTrash(input: {
         OR: [{ id: input.idOrKey }, { issueKey: input.idOrKey }] },
     });
     if (!issue) throw new IssueTrashError(404, 'Issue not found in the selected project');
+    await input.guard?.(tx, issue);
     if (action === 'PURGED') {
       if (!scope.canPurge) throw new IssueTrashError(403, 'Only workspace administrators can permanently delete issues');
       if (input.confirmIssueKey !== (issue.issueKey || issue.id)) throw new IssueTrashError(400, 'Type the exact issue key to permanently delete it');

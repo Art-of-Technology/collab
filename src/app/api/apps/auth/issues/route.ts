@@ -25,7 +25,7 @@ import { tellIssueEvent, type IssueEvent } from '@/lib/notification-issue-events
 import { getWorkspaceTemplates } from '@/lib/issue-template-store';
 import { createRefusal, issueShape } from '@/lib/issue-template-enforcement';
 import { assertAssignable, HandoffError } from '@/lib/issue-assignee';
-import { assertTokenMayAssign, assignCapReached, lockSeatHandoffCap, recordSeatHandoff, seatWriteGuard } from '@/lib/agent-seats';
+import { assertTokenMayAssign, assignCapReached, lockSeatHandoffCap, lockSeatWrite, recordSeatHandoff, seatWriteGuard } from '@/lib/agent-seats';
 
 // Schema for creating new issues
 const CreateIssueSchema = z.object({
@@ -285,6 +285,8 @@ export const POST = withAppAuth(
       let capped = false;
       const labelEvents: IssueEvent[] = [];
       const newIssue = await prisma.$transaction(async (tx) => {
+        // The seat rules again, decided with the write (CLB-957): a seat retired since the checks above is refused here.
+        await lockSeatWrite(tx, context, { project: { workspaceId: context.workspace.id, projectId: project.id }, assigneeId: issueData.assigneeId });
         await validateMilestone(tx, { projectId: project.id, workspaceId: context.workspace.id }, issueData.milestoneId);
         if (issueData.labels?.length) await lockSeatHandoffCap(tx, context.user.id);
         capped = !!issueData.assigneeId && await assignCapReached(tx, context, issueData.assigneeId);

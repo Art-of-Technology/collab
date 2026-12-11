@@ -140,9 +140,27 @@ test('lead seat: assigns its project\'s issues to seats, within a limit, and is 
     assert.deepEqual(await race(retired, () => raw.agentSeat.update({ where: { id: lead.id }, data: { retiredAt: new Date() } })), [403, 'seat_scope']);
     assert.equal(await holder(retired), null);
     await raw.agentSeat.update({ where: { id: lead.id }, data: { retiredAt: null } });
-    // A seat's row written while the placement runs (its inbox stamps it) is a conflict to retry, not a server error.
+    // A seat's row written while the placement runs (its inbox stamps it) is a conflict to retry, not a server error. The
+    // placement holds the seat rows from its first statement (CLB-957), so the stamp is under way when it starts, and it waits for it.
     const stamped = await issue(A);
-    assert.deepEqual(await race(stamped, () => raw.agentSeat.update({ where: { id: devA.id }, data: { lastSeenAt: new Date() } }), true), [409, 'issue_conflict']);
+    let stamping;
+    const stamp = async () => {
+      let release, ready;
+      const held = new Promise(resolve => { release = resolve; });
+      const started = new Promise(resolve => { ready = resolve; });
+      stamping = raw.$transaction(async tx => { await tx.agentSeat.update({ where: { id: devA.id }, data: { lastSeenAt: new Date() } }); ready(); await held; }, { timeout: 15000 });
+      await started;
+      // Let the stamp end once the placement waits for it.
+      (async () => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline && !(await raw.$queryRaw`SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%AgentSeat%FOR SHARE%' AND pid <> pg_backend_pid()`).length) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        release();
+      })();
+    };
+    assert.deepEqual(await race(stamped, stamp), [409, 'issue_conflict']);
+    await stamping;
     assert.equal(await holder(stamped), null);
     assert.deepEqual(await give(lead.token, stamped, devA.userId), [200, undefined]);
   });
