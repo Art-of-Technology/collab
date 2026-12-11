@@ -58,14 +58,15 @@ test('routines: save, list, change and switch off, with the template check', asy
     '@/lib/issue-finder': load('src/lib/issue-finder.ts', { '@/lib/prisma': { prisma } }),
     '@/lib/issue-templates': templates,
     '@/lib/issue-template-store': load('src/lib/issue-template-store.ts', { '@/lib/prisma': { prisma }, '@/lib/issue-templates': templates }) };
-  const routines = deps['@/lib/agent-routines'] = load('src/lib/agent-routines.ts', deps, { Date });
+  const routines = deps['@/lib/agent-routines'] = load('src/lib/agent-routines.ts', deps, { Date, URL, process: { env: { NEXTAUTH_URL: 'https://collab.test' } } });
   const list = load('src/app/api/workspaces/[workspaceId]/projects/[projectSlug]/routines/route.ts', deps);
   const one = load('src/app/api/workspaces/[workspaceId]/projects/[projectSlug]/routines/[routineId]/route.ts', deps);
 
-  /** Calls a route as the signed-in person `as`: the status and the body. */
-  const call = async (as, handler, method, input, params) => {
+  /** Calls a route as the signed-in person `as`, from Collab's own page unless `headers` say otherwise: the status and the body. */
+  const fromCollab = { origin: 'https://collab.test', 'content-type': 'application/json' };
+  const call = async (as, handler, method, input, params, headers = fromCollab) => {
     user = as;
-    const request = new Request('https://collab.test/api', { method, ...(input !== undefined && { body: JSON.stringify(input) }) });
+    const request = new Request('https://collab.test/api', { method, headers, ...(input !== undefined && { body: JSON.stringify(input) }) });
     const reply = await handler(request, { params: Promise.resolve({ workspaceId: 'w-slug', projectSlug: 'p', ...params }) });
     return [reply.status, await reply.json()];
   };
@@ -130,11 +131,34 @@ test('routines: save, list, change and switch off, with the template check', asy
       assert.equal((await remove(as, row.id))[0], code);
     }
     user = owner;
-    assert.equal((await one.PATCH(new Request('https://collab.test/api', { method: 'PATCH', body: '{"enabled":false}' }),
+    assert.equal((await one.PATCH(new Request('https://collab.test/api', { method: 'PATCH', headers: fromCollab, body: '{"enabled":false}' }),
       { params: Promise.resolve({ workspaceId: 'w-slug', projectSlug: 'q', routineId: row.id }) })).status, 404);
     // Nor is it moved to a seat outside the project.
     assert.deepEqual((await change(owner, row.id, { seatId: 'seat-q' }))[1].error, 'seat_unavailable');
     assert.deepEqual(plain(await stored()), plain([row]));
+  });
+
+  await t.test("a routine is saved, changed and deleted only from Collab's own page", async () => {
+    const [row] = await stored();
+    // A page elsewhere can send the person's session with a form or plain text, but not this origin with JSON.
+    for (const headers of [{}, { 'content-type': 'application/json' }, { origin: 'https://elsewhere.test', 'content-type': 'application/json' },
+      { origin: 'null', 'content-type': 'application/json' }, { origin: 'https://collab.test' }, { origin: 'https://collab.test', 'content-type': 'text/plain' },
+      { origin: 'https://collab.test', 'content-type': 'application/x-www-form-urlencoded' }]) {
+      const label = JSON.stringify(headers);
+      assert.deepEqual((await call(owner, list.POST, 'POST', routine, {}, headers)).map((part, index) => index ? part.error : part), [403, 'same_origin'], label);
+      assert.deepEqual((await call(owner, one.PATCH, 'PATCH', { enabled: false }, { routineId: row.id }, headers)).map((part, index) => index ? part.error : part),
+        [403, 'same_origin'], label);
+    }
+    // A delete carries no body: only its origin counts.
+    for (const headers of [{}, { origin: 'https://elsewhere.test' }]) {
+      assert.deepEqual((await call(owner, one.DELETE, 'DELETE', undefined, { routineId: row.id }, headers)).map((part, index) => index ? part.error : part),
+        [403, 'same_origin'], JSON.stringify(headers));
+    }
+    assert.deepEqual(plain(await stored()), plain([row]));
+    // Reading stays open to the page and to a link alike.
+    assert.equal((await call(member, list.GET, 'GET', undefined, {}, {}))[0], 200);
+    assert.equal((await call(owner, list.POST, 'POST', routine, {}, { origin: 'https://collab.test', 'content-type': 'application/json; charset=utf-8' }))[0], 201);
+    await prisma.agentRoutine.deleteMany({ where: { id: { not: row.id } } });
   });
 
   await t.test('the interval has a minimum, and a malformed body is refused', async () => {

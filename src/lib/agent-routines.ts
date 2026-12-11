@@ -76,6 +76,18 @@ export async function routineScope(params: Promise<{ workspaceId: string; projec
   return { workspaceId, projectId: project.id, actorId };
 }
 
+/**
+ * Only Collab's own page saves, changes or deletes a routine: a page elsewhere can send a form or plain text with the
+ * person's session, but not a request with this origin, nor JSON. A delete carries no body, so only its origin counts.
+ */
+export function fromCollab(request: Request, json: boolean) {
+  const origin = new URL(process.env.NEXTAUTH_URL || request.url).origin;
+  if (request.headers.get('origin') !== origin
+    || (json && request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json')) {
+    throw new RoutineError('same_origin', 'Routines are saved from Collab itself', 403);
+  }
+}
+
 /** Refuses a body that lacks a section the workspace's Task template requires, naming them. */
 async function checkBody(workspaceId: string, body: string) {
   const sections = missingSections((await getWorkspaceTemplates(workspaceId)).templates.TASK, body);
