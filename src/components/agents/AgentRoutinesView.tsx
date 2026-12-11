@@ -111,6 +111,10 @@ export function AgentRoutinesView({ view }: { view: RoutinesView }) {
   }
 
   async function save(project: Project, change: Change, routine?: Routine) {
+    if (change.spendCapUSD === 0) {
+      setError({ routineId: routine?.id, message: 'Enter a spend cap greater than zero or leave it blank.' });
+      return;
+    }
     setSaving(true);
     setError(null);
     const path = `/api/workspaces/${encodeURIComponent(view.workspace.id)}/projects/${encodeURIComponent(project.slug)}/routines`;

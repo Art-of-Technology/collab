@@ -444,6 +444,11 @@ test('a refused save shows which template section is missing', async () => {
     const form = document.querySelector('form');
     form.elements.title.value = 'Check labels';
     form.elements.body.value = '## What\n\nReview the labels.';
+    form.elements.spendCapUSD.value = '0';
+    await React.act(async () => button('Save routine').click());
+    assert.deepEqual(calls, []);
+    assert.match(form.querySelector('[role="alert"]').textContent, /greater than zero/);
+    form.elements.spendCapUSD.value = '';
     await React.act(async () => button('Save routine').click());
     assert.deepEqual(calls, [['/api/workspaces/ws/projects/collab/routines', 'POST', {
       seatId: 'seat-dev', title: 'Check labels', body: '## What\n\nReview the labels.', everyMinutes: 60, dailyCap: 3, spendCapUSD: null,
