@@ -1,0 +1,185 @@
+const { test, after } = require('node:test');
+const assert = require('node:assert/strict');
+const { load } = require('../security/helpers.cjs');
+const { seatsDatabase } = require('./seats-db.cjs');
+
+// The owner and the assigner may assign issues in w; the member may not; the stranger is in another workspace;
+// seatAccount is a seat's own account, made an admin of w so only being a seat refuses it.
+const owner = 'cowner00001', assigner = 'cassigner01', member = 'cmember0001', stranger = 'cstranger01', seatAccount = 'cseatuser01';
+const dev = 'cseatdev001', otherProject = 'cseatother1', retired = 'cseatretir1', wide = 'cseatwide01', strangerSeat = 'cseatx00001';
+// A body with every section the standard Task template requires.
+const body = '## What\nTidy the stale branches.\n\n## Why\nThey hide real work.\n\n## Done when\nNo branch older than 30 days is left.';
+
+let db;
+after(() => db?.stop());
+
+test('routines: save, list, change and switch off, with the template check', async t => {
+  db = await seatsDatabase(async prisma => {
+    await prisma.user.createMany({ data: [owner, assigner, member, stranger, seatAccount, dev, otherProject, retired, wide, strangerSeat].map(id => ({ id, name: id })) });
+    await prisma.workspace.create({ data: { id: 'w', name: 'w', slug: 'w-slug', ownerId: owner } });
+    await prisma.workspace.create({ data: { id: 'x', name: 'x', slug: 'x', ownerId: stranger } });
+    await prisma.workspaceMember.createMany({ data: [
+      { workspaceId: 'w', userId: assigner, role: 'ADMIN' }, { workspaceId: 'w', userId: member }, { workspaceId: 'w', userId: seatAccount, role: 'ADMIN' }] });
+    await prisma.rolePermission.create({ data: { workspaceId: 'w', role: 'ADMIN', permission: 'ASSIGN_TASK' } });
+    await prisma.project.createMany({ data: [
+      { id: 'p', workspaceId: 'w', name: 'P', slug: 'p', issuePrefix: 'P' },
+      { id: 'q', workspaceId: 'w', name: 'Q', slug: 'q', issuePrefix: 'Q' },
+      { id: 'xp', workspaceId: 'x', name: 'XP', slug: 'p', issuePrefix: 'XP' }] });
+  });
+  const { prisma } = db;
+  await prisma.agentSeat.createMany({ data: [
+    { id: 'seat-dev', workspaceId: 'w', projectId: 'p', role: 'developer', userId: dev, name: 'Dev' },
+    { id: 'seat-self', workspaceId: 'w', projectId: 'p', role: 'developer', userId: seatAccount, name: 'Self' },
+    { id: 'seat-q', workspaceId: 'w', projectId: 'q', role: 'developer', userId: otherProject, name: 'Q dev' },
+    { id: 'seat-retired', workspaceId: 'w', projectId: 'p', role: 'developer', userId: retired, name: 'Gone', retiredAt: new Date() },
+    { id: 'seat-wide', workspaceId: 'w', projectId: null, role: 'reviewer', userId: wide, name: 'Wide' },
+    { id: 'seat-x', workspaceId: 'x', projectId: 'xp', role: 'developer', userId: strangerSeat, name: 'X dev' }] });
+
+  let user = owner;
+  const plain = value => JSON.parse(JSON.stringify(value));
+  const templates = load('src/lib/issue-templates.ts', { '@/lib/comment-html': load('src/lib/comment-html.ts', { 'isomorphic-dompurify': { default: require('isomorphic-dompurify') }, marked: require('marked') }) });
+  const deps = { zod: require('zod'), 'next/server': { NextResponse: Response }, '@/lib/prisma': { prisma },
+    '@/lib/request-session': { getServerSession: async () => user ? { user: { id: user } } : null }, '@/lib/auth-options': { authOptions: {} },
+    '@/lib/permissions': load('src/lib/permissions.ts', { './prisma': { prisma } }),
+    '@/lib/slug-resolvers': load('src/lib/slug-resolvers.ts', { '@/lib/prisma': { prisma }, '@/lib/url-utils': load('src/lib/url-utils.ts') }),
+    '@/lib/issue-finder': load('src/lib/issue-finder.ts', { '@/lib/prisma': { prisma } }),
+    '@/lib/issue-templates': templates,
+    '@/lib/issue-template-store': load('src/lib/issue-template-store.ts', { '@/lib/prisma': { prisma }, '@/lib/issue-templates': templates }) };
+  const routines = deps['@/lib/agent-routines'] = load('src/lib/agent-routines.ts', deps, { Date });
+  const list = load('src/app/api/workspaces/[workspaceId]/projects/[projectSlug]/routines/route.ts', deps);
+  const one = load('src/app/api/workspaces/[workspaceId]/projects/[projectSlug]/routines/[routineId]/route.ts', deps);
+
+  /** Calls a route as the signed-in person `as`: the status and the body. */
+  const call = async (as, handler, method, input, params) => {
+    user = as;
+    const request = new Request('https://collab.test/api', { method, ...(input !== undefined && { body: JSON.stringify(input) }) });
+    const reply = await handler(request, { params: Promise.resolve({ workspaceId: 'w-slug', projectSlug: 'p', ...params }) });
+    return [reply.status, await reply.json()];
+  };
+  const save = (as, input, params) => call(as, list.POST, 'POST', input, params);
+  const read = (as, params) => call(as, list.GET, 'GET', undefined, params);
+  const change = (as, routineId, input) => call(as, one.PATCH, 'PATCH', input, { routineId });
+  const remove = (as, routineId) => call(as, one.DELETE, 'DELETE', undefined, { routineId });
+  const stored = () => prisma.agentRoutine.findMany({ orderBy: { createdAt: 'asc' } });
+  const routine = { seatId: 'seat-dev', title: 'Tidy branches', body, everyMinutes: 1440 };
+  const fields = ['id', 'seatId', 'title', 'body', 'everyMinutes', 'dailyCap', 'spendCapUSD', 'nextDueAt', 'enabled', 'pausedReason'];
+
+  await t.test('a routine whose body lacks the sections the issue template requires is refused when saved', async () => {
+    const [status, reply] = await save(owner, { ...routine, body: '## What\nTidy the stale branches.\n\n## Why\n\n## Notes\nnone' });
+    assert.equal(status, 422);
+    assert.equal(reply.error, 'template_required');
+    assert.deepEqual(reply.missingSections, ['Why', 'Done when']);
+    assert.deepEqual(await stored(), []);
+    // The workspace's own Task template is the one that counts.
+    await prisma.issueTemplate.create({ data: { workspaceId: 'w', issueType: 'TASK', version: 2, requiredFields: [],
+      sections: [{ title: 'Goal', required: true, guidance: 'g' }, { title: 'Checks', required: true, guidance: 'c' }] } });
+    const [again, refused] = await save(owner, routine);
+    assert.deepEqual([again, refused.error, refused.missingSections], [422, 'template_required', ['Goal', 'Checks']]);
+    const [saved] = await save(owner, { ...routine, body: '## Goal\nNo stale branches.\n\n## Checks\nNone older than 30 days.' });
+    assert.equal(saved, 201);
+    // A change of the body is checked the same way, and changes nothing when refused.
+    const [first] = await stored();
+    const [changed, why] = await change(owner, first.id, { body: '## Goal\nOnly a goal.' });
+    assert.deepEqual([changed, why.error, why.missingSections], [422, 'template_required', ['Checks']]);
+    assert.equal((await stored())[0].body, first.body);
+    await prisma.issueTemplate.deleteMany({});
+    await prisma.agentRoutine.deleteMany({});
+  });
+
+  await t.test('only a person who may assign issues in the project saves a routine, and only for a seat of that project', async () => {
+    // A member without the assign permission, a seat's own account, someone outside the workspace, nobody signed in.
+    assert.equal((await save(member, routine))[0], 403);
+    assert.equal((await save(seatAccount, routine))[0], 403);
+    assert.equal((await save(stranger, routine))[0], 404);
+    assert.equal((await save(null, routine))[0], 401);
+    // A retired seat, another project's seat, a workspace-wide seat, another workspace's seat, a seat that does not exist.
+    for (const seatId of ['seat-retired', 'seat-q', 'seat-wide', 'seat-x', 'seat-none']) {
+      const [status, reply] = await save(owner, { ...routine, seatId });
+      assert.deepEqual([status, reply.error], [422, 'seat_unavailable'], seatId);
+    }
+    assert.deepEqual(await stored(), []);
+
+    // A person who may assign saves it: enabled, the daily cap 3 when left out, due one interval from now.
+    const before = Date.now();
+    const [status, reply] = await save(assigner, routine);
+    assert.equal(status, 201);
+    assert.deepEqual(Object.keys(reply.routine).sort(), [...fields].sort());
+    assert.deepEqual(plain({ ...reply.routine, id: undefined, nextDueAt: undefined }),
+      { seatId: 'seat-dev', title: 'Tidy branches', body, everyMinutes: 1440, dailyCap: 3, spendCapUSD: null, enabled: true, pausedReason: null });
+    const due = Date.parse(reply.routine.nextDueAt);
+    assert.ok(due >= before + 1440 * 60_000 && due <= Date.now() + 1440 * 60_000);
+    const [row] = await stored();
+    assert.deepEqual([row.workspaceId, row.projectId, row.createdById], ['w', 'p', assigner]);
+
+    // Nobody else changes or deletes it, and a project's routine is not reached through another project.
+    for (const [as, code] of [[member, 403], [seatAccount, 403], [stranger, 404], [null, 401]]) {
+      assert.equal((await change(as, row.id, { enabled: false }))[0], code);
+      assert.equal((await remove(as, row.id))[0], code);
+    }
+    user = owner;
+    assert.equal((await one.PATCH(new Request('https://collab.test/api', { method: 'PATCH', body: '{"enabled":false}' }),
+      { params: Promise.resolve({ workspaceId: 'w-slug', projectSlug: 'q', routineId: row.id }) })).status, 404);
+    // Nor is it moved to a seat outside the project.
+    assert.deepEqual((await change(owner, row.id, { seatId: 'seat-q' }))[1].error, 'seat_unavailable');
+    assert.deepEqual(plain(await stored()), plain([row]));
+  });
+
+  await t.test('the interval has a minimum, and a malformed body is refused', async () => {
+    assert.equal(routines.ROUTINE_MIN_MINUTES, 60);
+    for (const input of [{ ...routine, everyMinutes: 59 }, { ...routine, everyMinutes: 60.5 }, { ...routine, dailyCap: 0 }, { ...routine, spendCapUSD: -1 },
+      { ...routine, title: '  ' }, { ...routine, enabled: false }, { ...routine, nextDueAt: new Date().toISOString() }, { title: 'x' }]) {
+      assert.equal((await save(owner, input))[0], 400, JSON.stringify(input));
+    }
+    assert.equal((await stored()).length, 1);
+    const [status, reply] = await save(owner, { ...routine, everyMinutes: 60, dailyCap: 5, spendCapUSD: 2.5 });
+    assert.equal(status, 201);
+    assert.deepEqual([reply.routine.everyMinutes, reply.routine.dailyCap, reply.routine.spendCapUSD], [60, 5, 2.5]);
+    assert.equal((await change(owner, reply.routine.id, { everyMinutes: 30 }))[0], 400);
+  });
+
+  await t.test("a project's members list its routines; a person who may assign changes, switches off and on, and deletes one", async () => {
+    const [first, second] = await stored();
+    const [status, reply] = await read(member);
+    assert.equal(status, 200);
+    assert.deepEqual(reply.routines.map(entry => entry.id), [first.id, second.id]);
+    assert.deepEqual(Object.keys(reply.routines[0]).sort(), [...fields].sort());
+    assert.equal((await read(stranger))[0], 404);
+    assert.equal((await read(null))[0], 401);
+    assert.deepEqual((await read(owner, { projectSlug: 'q' }))[1], { routines: [] });
+
+    // A changed interval is due one new interval from now.
+    const before = Date.now();
+    const [changed, now] = await change(owner, first.id, { title: 'Prune branches', everyMinutes: 120, dailyCap: 2, spendCapUSD: 1.25 });
+    assert.equal(changed, 200);
+    assert.deepEqual([now.routine.title, now.routine.everyMinutes, now.routine.dailyCap, now.routine.spendCapUSD], ['Prune branches', 120, 2, 1.25]);
+    assert.ok(Date.parse(now.routine.nextDueAt) >= before + 120 * 60_000);
+    assert.equal((await change(owner, first.id, { spendCapUSD: null }))[1].routine.spendCapUSD, null);
+
+    // Switched off, then, after something paused it with a reason, on again: switching on clears the reason.
+    assert.equal((await change(owner, first.id, { enabled: false }))[1].routine.enabled, false);
+    await prisma.agentRoutine.update({ where: { id: first.id }, data: { pausedReason: 'Spend cap reached' } });
+    const [, on] = await change(assigner, first.id, { enabled: true });
+    assert.deepEqual([on.routine.enabled, on.routine.pausedReason], [true, null]);
+
+    // A routine whose seat was retired is not switched on again until it names a seat of the project.
+    await prisma.agentRoutine.update({ where: { id: first.id }, data: { enabled: false } });
+    await prisma.agentSeat.update({ where: { id: 'seat-dev' }, data: { retiredAt: new Date() } });
+    assert.equal((await change(owner, first.id, { enabled: true }))[1].error, 'seat_unavailable');
+    assert.equal((await change(owner, first.id, { enabled: true, seatId: 'seat-self' }))[1].routine.seatId, 'seat-self');
+
+    assert.equal((await change(owner, 'nope', { enabled: false }))[0], 404);
+    assert.deepEqual(await remove(owner, first.id), [200, { id: first.id }]);
+    assert.equal((await remove(owner, first.id))[0], 404);
+    assert.deepEqual((await stored()).map(row => row.id), [second.id]);
+  });
+
+  await t.test('the library lists the routines of a set of projects', async () => {
+    const [left] = await stored();
+    await prisma.agentSeat.update({ where: { id: 'seat-dev' }, data: { retiredAt: null } });
+    const [, q] = await save(owner, { ...routine, seatId: 'seat-q' }, { projectSlug: 'q' });
+    const listed = await routines.listRoutines(prisma, ['p', 'q']);
+    assert.deepEqual(plain(listed.map(entry => [entry.id, entry.projectId])), [[left.id, 'p'], [q.routine.id, 'q']]);
+    assert.deepEqual(plain(await routines.listRoutines(prisma, ['q'])).map(entry => entry.id), [q.routine.id]);
+    assert.deepEqual(plain(await routines.listRoutines(prisma, [])), []);
+  });
+});
