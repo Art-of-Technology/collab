@@ -1,6 +1,6 @@
-import { prisma } from '@/lib/prisma';
-import { ContextFolderError, createContextFolder } from '@/lib/context-folders';
-import { fileName, uploadContextFile } from '@/lib/context-files';
+import type { Prisma } from '@prisma/client';
+import { ContextFolderError, createContextFolder, resolveContextLevel } from '@/lib/context-folders';
+import { fileName, uploadContextFileInto } from '@/lib/context-files';
 import { contextPreviewKind } from '@/lib/context-file-preview';
 
 /**
@@ -32,23 +32,30 @@ function decoded(value: unknown): Uint8Array {
   return bytes;
 }
 
-/** The project's one folder for attachments: the oldest live one of that name at the top, made on first use. */
-async function attachmentsFolder(userId: string, issue: { workspaceId: string; projectId: string }): Promise<{ id: string }> {
-  const existing = await prisma.contextFolder.findFirst({
+/** The project's one folder for attachments: the oldest live one of that name at the top, made on first use, in `db`'s transaction. */
+async function attachmentsFolder(db: Prisma.TransactionClient, userId: string, issue: { workspaceId: string; projectId: string }): Promise<{ id: string }> {
+  const existing = await db.contextFolder.findFirst({
     where: { workspaceId: issue.workspaceId, projectId: issue.projectId, parentId: null, name: ATTACHMENTS_FOLDER, deletedAt: null },
     orderBy: { createdAt: 'asc' },
     select: { id: true },
   });
-  return existing ?? createContextFolder(userId, { workspaceId: issue.workspaceId, projectId: issue.projectId, name: ATTACHMENTS_FOLDER });
+  return existing ?? createContextFolder(userId, { workspaceId: issue.workspaceId, projectId: issue.projectId, name: ATTACHMENTS_FOLDER }, db);
 }
 
+/**
+ * The file's bytes are stored first, with nothing locked. Then one transaction runs `lock`, which locks the issue, checks the
+ * caller against it as it is now and returns it, and writes the folder and the file in the project the issue is in as
+ * locked. A refusal there, or a transaction that ends before its commit, leaves no row and takes the bytes back out.
+ */
 export async function attachToIssue(
   userId: string, issue: { workspaceId: string; projectId: string }, input: { name?: unknown; contentBase64?: unknown },
+  lock: (db: Prisma.TransactionClient) => Promise<{ workspaceId: string; projectId: string }>,
 ) {
   const bytes = decoded(input.contentBase64);
   const name = fileName(input.name);
-  const folder = await attachmentsFolder(userId, issue);
-  const file = await uploadContextFile(userId, { folderId: folder.id, name, bytes });
+  // Who may write in the project is asked before anything is stored, so a refusal stores nothing at all.
+  await resolveContextLevel(userId, issue.workspaceId, issue.projectId);
+  const file = await uploadContextFileInto(userId, { name, bytes }, async db => attachmentsFolder(db, userId, await lock(db)));
   // The name becomes link text, so nothing in it may close the link or start a line of its own.
   const label = file.name.replace(/[\[\]\\\r\n]/g, ' ').trim() || 'file';
   const markdown = contextPreviewKind(file) === 'image'

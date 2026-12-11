@@ -131,26 +131,23 @@ export async function listContextFiles(userId: string, input: { folderId: unknow
   return { folderId: folder.id, files };
 }
 
-export async function uploadContextFile(userId: string, input: { folderId: unknown; name: unknown; bytes: Uint8Array }) {
+/** The name and size of an upload, checked before anything is stored. */
+function checkedUpload(input: { name: unknown; bytes: Uint8Array }): { name: string; size: number } {
   const name = fileName(input.name);
   const size = input.bytes.byteLength;
   if (!size) throw new ContextFolderError(400, 'This file is empty');
   if (size > MAX_CONTEXT_FILE_BYTES) {
     throw new ContextFolderError(413, `A file is at most ${Math.round(MAX_CONTEXT_FILE_BYTES / (1024 * 1024))} MB`);
   }
-  // Who may write here is settled before anything is stored, so a refusal stores nothing at all.
-  await loadLiveFolder(prisma, userId, input.folderId);
-  const mimeType = detectFileType(input.bytes);
-  const stored = await storeBytes(input.bytes);
+  return { name, size };
+}
+
+/** The row, written by `write` once the bytes are stored; bytes whose row is not written do not stay behind. */
+async function storeThenWrite<T>(bytes: Uint8Array, write: (stored: { url: string; mimeType: string }) => Promise<T>): Promise<T> {
+  const mimeType = detectFileType(bytes);
+  const stored = await storeBytes(bytes);
   try {
-    return await inTransaction(async db => {
-      // Asked again inside the transaction: the folder may have gone into Trash while the bytes went up.
-      const folder = await loadLiveFolder(db, userId, input.folderId);
-      return db.contextFile.create({
-        data: { name, mimeType, size, storageUrl: stored.url, folderId: folder.id, uploadedById: userId },
-        select: FILE_FIELDS,
-      });
-    });
+    return await write({ url: stored.url, mimeType });
   } catch (error) {
     // Without its row the file does not exist, so the bytes do not stay behind either.
     // Bytes that could not be taken back are named, so they can be removed by hand: the name is made up
@@ -158,6 +155,39 @@ export async function uploadContextFile(userId: string, input: { folderId: unkno
     await removeObject(stored.key).catch(() => console.error('context_file_orphan_bytes', { object: stored.key }));
     throw error;
   }
+}
+
+export async function uploadContextFile(userId: string, input: { folderId: unknown; name: unknown; bytes: Uint8Array }) {
+  const { name, size } = checkedUpload(input);
+  // Who may write here is settled before anything is stored, so a refusal stores nothing at all.
+  await loadLiveFolder(prisma, userId, input.folderId);
+  return storeThenWrite(input.bytes, stored => inTransaction(async db => {
+    // Asked again inside the transaction: the folder may have gone into Trash while the bytes went up.
+    const folder = await loadLiveFolder(db, userId, input.folderId);
+    return db.contextFile.create({
+      data: { name, mimeType: stored.mimeType, size, storageUrl: stored.url, folderId: folder.id, uploadedById: userId },
+      select: FILE_FIELDS,
+    });
+  }));
+}
+
+/**
+ * An upload whose folder is decided after its bytes are stored, in the one transaction that writes its row: `place` runs
+ * first in that transaction, with whatever the caller locks and checks there, and returns the folder. Nothing is locked
+ * while the bytes go up, and every write is in that transaction, so a refusal there leaves neither a row nor the bytes.
+ * The caller settles who may write before it calls, so a refusal it can see early stores nothing at all.
+ */
+export async function uploadContextFileInto(
+  userId: string, input: { name: unknown; bytes: Uint8Array }, place: (db: Prisma.TransactionClient) => Promise<{ id: string }>,
+) {
+  const { name, size } = checkedUpload(input);
+  return storeThenWrite(input.bytes, stored => prisma.$transaction(async db => {
+    const folder = await loadLiveFolder(db, userId, (await place(db)).id);
+    return db.contextFile.create({
+      data: { name, mimeType: stored.mimeType, size, storageUrl: stored.url, folderId: folder.id, uploadedById: userId },
+      select: FILE_FIELDS,
+    });
+  }));
 }
 
 export async function updateContextFile(userId: string, id: unknown, input: { name?: unknown; folderId?: unknown }) {

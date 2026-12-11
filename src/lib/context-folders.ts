@@ -180,17 +180,21 @@ export async function listContextFolders(userId: string, input: { workspaceId: u
   return { folders: folders.filter(folder => !folder.parentId || !trashedIds.has(folder.parentId)) };
 }
 
-export async function createContextFolder(userId: string, input: { workspaceId: unknown; projectId?: unknown; parentId?: unknown; name: unknown }) {
+/** With `tx`, the folder is made in the caller's transaction, and goes with it if that transaction does not commit. */
+export async function createContextFolder(
+  userId: string, input: { workspaceId: unknown; projectId?: unknown; parentId?: unknown; name: unknown }, tx?: Prisma.TransactionClient,
+) {
   const name = folderName(input.name);
   const parentId = optionalId(input.parentId, 'A parent folder');
-  return inTransaction(async db => {
+  const create = async (db: Prisma.TransactionClient) => {
     const level = await resolveLevel(db, userId, input.workspaceId, input.projectId);
     await assertParentAtLevel(db, level, parentId, null);
     return db.contextFolder.create({
       data: { name, workspaceId: level.workspaceId, projectId: level.projectId, parentId, createdById: userId },
       select: FOLDER_FIELDS,
     });
-  });
+  };
+  return tx ? create(tx) : inTransaction(create);
 }
 
 export async function updateContextFolder(userId: string, id: unknown, input: { name?: unknown; parentId?: unknown }) {
