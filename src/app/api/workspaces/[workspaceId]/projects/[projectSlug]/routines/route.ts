@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { createRoutine, fromCollab, listRoutines, parseBody, routineCreateSchema, routineResponse, routineScope } from '@/lib/agent-routines';
+import { createRoutine, fromCollab, listRoutines, parseBody, requireEditableRoutineProject, routineCreateSchema, routineResponse, routineScope } from '@/lib/agent-routines';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,6 +20,7 @@ export async function POST(request: NextRequest, { params }: Params) {
   return routineResponse(async () => {
     fromCollab(request, true);
     const scope = await routineScope(params, true);
+    requireEditableRoutineProject(scope);
     return { routine: await createRoutine(scope, await parseBody(request, routineCreateSchema)) };
   }, 201);
 }

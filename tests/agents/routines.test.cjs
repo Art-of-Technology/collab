@@ -237,12 +237,23 @@ test('routines: save, list, change and switch off, with the template check', asy
       ['archived', { isArchived: true, agentMode: 'seats' }],
       ['handoffs mode', { isArchived: false, agentMode: 'handoffs' }],
     ]) {
-      await t.test(`the routine is read-only in ${label}`, async () => {
+      await t.test(`a person can stop or delete a routine in ${label}`, async t => {
+        await prisma.project.update({ where: { id: 'p' }, data: { isArchived: false, agentMode: 'seats' } });
+        const [created, disposable] = await save(owner, { ...routine, seatId: 'seat-self' });
+        assert.equal(created, 201);
+        t.after(() => prisma.agentRoutine.deleteMany({ where: { id: disposable.routine.id } }));
         await prisma.project.update({ where: { id: 'p' }, data: project });
-        await readSummary(owner);
+        const [status, reply] = await read(owner);
+        assert.equal(status, 200);
+        assert.equal(reply.routines.find(entry => entry.id === row.id).body, null);
         assert.equal((await save(owner, routine))[0], 403);
-        assert.equal((await change(owner, row.id, { enabled: false }))[0], 403);
-        assert.equal((await remove(owner, row.id))[0], 403);
+        assert.equal((await change(owner, disposable.routine.id, { enabled: false, title: 'New title' }))[0], 403);
+        assert.equal((await change(member, disposable.routine.id, { enabled: false }))[0], 403);
+        const [disabled, stopped] = await change(owner, disposable.routine.id, { enabled: false });
+        assert.equal(disabled, 200);
+        assert.deepEqual([stopped.routine.enabled, stopped.routine.body], [false, null]);
+        assert.equal((await change(owner, disposable.routine.id, { enabled: true }))[0], 403);
+        assert.deepEqual(await remove(owner, disposable.routine.id), [200, { id: disposable.routine.id }]);
       });
     }
   });

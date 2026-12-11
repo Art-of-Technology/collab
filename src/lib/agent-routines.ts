@@ -75,6 +75,10 @@ export function isRoutineProjectEditable(project: Pick<Project, 'agentMode' | 'i
   return project.agentMode === 'seats' && !project.isArchived;
 }
 
+export function requireEditableRoutineProject({ canEdit }: { canEdit: boolean }) {
+  if (!canEdit) throw new RoutineError('forbidden', 'Editing routines requires an active seats project', 403);
+}
+
 /** Resolve the readable project and determine whether the caller can manage its routines. */
 export async function routineScope(params: Promise<{ workspaceId: string; projectSlug: string }>, change: boolean) {
   const session = await getServerSession(authOptions);
@@ -87,11 +91,11 @@ export async function routineScope(params: Promise<{ workspaceId: string; projec
     select: { id: true, agentMode: true, isArchived: true },
   });
   if (!workspaceId || !project) throw new RoutineError('not_found', 'Project not found', 404);
-  const canEdit = isRoutineProjectEditable(project) && await canManageRoutines(actorId, workspaceId);
-  if (change && !canEdit) {
-    throw new RoutineError('forbidden', 'Managing routines requires permission to assign issues in an active seats project', 403);
+  const canManage = await canManageRoutines(actorId, workspaceId);
+  if (change && !canManage) {
+    throw new RoutineError('forbidden', 'Managing routines requires permission to assign issues in the project', 403);
   }
-  return { workspaceId, projectId: project.id, actorId, canEdit };
+  return { workspaceId, projectId: project.id, actorId, canEdit: canManage && isRoutineProjectEditable(project) };
 }
 
 /**

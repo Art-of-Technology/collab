@@ -1,5 +1,5 @@
 import { NextRequest } from 'next/server';
-import { deleteRoutine, fromCollab, parseBody, routineResponse, routineScope, routineUpdateSchema, updateRoutine } from '@/lib/agent-routines';
+import { deleteRoutine, fromCollab, parseBody, requireEditableRoutineProject, routineResponse, routineScope, routineUpdateSchema, updateRoutine } from '@/lib/agent-routines';
 
 export const dynamic = 'force-dynamic';
 
@@ -10,7 +10,11 @@ export async function PATCH(request: NextRequest, { params }: Params) {
   return routineResponse(async () => {
     fromCollab(request, true);
     const scope = await routineScope(params, true);
-    return { routine: await updateRoutine(scope, (await params).routineId, await parseBody(request, routineUpdateSchema)) };
+    const input = await parseBody(request, routineUpdateSchema);
+    // A person who can assign issues can stop an enabled routine after its project leaves seats mode or is archived.
+    if (input.enabled !== false || Object.keys(input).length !== 1) requireEditableRoutineProject(scope);
+    const { body, ...routine } = await updateRoutine(scope, (await params).routineId, input);
+    return { routine: { ...routine, body: scope.canEdit ? body : null } };
   });
 }
 
