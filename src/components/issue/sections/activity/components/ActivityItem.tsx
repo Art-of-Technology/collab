@@ -15,8 +15,8 @@ export function ActivityItem({ activity, itemType = "issue" }: ActivityItemProps
   const actionText = getActionText(activity, itemType);
   const showChangeDetails = shouldShowChangeDetails(activity);
   const { workspaceId } = useParams<{ workspaceId?: string }>();
-  // A security entry links to the other side: the request on the issue it was filed for, that issue on the request.
-  const securityKey = activity.action.startsWith('SECURITY_') ? activity.details?.forIssueKey ?? activity.details?.requestKey : null;
+  // A security or code review entry (CLB-1306) links to the other side: the request on the issue it was filed for, that issue on the request.
+  const securityKey = /^(SECURITY|REVIEW)_(REQUESTED|VERDICT)$/.test(activity.action) ? activity.details?.forIssueKey ?? activity.details?.requestKey : null;
 
   return (
     <div className="group flex gap-2.5 py-1.5 hover:bg-collab-950 rounded-md px-1">

@@ -73,7 +73,9 @@ test('requests: one seat asks another, in its own project or in another one', as
     '@/lib/permissions': {}, '@/lib/agent-tokens': tokens, '@/lib/issue-templates': templates,
     '@/lib/issue-template-store': load('src/lib/issue-template-store.ts', { '@/lib/prisma': { prisma }, '@/lib/issue-templates': templates }),
     '@/lib/event-bus': { emitIssueCreated: async made => { emitted.push(made.id); } } };
-  deps['@/lib/agent-runs'] = load('src/lib/agent-runs.ts', deps, { Date });
+  // The deployment's settings, as a finish reads them: none is set until a test sets one.
+  const env = {};
+  deps['@/lib/agent-runs'] = load('src/lib/agent-runs.ts', deps, { Date, process: { env } });
   deps['@/lib/agent-requests'] = load('src/lib/agent-requests.ts', deps, { Date });
   const route = path => load(`src/app/api/apps/auth/${path}/route.ts`, deps, globals);
   const requests = route('seats/me/requests'), inboxRoute = route('seats/me/inbox'), runs = route('runs'), one = route('runs/[id]'), comments = route('issues/[issueIdOrKey]/comments');
@@ -91,8 +93,8 @@ test('requests: one seat asks another, in its own project or in another one', as
     accessToken: Buffer.from(personToken).toString('base64'), scopes } });
 
   /** Calls a token route and returns [status, body]. */
-  const call = async (handler, token, { body: sent, params = {} } = {}) => {
-    const reply = await handler(new Request('https://collab.test/api', { method: sent ? 'POST' : 'GET', headers: { Authorization: `Bearer ${token}` },
+  const call = async (handler, token, { body: sent, params = {}, url = 'https://collab.test/api' } = {}) => {
+    const reply = await handler(new Request(url, { method: sent ? 'POST' : 'GET', headers: { Authorization: `Bearer ${token}` },
       ...(sent && { body: JSON.stringify(sent) }) }), { params: Promise.resolve(params) });
     return [reply.status, await reply.json()];
   };
@@ -340,11 +342,19 @@ test('requests: one seat asks another, in its own project or in another one', as
       await assert.rejects(assignee.assertAssignable(prisma, { workspaceId: 'w', projectId: A, agentRequestRole: role }, who.userId), { code: 'role_mismatch', status: 422 });
     }
 
-    // Done needs the verdict and what was reviewed; a refusal lists what is missing and changes nothing.
+    // Done needs the verdict and what was read: the pull request and full commit (CLB-1306), or until the deployment
+    // requires those, `reviewed` in words. A refusal lists what is missing and changes nothing.
     const reviewing = await start(secA, first.row, 'v1');
-    assert.deepEqual((await refused(finish(secA, reviewing, 'v1'), 422, 'exit_state_required')).missing, ['verdict', 'reviewed']);
-    assert.deepEqual((await refused(finish(secA, reviewing, 'v1', { verdict: 'passed' }), 422, 'exit_state_required')).missing, ['reviewed']);
-    await refused(finish(secA, reviewing, 'v1', { verdict: 'maybe', reviewed: 'PR 12' }), 400, 'invalid_request');
+    const at = (digit, number = 12) => ({ pullRequest: `acme/${A}#${number}`, headCommit: digit.repeat(40) });
+    assert.deepEqual((await refused(finish(secA, reviewing, 'v1'), 422, 'exit_state_required')).missing, ['verdict', 'pullRequest', 'headCommit']);
+    assert.deepEqual((await refused(finish(secA, reviewing, 'v1', { verdict: 'passed' }), 422, 'exit_state_required')).missing, ['pullRequest', 'headCommit']);
+    assert.deepEqual((await refused(finish(secA, reviewing, 'v1', { reviewed: 'PR 12' }), 422, 'exit_state_required')).missing, ['verdict']);
+    env.COLLAB_VERDICT_FIELDS_REQUIRED = 'true';
+    assert.deepEqual((await refused(finish(secA, reviewing, 'v1', { verdict: 'passed', reviewed: 'PR 12' }), 422, 'exit_state_required')).missing, ['pullRequest', 'headCommit']);
+    assert.deepEqual((await refused(finish(secA, reviewing, 'v1', { verdict: 'passed', pullRequest: `acme/${A}#12`, headCommit: 'abc1234' }), 422, 'exit_note_required')).missing, ['headCommit']);
+    await refused(finish(secA, reviewing, 'v1', { verdict: 'maybe', reviewed: 'PR 12', ...at('a') }), 400, 'invalid_request');
+    // A review's words are not a security verdict.
+    await refused(finish(secA, reviewing, 'v1', { verdict: 'approved', ...at('a') }), 400, 'invalid_request');
     await refused(finish(secA, reviewing, 'v1', { outcome: 'blocked', askedUser: person, verdict: 'passed', reviewed: 'PR 12' }), 400, 'invalid_request');
     assert.equal((await raw.agentRun.findUniqueOrThrow({ where: { id: reviewing } })).endedAt, null);
     // A link somebody adds later moves no verdict: it goes to the issue the request was filed for. Nor does a second
@@ -352,8 +362,9 @@ test('requests: one seat asks another, in its own project or in another one', as
     await raw.issueRelation.create({ data: { sourceIssueId: first.row.id, targetIssueId: other.id, relationType: 'BLOCKS', createdBy: devA.userId } });
     const opinion = await filed(secA, first.row, { role: 'security', project: 'BB' });
     await new Promise(resolve => setTimeout(resolve, 5));
-    assert.equal((await finish(secA, reviewing, 'v1', { verdict: 'failed', reviewed: 'PR 12 at abc1234' }))[0], 200);
-    const failed = { verdict: 'failed', reviewed: 'PR 12 at abc1234', requestId: first.row.id, requestKey: first.row.issueKey, runId: reviewing, seatId: secA.id };
+    assert.equal((await finish(secA, reviewing, 'v1', { verdict: 'failed', reviewed: 'PR 12 at abc1234', ...at('a') }))[0], 200);
+    const failed = { verdict: 'failed', reviewed: 'PR 12 at abc1234', pullRequest: `acme/${A}#12`, commit: 'a'.repeat(40),
+      requestId: first.row.id, requestKey: first.row.issueKey, runId: reviewing, seatId: secA.id };
     assert.deepEqual(await timeline(first.row), [['SECURITY_REQUESTED', devA.userId, A, { forIssueId: source.id, forIssueKey: source.issueKey }],
       ['SECURITY_REQUESTED', secA.userId, A, { requestId: opinion.row.id, requestKey: opinion.row.issueKey }], ['SECURITY_VERDICT', secA.userId, A, { ...failed, forIssueKey: source.issueKey }]]);
     // The request's own page lists what was filed for it, not itself.
@@ -363,14 +374,18 @@ test('requests: one seat asks another, in its own project or in another one', as
     // The issue comes back whatever the verdict, and its next session reads the verdict with the request.
     assert.deepEqual(await offered(devA, source), ['blocker_resolved']);
     const context = await deps['@/lib/agent-runs'].runContext({ user: { id: devA.userId }, workspace: { id: 'w' } }, source.issueKey);
-    assert.deepEqual([...context.requests].map(request => [request.issueKey, request.requestRole, request.verdict, request.reviewed]), [[first.row.issueKey, 'security', 'failed', 'PR 12 at abc1234']]);
+    assert.deepEqual([...context.requests].map(request => [request.issueKey, request.requestRole, request.verdict, request.reviewed, request.pullRequest, request.commit]),
+      [[first.row.issueKey, 'security', 'failed', 'PR 12 at abc1234', `acme/${A}#12`, 'a'.repeat(40)]]);
 
     await raw.issue.update({ where: { id: opinion.row.id }, data: { statusId: `${B}-done` } });
     // The fix gets a request of its own, here in another project: each keeps its verdict, so the issue shows the history.
     const second = await filed(devA, source, { role: 'security', project: 'BB', blocks: true });
     assert.deepEqual([second.row.projectId, second.row.assigneeId, second.reply.blocks], [B, secB.userId, true]);
     const again = await start(secB, second.row, 'v2');
+    // With the setting off, as it is until runners pass the fields on, a security verdict may say in words what was read; then it names no commit as a field.
+    delete env.COLLAB_VERDICT_FIELDS_REQUIRED;
     assert.equal((await finish(secB, again, 'v2', { verdict: 'passed', reviewed: 'PR 12 at def5678' }))[0], 200);
+    assert.equal(JSON.parse((await raw.issueActivity.findFirstOrThrow({ where: { itemId: second.row.id, action: 'SECURITY_VERDICT' } })).details).commit, undefined);
     assert.deepEqual((await timeline(source)).map(([action, by, project, details]) => [action, by, project, details.verdict ?? details.requestKey]), [
       ['SECURITY_REQUESTED', devA.userId, A, first.row.issueKey], ['SECURITY_VERDICT', secA.userId, A, 'failed'],
       ['SECURITY_REQUESTED', devA.userId, A, second.row.issueKey], ['SECURITY_VERDICT', secB.userId, A, 'passed']]);
@@ -427,6 +442,92 @@ test('requests: one seat asks another, in its own project or in another one', as
     // And only those: a developer request finds no seat for it.
     await refused(file(devA, source, { role: 'developer', project: 'CC' }), 409, 'no_default_seat');
     await settle(C);
+  });
+
+  await t.test('a review request is done only with a structured verdict, and a token lists the verdicts of a commit (CLB-1306)', async () => {
+    const start = async (by, target, generation) => (await call(runs.POST, by.token, { body: { issue: target.issueKey, generation, runner: 'test' } }))[1].run.id;
+    const finish = (by, id, generation, sent) => call(one.PATCH, by.token, { params: { id }, body: { event: 'finish', generation, outcome: 'done', note, ...sent } });
+    const timeline = async target => (await raw.issueActivity.findMany({ where: { itemId: target.id, action: { startsWith: 'REVIEW_' } }, orderBy: { createdAt: 'asc' } }))
+      .map(row => [row.action, row.userId, row.projectId, JSON.parse(row.details)]);
+    const verdictsRoute = route('runs/verdicts');
+    const read = (by, query) => call(verdictsRoute.GET, by.token ?? by, { url: `https://collab.test/api/apps/auth/runs/verdicts?${new URLSearchParams(query)}` });
+    const head = 'c'.repeat(40), pull = `acme/${A}#77`;
+    env.COLLAB_VERDICT_FIELDS_REQUIRED = 'true';
+    const secA = await seat('sec-a2', A, 'security'), secToken = secA.token;
+
+    // Filing writes on the request which issue it is for, as a security request's filing does.
+    const source = await issue(devA);
+    const asked = await filed(devA, source, { role: 'review' });
+    assert.equal(asked.row.assigneeId, reviewerA.userId);
+    assert.deepEqual(await timeline(asked.row), [['REVIEW_REQUESTED', devA.userId, A, { forIssueId: source.id, forIssueKey: source.issueKey }]]);
+
+    // Done needs approved or changes_requested, the pull request and the full commit; anything less is refused and changes nothing.
+    const reviewing = await start(reviewerA, asked.row, 'r1');
+    assert.deepEqual((await refused(finish(reviewerA, reviewing, 'r1'), 422, 'exit_state_required')).missing, ['verdict', 'pullRequest', 'headCommit']);
+    assert.deepEqual((await refused(finish(reviewerA, reviewing, 'r1', { pullRequest: pull, headCommit: head }), 422, 'exit_state_required')).missing, ['verdict']);
+    assert.deepEqual((await refused(finish(reviewerA, reviewing, 'r1', { verdict: 'approved' }), 422, 'exit_state_required')).missing, ['pullRequest', 'headCommit']);
+    assert.deepEqual((await refused(finish(reviewerA, reviewing, 'r1', { verdict: 'approved', pullRequest: pull, headCommit: 'c'.repeat(12) }), 422, 'exit_note_required')).missing, ['headCommit']);
+    await refused(finish(reviewerA, reviewing, 'r1', { verdict: 'passed', pullRequest: pull, headCommit: head }), 400, 'invalid_request');
+    await refused(finish(reviewerA, reviewing, 'r1', { outcome: 'blocked', askedUser: person, verdict: 'approved', pullRequest: pull, headCommit: head }), 400, 'invalid_request');
+    assert.equal((await raw.agentRun.findUniqueOrThrow({ where: { id: reviewing } })).endedAt, null);
+    assert.equal((await finish(reviewerA, reviewing, 'r1', { verdict: 'changes_requested', pullRequest: pull, headCommit: head }))[0], 200);
+    const judged = { verdict: 'changes_requested', pullRequest: pull, commit: head, reviewed: `${pull} at ${head}`, requestId: asked.row.id, requestKey: asked.row.issueKey,
+      runId: reviewing, seatId: reviewerA.id };
+    assert.deepEqual(await timeline(asked.row), [['REVIEW_REQUESTED', devA.userId, A, { forIssueId: source.id, forIssueKey: source.issueKey }],
+      ['REVIEW_VERDICT', reviewerA.userId, A, { ...judged, forIssueKey: source.issueKey }]]);
+    assert.deepEqual(await timeline(source), [['REVIEW_VERDICT', reviewerA.userId, A, judged]]);
+    // The next session on the source reads it with the request.
+    const context = await deps['@/lib/agent-runs'].runContext({ user: { id: devA.userId }, workspace: { id: 'w' } }, source.issueKey);
+    assert.deepEqual([...context.requests].filter(request => request.issueKey === asked.row.issueKey).map(request => [request.requestRole, request.verdict, request.pullRequest, request.commit]),
+      [['review', 'changes_requested', pull, head]]);
+
+    // A second review approves; a security request on the same commit passes it, its verdict with the same fields.
+    const again = await filed(devA, source, { role: 'review' });
+    const second = await start(reviewerA, again.row, 'r2');
+    assert.equal((await finish(reviewerA, second, 'r2', { verdict: 'approved', pullRequest: pull, headCommit: head }))[0], 200);
+    const security = await filed(devA, source, { role: 'security' });
+    // Whichever security seat it was placed on, the one whose token is at hand works it.
+    await raw.issue.update({ where: { id: security.row.id }, data: { assigneeId: secA.userId } });
+    const secId = (await call(runs.POST, secToken, { body: { issue: security.row.issueKey, generation: 's9', runner: 'test' } }))[1].run.id;
+    assert.equal((await call(one.PATCH, secToken, { params: { id: secId }, body: { event: 'finish', generation: 's9', outcome: 'done', note, verdict: 'passed', pullRequest: pull, headCommit: head } }))[0], 200);
+
+    // A seat of another project says it approved this commit of A's repository: its verdict is no verdict of A's.
+    const reviewerB = await seat('rev-b', B, 'reviewer');
+    const elsewhere = await filed(devB, await issue(devB), { role: 'review' });
+    const stray = await start(reviewerB, elsewhere.row, 'b1');
+    assert.equal((await finish(reviewerB, stray, 'b1', { verdict: 'approved', pullRequest: pull, headCommit: head }))[0], 200);
+
+    // The route: every review and security verdict that names the commit, once each, oldest first, read with a seat's token.
+    const expected = [[asked.row.issueKey, 'review', 'changes_requested'], [again.row.issueKey, 'review', 'approved'], [security.row.issueKey, 'security', 'passed']];
+    const [status, reply] = await read(devA, { repository: `acme/${A}`, commit: head });
+    assert.equal(status, 200, JSON.stringify(reply));
+    assert.deepEqual(reply.verdicts.map(row => [row.requestKey, row.role, row.verdict]), expected);
+    assert.deepEqual(reply.verdicts.map(row => [row.pullRequest, row.commit, row.forIssueKey, typeof row.givenAt]), expected.map(() => [pull, head, source.issueKey, 'string']));
+    assert.ok(reply.verdicts.every((row, index, rows) => !Number.isNaN(Date.parse(row.givenAt)) && (index === 0 || row.givenAt >= rows[index - 1].givenAt)));
+    // By pull request number instead of commit, and with the repository in other letter case; also with the release seat's token of the project.
+    assert.deepEqual((await read(reviewerA, { repository: `ACME/${A.toUpperCase()}`, pullRequest: '77' }))[1].verdicts.map(row => row.requestKey), expected.map(([key]) => key));
+    // Another commit, another pull request, or a repository with no such verdict: nothing.
+    assert.deepEqual((await read(devA, { repository: `acme/${A}`, commit: 'e'.repeat(40) }))[1], { verdicts: [] });
+    assert.deepEqual((await read(devA, { repository: `acme/${A}`, pullRequest: '78' }))[1], { verdicts: [] });
+    assert.deepEqual((await read(devA, { repository: `acme/${B}`, commit: head }))[1], { verdicts: [] });
+    assert.deepEqual((await read(devA, { repository: 'acme/nowhere', commit: head }))[1], { verdicts: [] });
+    // A query that names neither or both, a short commit or a repository that is no owner/name is refused.
+    for (const query of [{ repository: `acme/${A}` }, { repository: `acme/${A}`, commit: head, pullRequest: '77' }, { repository: `acme/${A}`, commit: 'c'.repeat(12) },
+      { commit: head }, { repository: 'acme', commit: head }, { repository: `acme/${A}`, pullRequest: 'x' }]) {
+      assert.equal((await read(devA, query))[0], 400, JSON.stringify(query));
+    }
+    // No token, no read.
+    assert.equal((await read('not-a-token', { repository: `acme/${A}`, commit: head }))[0], 401);
+
+    // With the setting off, as it is until runners pass the fields on, a review may finish done without a verdict, as
+    // before; a review that gives one still gives the pull request and the commit with it.
+    delete env.COLLAB_VERDICT_FIELDS_REQUIRED;
+    const loose = await filed(devA, source, { role: 'review' }), looseRun = await start(reviewerA, loose.row, 'r3');
+    assert.deepEqual((await refused(finish(reviewerA, looseRun, 'r3', { verdict: 'approved' }), 422, 'exit_state_required')).missing, ['pullRequest', 'headCommit']);
+    assert.deepEqual((await refused(finish(reviewerA, looseRun, 'r3', { reviewed: 'PR 77' }), 422, 'exit_state_required')).missing, ['verdict', 'pullRequest', 'headCommit']);
+    assert.equal((await finish(reviewerA, looseRun, 'r3'))[0], 200);
+    assert.deepEqual((await timeline(loose.row)).map(([action]) => action), ['REVIEW_REQUESTED']);
+    await settle(A); await settle(B);
   });
 
 });

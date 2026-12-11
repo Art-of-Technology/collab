@@ -68,6 +68,12 @@ test('a security review is on the timeline and above it: who asked, the verdict,
   assert.deepEqual((await item('SECURITY_VERDICT', { verdict: 'passed', reviewed: 'PR 12', requestKey: 'SEC-9', forIssueKey: 'APP-1' }))[1], [['APP-1', '/acme/issues/APP-1']]);
   // An ordinary entry carries no such link.
   assert.deepEqual((await item('AGENT_RUN_FINISHED', { outcome: 'done', requestKey: 'SEC-7' }))[1], []);
+  // A code review the same way (CLB-1306): on the request, who asked; on both sides, the verdict and what was reviewed, linked across.
+  assert.deepEqual(await item('REVIEW_REQUESTED', { forIssueId: 'i1', forIssueKey: 'APP-1' }, 'dev-a'), ['dev-a asked for a code reviewAPP-15 minutes ago', [['APP-1', '/acme/issues/APP-1']]]);
+  assert.deepEqual(await item('REVIEW_VERDICT', { verdict: 'changes_requested', reviewed: 'acme/app#12 at abc1234', requestKey: 'REV-3' }, 'rev-a'),
+    ['rev-a reviewed acme/app#12 at abc1234: changes requestedREV-35 minutes ago', [['REV-3', '/acme/issues/REV-3']]]);
+  assert.deepEqual(await item('REVIEW_VERDICT', { verdict: 'approved', reviewed: 'acme/app#12 at def5678', requestKey: 'REV-4', forIssueKey: 'APP-1' }, 'rev-a'),
+    ['rev-a reviewed acme/app#12 at def5678: approvedAPP-15 minutes ago', [['APP-1', '/acme/issues/APP-1']]]);
 
   const security = [{ requestKey: 'SEC-7', state: 'failed', reviewed: 'PR 12 at abc1234', by: 'sec-a' }, { requestKey: 'SEC-9', state: 'passed', reviewed: 'PR 12 at def5678', by: 'sec-b' },
     { requestKey: 'SEC-11', state: 'closed' }, { requestKey: 'SEC-12', state: 'open' }];

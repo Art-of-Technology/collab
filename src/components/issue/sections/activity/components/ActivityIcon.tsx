@@ -38,6 +38,8 @@ export function ActivityIcon({ action, className }: ActivityIconProps) {
         return <ArrowRightLeft className="h-3 w-3 text-indigo-500" />;
       case 'SECURITY_REQUESTED':
       case 'SECURITY_VERDICT':
+      case 'REVIEW_REQUESTED':
+      case 'REVIEW_VERDICT':
         return <ShieldCheck className="h-3 w-3 text-teal-500" />;
       case 'PRIORITY_CHANGED':
         return <AlertTriangle className="h-3 w-3 text-orange-500" />;
