@@ -120,7 +120,8 @@ test('seat write windows', async t => {
       await move.done;
     }
     const late = await pending;
-    assert.ok([403, 409].includes(late.status), JSON.stringify(late.body));
+    assert.equal(late.status, 409, JSON.stringify(late.body));
+    assert.equal(late.body.error, 'issue_conflict');
     assert.deepEqual(await prisma.issue.findUniqueOrThrow({ where: { id: moving.id }, select: { title: true, projectId: true } }), { title: moving.title, projectId: B });
     // Asked again, the edit is refused for the project the issue is in now.
     const again = await send(item.PATCH, devA.token, 'PATCH', { params: { issueIdOrKey: moving.id }, body: { title: 'seat edit' } });
