@@ -213,12 +213,11 @@ async function fire(tx: Prisma.TransactionClient, routine: DueRoutine, seatId: s
     details: { contains: routineMark(routine.id) } }, select: { itemId: true } });
   // Checked before the daily cap, so a routine over both is switched off today, not let off tomorrow when its count is 0.
   if (routine.spendCapUSD !== null) {
-    const cap = nanos(Number(routine.spendCapUSD));
-    const spent = await spentOn(tx, filedToday.map(mark => mark.itemId));
-    if (spent > cap) {
+    const [cap, spent] = sameScale(decimal(String(routine.spendCapUSD)), await spentOn(tx, filedToday.map(mark => mark.itemId)));
+    if (spent.units > cap.units) {
       // Cents, or as many places as it takes for the reason to show the spend above the cap.
       let places = 2;
-      while (places < 9 && usd(spent, places) === usd(cap, places)) places++;
+      while (places < cap.scale && usd(spent, places) === usd(cap, places)) places++;
       await tx.agentRoutine.update({ where: { id: routine.id }, data: { enabled: false,
         pausedReason: `Spend cap reached: the issues this routine filed today cost $${usd(spent, places)}, above its cap of $${usd(cap, places)}.` } });
       return null;
@@ -244,21 +243,47 @@ async function fire(tx: Prisma.TransactionClient, routine: DueRoutine, seatId: s
   return issue;
 }
 
-/** Dollars in whole billionths, so amounts add up and compare exactly: 0.1 + 0.2 is 0.3. */
-const nanos = (dollars: number) => Math.round(dollars * 1e9);
-const usd = (nanoDollars: number, places: number) => (nanoDollars / 1e9).toFixed(places);
+/** An exact amount of dollars: `units` / 10^`scale`. */
+type Amount = { units: bigint; scale: number };
+const pow10 = (places: number) => BigInt(10) ** BigInt(places);
 
 /**
- * What the runs on these issues cost, in billionths of a dollar, counted as Project Burn counts it: each run's
- * `usage.estimatedUSD` when it is a number above 0. A run with no usage record costs nothing.
+ * The exact decimal a number or a stored amount is written as, so amounts add up and compare without losing a place:
+ * 0.1 + 0.2 is 0.3, and $5.0000000004 is above $5. A number counts as its shortest written form, as its JSON has it.
  */
-async function spentOn(tx: Prisma.TransactionClient, issueIds: string[]) {
-  if (!issueIds.length) return 0;
-  const runs = await tx.agentRun.findMany({ where: { issueId: { in: issueIds } }, select: { usage: true } });
-  return runs.reduce((total, { usage }) => {
+function decimal(written: string): Amount {
+  const parts = /^(\d+)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(written);
+  if (!parts) throw new Error(`Not a nonnegative decimal amount: ${written}`);
+  const [, whole, fraction = '', exponent = '0'] = parts;
+  const shift = Number(exponent) - fraction.length;
+  const digits = BigInt(whole + fraction);
+  return shift >= 0 ? { units: digits * pow10(shift), scale: 0 } : { units: digits, scale: -shift };
+}
+
+/** The amounts, each written with the most places any of them has. */
+function sameScale(...amounts: Amount[]) {
+  const scale = Math.max(0, ...amounts.map(amount => amount.scale));
+  return amounts.map(({ units, scale: own }) => ({ units: units * pow10(scale - own), scale }));
+}
+
+/** The amount in dollars with `places` decimal places, rounded half up. */
+function usd({ units, scale }: Amount, places: number) {
+  const rounded = places >= scale ? units * pow10(places - scale) : (units + BigInt(5) * pow10(scale - places - 1)) / pow10(scale - places);
+  const text = rounded.toString().padStart(places + 1, '0');
+  return places ? `${text.slice(0, -places)}.${text.slice(-places)}` : text;
+}
+
+/**
+ * What the runs on these issues cost, exactly, counted as Project Burn counts it: each run's `usage.estimatedUSD` when
+ * it is a number above 0. A run with no usage record costs nothing.
+ */
+async function spentOn(tx: Prisma.TransactionClient, issueIds: string[]): Promise<Amount> {
+  const runs = issueIds.length ? await tx.agentRun.findMany({ where: { issueId: { in: issueIds } }, select: { usage: true } }) : [];
+  const amounts = runs.flatMap(({ usage }) => {
     const amount = usage && typeof usage === 'object' && !Array.isArray(usage) ? usage.estimatedUSD : undefined;
-    return typeof amount === 'number' && Number.isFinite(amount) && amount > 0 ? total + nanos(amount) : total;
-  }, 0);
+    return typeof amount === 'number' && Number.isFinite(amount) && amount > 0 ? [decimal(String(amount))] : [];
+  });
+  return sameScale(...amounts).reduce((total, { units, scale }) => ({ units: total.units + units, scale }), { units: BigInt(0), scale: 0 });
 }
 
 /** Answers a routine route: its result, a refusal with its code, or 400 for a malformed body. */

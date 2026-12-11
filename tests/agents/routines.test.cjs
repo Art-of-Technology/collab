@@ -641,6 +641,21 @@ test('a due routine files its issue once, and the daily cap stops it', async t =
       pausedReason: 'Spend cap reached: the issues this routine filed today cost $5.000, above its cap of $4.996.' });
   });
 
+  await t.test('a spend above the cap by less than a billionth switches the routine off, and the reason shows the difference', async () => {
+    const routine = await spendAgainst('Over by a sliver', 5, [5.0000000004]);
+    assert.equal((await routine.issues()).length, 1);
+    assert.deepEqual(await routine.state(), { enabled: false,
+      pausedReason: 'Spend cap reached: the issues this routine filed today cost $5.0000000004, above its cap of $5.0000000000.' });
+  });
+
+  await t.test('a cap with more places than a billionth keeps all of them', async () => {
+    // The column holds any number of places: this cap is stored as written, below $5 by less than a billionth.
+    const routine = await spendAgainst('Cap of a sliver', '4.9999999996', [5]);
+    assert.equal((await routine.issues()).length, 1);
+    assert.deepEqual(await routine.state(), { enabled: false,
+      pausedReason: 'Spend cap reached: the issues this routine filed today cost $5.0000000000, above its cap of $4.9999999996.' });
+  });
+
   await t.test('amounts that add up to exactly the cap are not above it', async () => {
     // 0.1 + 0.2 is 0.30000000000000004 in floating point: the sum must not pass a $0.30 cap.
     const routine = await spendAgainst('Exactly the cap', 0.3, [0.1, 0.2]);
