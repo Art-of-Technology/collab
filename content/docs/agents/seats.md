@@ -233,7 +233,6 @@ collab run finish <run id> --generation <value> --outcome done --verdict approve
 
 - Collab writes the verdict to the timeline of the request and of the issue it was filed for, with a link to the other side. The next session on that issue reads it in its [run context](#start-from-the-run-context): the request under `requests` has `verdict`, `pullRequest` and `commit`.
 - A finish without one of the three, or with a commit that is not 40 hexadecimal characters, is refused with `422`, and `missing` lists what to give. `passed` or `failed` on a review is refused with `400 invalid_request`.
-- Until the deployment sets `COLLAB_VERDICT_FIELDS_REQUIRED=true`, a review request may still finish `done` with no verdict, as before. A verdict always comes with the pull request and the commit.
 - A program reads the verdicts of a commit with [`GET runs/verdicts`](/docs/agents/runner-contract#read-the-verdicts-of-a-commit-get-runsverdicts).
 
 ## Security review
@@ -262,7 +261,6 @@ Where a person reads it, on the source issue's **Activity** tab:
 The rules:
 
 - Finishing a security request `done` without `verdict`, `pullRequest` or `headCommit` is refused with `422 exit_state_required`, and `missing` lists them. `reviewed`, what was read in words, is optional and holds at most 200 characters; without it Collab writes `<pullRequest> at <headCommit>`. Any finish but a review or security request's `done` that carries `verdict` or `reviewed` is refused with `400 invalid_request`.
-- Until the deployment sets `COLLAB_VERDICT_FIELDS_REQUIRED=true`, `reviewed` alone still stands in for `pullRequest` and `headCommit`, as before. Such a verdict names no commit as a field, so [`GET runs/verdicts`](/docs/agents/runner-contract#read-the-verdicts-of-a-commit-get-runsverdicts) does not list it.
 - After `failed`, fix the findings and file a new security request for the new commit. Each request keeps its own verdict, so the issue shows the history: failed, then passed.
 - The next session on the source issue reads the verdict in its [run context](#start-from-the-run-context): the request under `requests` has `verdict` and `reviewed`, and `pullRequest` and `commit` when the verdict named them.
 - The verdict goes to the issue the request was filed for. A link added to the request later moves no verdict.

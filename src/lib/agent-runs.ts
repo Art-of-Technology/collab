@@ -663,8 +663,8 @@ const ISSUE = { id: true, issueKey: true, projectId: true, assigneeId: true, sta
  * `exitFacts` checks, and says what an issue in review or blocked waits for. It is accepted from the session that
  * holds the run (its account and generation) while the run is not lost and the issue is still the caller's. Anything else is fenced and changes
  * neither the run nor the issue; the note of a run that had not finished is kept on the timeline, so the work is
- * not lost. A security request finishes done only with its verdict, passed or failed, and what was reviewed (a commit
- * or a pull request); the verdict is written to the request's timeline and to that of the issue it was filed for.
+ * not lost. Review and security requests finish done with a verdict, pull request and full commit. The verdict is
+ * written to the request's timeline and to that of the issue it was filed for.
  * Returns whether the project had no status to move the issue to.
  */
 async function finish(context: Caller, run: { id: string; issueId: string; seatId: string | null; runner: string; seat: { role: string } | null }, input: Finish) {
@@ -739,19 +739,14 @@ async function finish(context: Caller, run: { id: string; issueId: string; seatI
       waits.askedUser = asked.id;
     }
 
-    // CLB-1306: a review or security request that finishes done gives its verdict with the pull request and the full
-    // commit it read. Until the deployment sets COLLAB_VERDICT_FIELDS_REQUIRED=true, as long as runners may not pass
-    // those fields on, a review may finish without a verdict and a security request may say what it read in words
-    // (`reviewed`), as before; a review that gives a verdict always gives the pull request and the commit with it.
     const judging = input.outcome === 'done' ? VERDICT_OF[issue.agentRequestRole ?? ''] : undefined;
     if (!judging && (input.verdict || input.reviewed)) throw new HandoffError('invalid_request', 'Only a review or security request that finishes done takes a verdict');
-    const strict = !!judging && process.env.COLLAB_VERDICT_FIELDS_REQUIRED === 'true';
-    const judged = !!judging && (strict || judging.role === 'security' || !!input.verdict || !!input.reviewed);
-    const inWords = !strict && judging?.role === 'security' && !!input.reviewed;
-    const lacking = judged ? (['verdict', ...inWords ? [] : ['pullRequest', 'headCommit'] as const] as const).filter(name => !input[name]) : [];
-    if (judging && lacking.length) throw incomplete('exit_state_required', `A ${judging.role} request is finished done with a verdict, ${judging.words.join(' or ')}, `
-      + `and pullRequest and headCommit: the pull request and the full 40-character commit that were read${judging.role === 'security' && !strict ? ' (or reviewed, saying it in words)' : ''}`, lacking);
-    if (judging && input.verdict && !judging.words.includes(input.verdict)) throw new HandoffError('invalid_request', `A ${judging.role} request's verdict is ${judging.words.join(' or ')}`);
+    if (judging) {
+      const lacking = (['verdict', 'pullRequest', 'headCommit'] as const).filter(name => !input[name]);
+      if (lacking.length) throw incomplete('exit_state_required', `A ${judging.role} request finishes done with a verdict, ${judging.words.join(' or ')}, `
+        + 'and pullRequest and headCommit: the pull request and the full 40-character commit that were read', lacking);
+      if (input.verdict && !judging.words.includes(input.verdict)) throw new HandoffError('invalid_request', `A ${judging.role} request's verdict is ${judging.words.join(' or ')}`);
+    }
 
     // Every issue here is in one project: when it has no status for the outcome, the first issue already says so.
     const { unmapped, moved } = await settle(tx, me, workspaceId, issue, input, now);

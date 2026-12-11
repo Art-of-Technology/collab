@@ -215,7 +215,7 @@ The session that did the work finishes the run. Needs `issues:write`. A `waiting
 | `reviewRequest`, `blockedBy`, `askedUser` | see below | What the issue waits for. |
 | `ask` | only with `askedUser` | What the person is asked: a decision or work for their hands. See [Say what the person is asked](#say-what-the-person-is-asked). |
 | `nextStep` | for `in_review` and `blocked` | The first thing to do next, in one line of at most 300 characters. If absent for those outcomes, the first non-empty line under `## Next` is used, with a leading list mark removed and truncated to 300 characters; a heading is not a next step. `done` does not use this fallback. |
-| `pullRequest`, `headCommit` | no, but together | The pull request as `owner/repository#number`, and the full lowercase 40-character commit it was left at. Neither is taken without the other. |
+| `pullRequest`, `headCommit` | for a review or security request that finishes `done` | The pull request as `owner/repository#number`, and the full lowercase 40-character commit. Send both fields together whenever you supply them. |
 | `verdict` | see below | For a review or security request that finishes `done`. A review request: `approved` or `changes_requested`. A security request: `passed` or `failed`. It comes with `pullRequest` and `headCommit`: the pull request and the full commit that were read. |
 | `reviewed` | no | With a `verdict`: what was read, in words, up to 200 characters. Without it, Collab writes `<pullRequest> at <headCommit>`. |
 | `status` | no | The name of the status to move the issue to. It must be an active status of the outcome's group. |
@@ -225,7 +225,6 @@ The session that did the work finishes the run. Needs `issues:write`. A `waiting
 - `blocked` must carry `blockedBy` (an issue linked as blocking this one) or `askedUser`. A lead seat may carry neither while its issue has a child issue that is not done: it waits for the children.
 - `done` carries none of the three.
 - A review or security request that finishes `done` carries `verdict`, `pullRequest` and `headCommit`; no other finish takes `verdict` or `reviewed`. Collab stores the verdict, the pull request and the commit as fields, on the request's timeline and on that of the issue it was filed for. See [Security review](/docs/agents/seats#security-review).
-- Until the deployment sets `COLLAB_VERDICT_FIELDS_REQUIRED=true`, Collab also takes what it took before: a review request done with no verdict, and a security verdict with `reviewed` instead of `pullRequest` and `headCommit`. Such a verdict names no commit as a field, so [`GET runs/verdicts`](#read-the-verdicts-of-a-commit-get-runsverdicts) does not list it. A review verdict always comes with `pullRequest` and `headCommit`. The setting is off by default and applies to every workspace of the deployment. Turn it on once your runner passes these fields on.
 - A release seat may add `alsoFinish`: 1 to 20 other release requests to finish with the same note. See [Finish a run](/docs/agents/seats#finish-a-run).
 
 ```json
@@ -246,7 +245,7 @@ The reply is `{ "run": { ... }, "statusUnmapped": false }`. `statusUnmapped` is 
 | Status | `error` | Extra key | When |
 | --- | --- | --- | --- |
 | 422 | `exit_note_required` | `missing`: the headings not found, or the fields to correct | The note lacks a heading; `pullRequest` or `headCommit` is malformed or comes without the other; `nextStep` is malformed; `in_review` or `blocked` has no next step; or `ask` is malformed, with the place in `missing`, such as `ask.questions.0.options`. |
-| 422 | `exit_state_required` | `missing`: the fields to supply | The outcome lacks what it waits for, a review or security request finishes `done` without `verdict`, `pullRequest` or `headCommit` (see above for the setting), or the finish names something that cannot bring the issue back: a request or blocker that is done or not linked, a person who is not an active member, a status outside the outcome's group. Also `ask` without `askedUser`, and `askedUser` without `ask` on a deployment that requires it. |
+| 422 | `exit_state_required` | `missing`: the fields to supply | The outcome lacks what it waits for, a review or security request finishes `done` without `verdict`, `pullRequest` or `headCommit`, or the finish names something that cannot bring the issue back: a request or blocker that is done or not linked, a person who is not an active member, a status outside the outcome's group. Also `ask` without `askedUser`, and `askedUser` without `ask` on a deployment that requires it. |
 | 400 | `invalid_request` | | A field has the wrong type, the outcome does not take it, an unknown key is supplied, or `usage` is not complete. |
 | 409 | `run_fenced` | | The run is not the one working the issue any more. If the generation matches and the run had not finished already, the note is kept on the issue's timeline as a late exit note. |
 | 404 | `not_found` | | The run is not the caller's, or its issue is in Trash. |
