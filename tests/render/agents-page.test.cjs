@@ -89,12 +89,12 @@ test('"Handoffs (old)" is a tab only while a project still uses handoffs', () =>
   const { AgentsTabs } = load('src/components/agents/AgentsTabs.tsx', { 'react/jsx-runtime': jsx, 'next/link': link });
   const tabs = props => renderToStaticMarkup(React.createElement(AgentsTabs, { base: '/team', ...props }));
   const mixed = tabs({ current: 'inbox', handoffs: true });
-  assert.match(text(mixed), /Agents Seats Inbox Floor Runners Handoffs \(old\)/);
+  assert.match(text(mixed), /Agents Seats Inbox Today Floor Runners Handoffs \(old\)/);
   assert.match(mixed, /<a[^>]*href="\/team\/agent-inbox"[^>]*>Handoffs \(old\)<\/a>/);
   assert.match(mixed, /<a[^>]*aria-current="page"[^>]*>Inbox<\/a>/);
-  for (const [name, href] of [['Seats', '/team/agents'], ['Inbox', '/team/agents/inbox'], ['Floor', '/team/agents/floor'], ['Runners', '/team/agents/runners']]) assert.match(mixed, new RegExp(`<a[^>]*href="${href}"[^>]*>${name}</a>`));
+  for (const [name, href] of [['Seats', '/team/agents'], ['Inbox', '/team/agents/inbox'], ['Today', '/team/agents/today'], ['Floor', '/team/agents/floor'], ['Runners', '/team/agents/runners']]) assert.match(mixed, new RegExp(`<a[^>]*href="${href}"[^>]*>${name}</a>`));
   const switched = tabs({ current: 'seats', handoffs: false });
-  assert.match(text(switched), /Agents Seats Inbox Floor Runners $/);
+  assert.match(text(switched), /Agents Seats Inbox Today Floor Runners $/);
   assert.doesNotMatch(switched, /Handoffs|agent-inbox/);
 });
 
@@ -117,6 +117,7 @@ function page({ user = 'alice', view = { workspace: { id: 'ws', slug: 'team' }, 
       readRunnersTab: async (userId, workspaceId) => { calls.push('runners'); assert.deepEqual([userId, workspaceId], ['alice', 'team']); return view && { workspace: view.workspace, people: [{ id: 'alice', name: 'Alice' }] }; },
       readSeats: async (userId, workspaceId) => { calls.push('seats'); assert.deepEqual([userId, workspaceId], ['alice', 'team']); return view && { projects: [], canManage: manage, ...view }; } },
     '@/lib/agent-floor': { readAgentFloor: async (userId, workspaceId) => { calls.push('floor'); assert.deepEqual([userId, workspaceId], ['alice', 'team']); return view && { workspace: { ...view.workspace, name: 'Team' } }; } },
+    '@/lib/agents-today': { readToday: async () => { calls.push('today'); return null; } }, '@/components/agents/AgentsTodayView': {},
     '@/components/agents/AgentsTabs': tabs,
     '@/components/agents/AgentSeatsView': load('src/components/agents/AgentSeatsView.tsx', { 'react/jsx-runtime': jsx, 'next/link': link,
       '@/components/ui/button': { Button: ({ children }) => children }, '@/components/agents/AgentsTabs': tabs,
@@ -136,7 +137,7 @@ test('the Agents page reads nothing for a visitor, a stranger to the workspace o
   for (const [options, tab, error] of [[{ user: null }, [], /redirect:\/login/], [{ view: null }, [], /404/], [{ view: null }, ['inbox'], /404/], [{ view: null }, ['floor'], /404/], [{ view: null }, ['runners'], /404/]]) {
     await assert.rejects(page(options).open(...tab), error);
   }
-  for (const tab of [['handoffs'], ['seats'], ['seats', 'extra'], ['inbox', 'x'], ['floor', 'x'], ['runners', 'x']]) {
+  for (const tab of [['handoffs'], ['seats'], ['seats', 'extra'], ['today', 'x'], ['inbox', 'x'], ['floor', 'x'], ['runners', 'x']]) {
     const f = page(); await assert.rejects(f.open(...tab), /404/); assert.deepEqual(f.calls, []);
   }
   const anonymous = page({ user: null }); await assert.rejects(anonymous.open('floor'), /redirect:\/login/); assert.deepEqual(anonymous.calls, []);
@@ -341,4 +342,45 @@ test('the Inbox tab names the project of each issue that waits for a seat of the
   // A project seat's issues are all of its project, which its heading names already.
   assert.match(inbox, /Collab Developer developer seat of Collab · 1 waiting CLB-1 &lt;b&gt;First&lt;\/b&gt; To resume high/);
   assert.match(text(await page({ view }).open()), /developer WS-1 Whole workspace Nothing 2/);
+});
+
+const day = {
+  workspace: { id: 'ws', slug: 'team' }, day: '2026-12-11', costShown: false,
+  seats: [{ id: 'seat-dev', name: 'Collab Developer', role: 'developer', customRole: null, project: 'Collab', runs: 6,
+    outcomes: { done: 2, in_review: 1, blocked: 0, lost: 1, open: 1, stopped: 1 } }],
+  questions: [{ runId: 'run-2', issueId: 'i2', issueKey: 'CLB-2', title: '<b>Asked</b>', seatId: 'seat-dev', seat: 'Collab Developer', question: null, since: '2026-12-11T09:00:00.000Z' }],
+  routines: [{ id: 'r1', title: 'Nightly triage', seatId: 'seat-dev', seat: 'Collab Developer', project: 'Collab', reason: 'Paused after three failed runs' }],
+};
+function todayPage(view = day) {
+  const calls = [];
+  const tabs = load('src/components/agents/AgentsTabs.tsx', { 'react/jsx-runtime': jsx, 'next/link': link });
+  const Page = load('src/app/(main)/[workspaceId]/agents/[[...tab]]/page.tsx', {
+    'react/jsx-runtime': jsx,
+    'next/navigation': { redirect: path => { throw new Error(`redirect:${path}`); }, notFound: () => { throw new Error('404'); } },
+    '@/lib/request-session': { getServerSession: async () => ({ user: { id: 'alice' } }) }, '@/lib/auth': { authOptions: {} },
+    '@/lib/agents-page': { usesHandoffs: async () => false },
+    '@/lib/agents-today': { readToday: async (userId, workspaceId) => { calls.push('today'); assert.deepEqual([userId, workspaceId], ['alice', 'team']); return view; } },
+    '@/lib/agent-floor': {}, '@/components/agents/AgentsTabs': tabs, '@/components/agents/AgentSeatsView': {}, '@/components/agents/AgentRunnersView': {},
+    '@/components/agents/SeatRuleSwitch': {}, '@/components/agents/floor/OrganisationFloor': {},
+    '@/components/agents/AgentsTodayView': load('src/components/agents/AgentsTodayView.tsx', { 'react/jsx-runtime': jsx, 'next/link': link, '@/components/agents/AgentsTabs': tabs }),
+  }).default;
+  return { calls, open: async () => renderToStaticMarkup(await Page({ params: Promise.resolve({ workspaceId: 'team', tab: ['today'] }) })) };
+}
+
+test('the Today tab lists a paused routine with its reason (criterion 3)', async () => {
+  const f = todayPage(), html = await f.open();
+  assert.deepEqual(f.calls, ['today']);
+  assert.match(html, /<a[^>]*aria-current="page"[^>]*>Today<\/a>/);
+  assert.match(html, /<section aria-label="Paused routines"[^>]*>.*Nightly triage.*Collab Developer.*Collab.*Paused after three failed runs.*<\/section>/s);
+  // Per seat, today's runs by how they ended; the open questions each lead to their issue, without running its text.
+  assert.match(text(html), /Collab Developer Collab 6 2 1 0 1 1 1 /);
+  assert.match(html, /<a[^>]*href="\/team\/issues\/CLB-2"[^>]*>CLB-2 &lt;b&gt;Asked&lt;\/b&gt;<\/a>/);
+  assert.doesNotMatch(html, /<b>Asked/);
+  // No dollar figure for who may not see spend; an owner or admin sees the day's cost per seat.
+  assert.doesNotMatch(html, /Cost|\$/);
+  const billed = await todayPage({ ...day, costShown: true, seats: [{ ...day.seats[0], costUSD: 2.5 }, { ...day.seats[0], id: 'seat-2', name: 'Other', costUSD: null }] }).open();
+  assert.match(text(billed), /Cost.*Collab Developer Collab 6 2 1 0 1 1 1 \$2\.50 .*Other Collab 6 2 1 0 1 1 1 not reported/);
+  // A day with nothing to show says so in one line.
+  assert.match(text(await todayPage({ ...day, seats: [], questions: [], routines: [] }).open()), /Nothing happened today\./);
+  await assert.rejects(todayPage(null).open(), /404/);
 });
