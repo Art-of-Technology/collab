@@ -213,7 +213,8 @@ async function fire(tx: Prisma.TransactionClient, routine: DueRoutine, seatId: s
     details: { contains: routineMark(routine.id) } }, select: { itemId: true } });
   // Checked before the daily cap, so a routine over both is switched off today, not let off tomorrow when its count is 0.
   if (routine.spendCapUSD !== null) {
-    const cap = Number(routine.spendCapUSD);
+    // In whole cents, as the sum is: what is compared is what the reason shows.
+    const cap = Math.round(Number(routine.spendCapUSD) * 100) / 100;
     const spent = await spentOn(tx, filedToday.map(mark => mark.itemId));
     if (spent > cap) {
       await tx.agentRoutine.update({ where: { id: routine.id }, data: { enabled: false,

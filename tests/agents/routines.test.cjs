@@ -553,10 +553,10 @@ test('a due routine files its issue once, and the daily cap stops it', async t =
     // Only estimatedUSD counts, as on Project Burn: the other amounts are far above any cap here.
     ...(estimatedUSD !== undefined && { usage: { day: new Date().toISOString().slice(0, 10), chargedUSD: 100, reservedUSD: 100, estimatedUSD, unknownUSD: 100,
       restarts: 0, starts: 1, totalStarts: 1, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 } }) } });
-  const capped = async title => {
+  const capped = async (title, spendCapUSD = 5) => {
     await raw.agentRoutine.updateMany({ where: { seatId: seat.id }, data: { enabled: false } });
     const made = await raw.agentRoutine.create({ data: { workspaceId: 'w', projectId: A, seatId: seat.id, title, body,
-      everyMinutes: 60, dailyCap: 24, spendCapUSD: 5, nextDueAt: ago(1), createdById: owner } });
+      everyMinutes: 60, dailyCap: 24, spendCapUSD, nextDueAt: ago(1), createdById: owner } });
     return {
       due: () => raw.agentRoutine.update({ where: { id: made.id }, data: { nextDueAt: ago(1) } }),
       issues: () => raw.issue.findMany({ where: { projectId: A, title }, orderBy: { createdAt: 'asc' } }),
@@ -613,5 +613,17 @@ test('a due routine files its issue once, and the daily cap stops it', async t =
     await read();
     assert.equal((await routine.issues()).length, 2);
     assert.equal((await routine.state()).enabled, false);
+  });
+
+  await t.test('the spend and the cap compare in whole cents, as the reason shows them', async () => {
+    // A cap of $4.996 is $5.00: a spend of $5.00 is not above it.
+    const routine = await capped('Cents', 4.996);
+    await read();
+    const [first] = await routine.issues();
+    await run(first.id, 5);
+    await routine.due();
+    await read();
+    assert.equal((await routine.issues()).length, 2);
+    assert.deepEqual(await routine.state(), { enabled: true, pausedReason: null });
   });
 });
