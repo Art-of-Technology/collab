@@ -420,6 +420,32 @@ export async function seatWriteGuard(db: DB, context: Pick<AppAuthContext, 'user
     : "A seat writes only to its own project's issues", 403);
 }
 
+/** What `lockSeatWrite` decides on: an existing issue, or the project an issue is being created in. */
+export type SeatWriteTarget = ({ issueId: string } | { project: { workspaceId: string; projectId: string } }) & { assigneeId?: string | null };
+
+/**
+ * The seat rules and the write they allow, in one transaction (CLB-957). Call it first inside the transaction that writes.
+ * It holds the caller's seat row and the assignee's for share, so retiring either waits for this transaction, and one
+ * retired first is read as retired. Then it locks the issue's row as an update does and reads it again, so a person's move
+ * to another project either landed first and is seen here, or waits for this write. On those rows it runs `seatWriteGuard`
+ * for the project the issue is in now (or is created in) and, with `assigneeId`, `assertAssignable`. Seat rows before the
+ * issue, the order `retireSeat` takes them in. Returns the issue as locked, or null for a new issue.
+ */
+export async function lockSeatWrite(tx: Prisma.TransactionClient, context: Pick<AppAuthContext, 'user'>, target: SeatWriteTarget) {
+  const accounts = [context.user.id, ...(target.assigneeId ? [target.assigneeId] : [])];
+  await tx.$queryRaw`SELECT "id" FROM "AgentSeat" WHERE "userId" = ANY(${accounts}) ORDER BY "id" FOR SHARE`;
+  let issue: { id: string; workspaceId: string; projectId: string; agentRequestRole: string | null; assigneeId: string | null } | null = null;
+  if ('issueId' in target) {
+    [issue] = await tx.$queryRaw<NonNullable<typeof issue>[]>`SELECT "id", "workspaceId", "projectId", "agentRequestRole", "assigneeId" FROM "Issue"
+      WHERE "id" = ${target.issueId} FOR NO KEY UPDATE`;
+    if (!issue) throw new HandoffError('not_found', 'Issue not found', 404);
+  }
+  const at = issue ?? { ...(target as { project: { workspaceId: string; projectId: string } }).project, agentRequestRole: null };
+  await seatWriteGuard(tx, context, at.projectId);
+  if (target.assigneeId) await assertAssignable(tx, at, target.assigneeId);
+  return issue;
+}
+
 const isSeatAccount = async (db: DB, userId: string) => !!await db.agentSeat.findUnique({ where: { userId }, select: { id: true } });
 
 /**
