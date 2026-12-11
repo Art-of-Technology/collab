@@ -492,6 +492,34 @@ test('a due routine files its issue once, and the daily cap stops it', async t =
     assert.equal((await filed()).length, 4);
   });
 
+  await t.test("a routine that fails to file does not stop the seat's other due routines", async () => {
+    await raw.agentSeat.update({ where: { id: seat.id }, data: { retiredAt: null } });
+    await raw.issueActivity.updateMany({ where: { action: 'AGENT_ROUTINE_CREATED' }, data: { createdAt: ago(25 * 60) } });
+    await raw.agentRoutine.update({ where: { id: routine.id }, data: { nextDueAt: ago(1), enabled: true } });
+    // Due first, and its issue cannot be written: the database refuses it, as an unexpected failure would.
+    const broken = await raw.agentRoutine.create({ data: { workspaceId: 'w', projectId: A, seatId: seat.id, title: 'Refused', body,
+      everyMinutes: 60, dailyCap: 2, nextDueAt: ago(2), createdById: owner } });
+    await raw.$executeRawUnsafe(`CREATE FUNCTION refuse_issue() RETURNS trigger AS $$ BEGIN
+      IF NEW.title = 'Refused' THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql`);
+    await raw.$executeRawUnsafe('CREATE TRIGGER refuse_issue BEFORE INSERT ON "Issue" FOR EACH ROW EXECUTE FUNCTION refuse_issue()');
+    const before = (await filed()).length;
+    const errors = console.error;
+    console.error = () => {};
+    try {
+      const reply = await read();
+      assert.equal(reply.status, 200);
+      const issues = await filed();
+      assert.deepEqual(issues.slice(before).map(issue => issue.title), ['Tidy branches'], 'the other routine still files its issue');
+      // The refused one files nothing and stays due, so a later read tries it again.
+      assert.equal((await raw.agentRoutine.findUniqueOrThrow({ where: { id: broken.id } })).nextDueAt.getTime() < Date.now(), true);
+    } finally {
+      console.error = errors;
+      await raw.$executeRawUnsafe('DROP TRIGGER refuse_issue ON "Issue"');
+      await raw.$executeRawUnsafe('DROP FUNCTION refuse_issue()');
+      await raw.agentRoutine.delete({ where: { id: broken.id } });
+    }
+  });
+
   await t.test("a person's view of the Agents page creates nothing", async () => {
     // A due routine of a seat that is not retired, under its cap: the seat's own read would file it.
     await raw.agentSeat.update({ where: { id: seat.id }, data: { retiredAt: null } });

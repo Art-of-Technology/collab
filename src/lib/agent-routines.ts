@@ -177,7 +177,9 @@ export async function fireDueRoutines(caller: { user: { id: string }; workspace:
       if (error instanceof ForgeProjectWriteError) continue;
       throw error;
     }
-    const issue = await prisma.$transaction(tx => fire(tx, routine, seat.id));
+    // One routine that fails is logged and left due, so a later read tries it again; the seat's others still fire.
+    const issue = await prisma.$transaction(tx => fire(tx, routine, seat.id))
+      .catch(error => { console.error('Firing routine failed', routine.id, error); return null; });
     if (!issue) continue;
     filed.push(issue);
     // Fire-and-forget, as for every new issue: this is what makes it searchable.
