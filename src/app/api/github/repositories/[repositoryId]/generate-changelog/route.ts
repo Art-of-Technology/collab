@@ -5,6 +5,7 @@ import { versionAccessWhere } from "@/lib/github/version-access";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import OpenAI from 'openai';
+import { OPENAI_TEXT_MODEL, OPENAI_REASONING_EFFORT, openAIOutputLimit } from '@/lib/ai/openai-model';
 
 // POST /api/github/repositories/[repositoryId]/generate-changelog - Generate AI changelog
 export async function POST(
@@ -264,7 +265,8 @@ export async function POST(
     });
 
     const completion = await openai.chat.completions.create({
-      model: 'gpt-4',
+      model: OPENAI_TEXT_MODEL,
+      reasoning_effort: OPENAI_REASONING_EFFORT,
       messages: [
         {
           role: 'system',
@@ -287,15 +289,15 @@ ${format === 'plain' ? '- Use plain text with clear structure and bullet points'
           content: prompt,
         },
       ],
-      temperature: 0.6,
-      max_tokens: 2500,
+      max_completion_tokens: openAIOutputLimit(2500),
     });
 
     const changelog = completion.choices[0]?.message?.content || 'Unable to generate changelog';
 
     // Generate a shorter summary
     const summaryCompletion = await openai.chat.completions.create({
-      model: 'gpt-3.5-turbo',
+      model: OPENAI_TEXT_MODEL,
+      reasoning_effort: OPENAI_REASONING_EFFORT,
       messages: [
         {
           role: 'system',
@@ -306,8 +308,7 @@ ${format === 'plain' ? '- Use plain text with clear structure and bullet points'
           content: changelog,
         },
       ],
-      temperature: 0.5,
-      max_tokens: 150,
+      max_completion_tokens: openAIOutputLimit(150),
     });
 
     const summary = summaryCompletion.choices[0]?.message?.content || changelog.split('\n').slice(0, 2).join(' ');
