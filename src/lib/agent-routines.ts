@@ -158,7 +158,7 @@ export async function deleteRoutine(scope: RoutineScope, routineId: string) {
 export const ROUTINE_CREATED = 'AGENT_ROUTINE_CREATED';
 const routineMark = (routineId: string) => `"routineId":${JSON.stringify(routineId)}`;
 
-type DueRoutine = Pick<Row, 'id' | 'title' | 'body' | 'everyMinutes' | 'dailyCap' | 'nextDueAt'> & { workspaceId: string; projectId: string; createdById: string };
+type DueRoutine = Pick<Row, 'id' | 'title' | 'body' | 'everyMinutes' | 'dailyCap' | 'spendCapUSD' | 'nextDueAt'> & { workspaceId: string; projectId: string; createdById: string };
 
 /**
  * The seat's own inbox read is the clock (CLB-964): no scheduler runs in the app, and a person's view of a seat's inbox
@@ -170,7 +170,8 @@ export async function fireDueRoutines(caller: { user: { id: string }; workspace:
   if (!seat || seat.retiredAt || seat.workspaceId !== caller.workspace.id) return [];
   const due = await prisma.agentRoutine.findMany({ where: { seatId: seat.id, enabled: true, nextDueAt: { lte: new Date() } },
     orderBy: [{ nextDueAt: 'asc' }, { id: 'asc' }],
-    select: { id: true, workspaceId: true, projectId: true, title: true, body: true, everyMinutes: true, dailyCap: true, nextDueAt: true, createdById: true } });
+    select: { id: true, workspaceId: true, projectId: true, title: true, body: true, everyMinutes: true, dailyCap: true, spendCapUSD: true, nextDueAt: true,
+      createdById: true } });
   const filed: Prisma.IssueGetPayload<object>[] = [];
   for (const routine of due) {
     try { await assertLegacyProjectWriteAllowed(routine.projectId); } catch (error) {
@@ -195,7 +196,8 @@ export async function fireDueRoutines(caller: { user: { id: string }; workspace:
  * several times since the last read files once and keeps its time of day. In the same transaction the caller files a
  * Task with the routine's title and body, reported by the person who saved it and assigned to the seat, with an
  * `AGENT_ROUTINE_CREATED` activity naming the routine; not when the routine filed `dailyCap` issues this UTC day, nor
- * when its seat is retired or cannot be assigned the Task. The moved time stays in each of those cases.
+ * when its seat is retired or cannot be assigned the Task. The moved time stays in each of those cases. A routine whose
+ * issues of this UTC day cost more than its `spendCapUSD` is switched off instead, with the reason (CLB-969).
  */
 async function fire(tx: Prisma.TransactionClient, routine: DueRoutine, seatId: string) {
   const now = new Date(), step = routine.everyMinutes * 60_000;
@@ -207,9 +209,19 @@ async function fire(tx: Prisma.TransactionClient, routine: DueRoutine, seatId: s
     SELECT "userId" FROM "AgentSeat" WHERE "id" = ${seatId} AND "projectId" = ${routine.projectId} AND "retiredAt" IS NULL FOR SHARE`;
   if (!seat) return null;
   const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-  const filedToday = await tx.issueActivity.count({ where: { action: ROUTINE_CREATED, projectId: routine.projectId, createdAt: { gte: today },
-    details: { contains: routineMark(routine.id) } } });
-  if (filedToday >= routine.dailyCap) return null;
+  const filedToday = await tx.issueActivity.findMany({ where: { action: ROUTINE_CREATED, projectId: routine.projectId, createdAt: { gte: today },
+    details: { contains: routineMark(routine.id) } }, select: { itemId: true } });
+  // Checked before the daily cap, so a routine over both is switched off today, not let off tomorrow when its count is 0.
+  if (routine.spendCapUSD !== null) {
+    const cap = Number(routine.spendCapUSD);
+    const spent = await spentOn(tx, filedToday.map(mark => mark.itemId));
+    if (spent > cap) {
+      await tx.agentRoutine.update({ where: { id: routine.id }, data: { enabled: false,
+        pausedReason: `Spend cap reached: the issues this routine filed today cost $${spent.toFixed(2)}, above its cap of $${cap.toFixed(2)}.` } });
+      return null;
+    }
+  }
+  if (filedToday.length >= routine.dailyCap) return null;
   const { workspaceId, projectId, createdById } = routine;
   try {
     await assertAssignable(tx, { workspaceId, projectId, agentRequestRole: null }, seat.userId);
@@ -227,6 +239,20 @@ async function fire(tx: Prisma.TransactionClient, routine: DueRoutine, seatId: s
   await tx.issueActivity.create({ data: { action: ROUTINE_CREATED, itemType: 'ISSUE', itemId: issue.id, userId: createdById, workspaceId, projectId,
     details: JSON.stringify({ routineId: routine.id }) } });
   return issue;
+}
+
+/**
+ * What the runs on these issues cost, counted as Project Burn counts it: each run's `usage.estimatedUSD` when it is a
+ * number above 0. A run with no usage record costs nothing. In whole cents, so the sum and the cap compare as shown.
+ */
+async function spentOn(tx: Prisma.TransactionClient, issueIds: string[]) {
+  if (!issueIds.length) return 0;
+  const runs = await tx.agentRun.findMany({ where: { issueId: { in: issueIds } }, select: { usage: true } });
+  const sum = runs.reduce((total, { usage }) => {
+    const amount = usage && typeof usage === 'object' && !Array.isArray(usage) ? usage.estimatedUSD : undefined;
+    return typeof amount === 'number' && Number.isFinite(amount) && amount > 0 ? total + amount : total;
+  }, 0);
+  return Math.round(sum * 100) / 100;
 }
 
 /** Answers a routine route: its result, a refusal with its code, or 400 for a malformed body. */
