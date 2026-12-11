@@ -615,14 +615,35 @@ test('a due routine files its issue once, and the daily cap stops it', async t =
     assert.equal((await routine.state()).enabled, false);
   });
 
-  await t.test('the spend and the cap compare in whole cents, as the reason shows them', async () => {
-    // A cap of $4.996 is $5.00: a spend of $5.00 is not above it.
-    const routine = await capped('Cents', 4.996);
+  /** The routine files once, its issue's runs cost `estimates`, and the routine is due again and read. */
+  const spendAgainst = async (title, spendCapUSD, estimates) => {
+    const routine = await capped(title, spendCapUSD);
     await read();
     const [first] = await routine.issues();
-    await run(first.id, 5);
+    assert.ok(first, 'nothing is spent yet: the routine files');
+    for (const estimatedUSD of estimates) await run(first.id, estimatedUSD);
     await routine.due();
     await read();
+    return routine;
+  };
+
+  await t.test('a spend above the cap by less than a cent switches the routine off, and the reason shows the difference', async () => {
+    const routine = await spendAgainst('Over by a fraction', 5, [5.004]);
+    assert.equal((await routine.issues()).length, 1);
+    assert.deepEqual(await routine.state(), { enabled: false,
+      pausedReason: 'Spend cap reached: the issues this routine filed today cost $5.004, above its cap of $5.000.' });
+  });
+
+  await t.test('a cap below a whole cent is not rounded up to it', async () => {
+    const routine = await spendAgainst('Cap of a fraction', 4.996, [5]);
+    assert.equal((await routine.issues()).length, 1);
+    assert.deepEqual(await routine.state(), { enabled: false,
+      pausedReason: 'Spend cap reached: the issues this routine filed today cost $5.000, above its cap of $4.996.' });
+  });
+
+  await t.test('amounts that add up to exactly the cap are not above it', async () => {
+    // 0.1 + 0.2 is 0.30000000000000004 in floating point: the sum must not pass a $0.30 cap.
+    const routine = await spendAgainst('Exactly the cap', 0.3, [0.1, 0.2]);
     assert.equal((await routine.issues()).length, 2);
     assert.deepEqual(await routine.state(), { enabled: true, pausedReason: null });
   });

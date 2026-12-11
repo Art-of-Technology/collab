@@ -213,12 +213,14 @@ async function fire(tx: Prisma.TransactionClient, routine: DueRoutine, seatId: s
     details: { contains: routineMark(routine.id) } }, select: { itemId: true } });
   // Checked before the daily cap, so a routine over both is switched off today, not let off tomorrow when its count is 0.
   if (routine.spendCapUSD !== null) {
-    // In whole cents, as the sum is: what is compared is what the reason shows.
-    const cap = Math.round(Number(routine.spendCapUSD) * 100) / 100;
+    const cap = nanos(Number(routine.spendCapUSD));
     const spent = await spentOn(tx, filedToday.map(mark => mark.itemId));
     if (spent > cap) {
+      // Cents, or as many places as it takes for the reason to show the spend above the cap.
+      let places = 2;
+      while (places < 9 && usd(spent, places) === usd(cap, places)) places++;
       await tx.agentRoutine.update({ where: { id: routine.id }, data: { enabled: false,
-        pausedReason: `Spend cap reached: the issues this routine filed today cost $${spent.toFixed(2)}, above its cap of $${cap.toFixed(2)}.` } });
+        pausedReason: `Spend cap reached: the issues this routine filed today cost $${usd(spent, places)}, above its cap of $${usd(cap, places)}.` } });
       return null;
     }
   }
@@ -242,18 +244,21 @@ async function fire(tx: Prisma.TransactionClient, routine: DueRoutine, seatId: s
   return issue;
 }
 
+/** Dollars in whole billionths, so amounts add up and compare exactly: 0.1 + 0.2 is 0.3. */
+const nanos = (dollars: number) => Math.round(dollars * 1e9);
+const usd = (nanoDollars: number, places: number) => (nanoDollars / 1e9).toFixed(places);
+
 /**
- * What the runs on these issues cost, counted as Project Burn counts it: each run's `usage.estimatedUSD` when it is a
- * number above 0. A run with no usage record costs nothing. In whole cents, so the sum and the cap compare as shown.
+ * What the runs on these issues cost, in billionths of a dollar, counted as Project Burn counts it: each run's
+ * `usage.estimatedUSD` when it is a number above 0. A run with no usage record costs nothing.
  */
 async function spentOn(tx: Prisma.TransactionClient, issueIds: string[]) {
   if (!issueIds.length) return 0;
   const runs = await tx.agentRun.findMany({ where: { issueId: { in: issueIds } }, select: { usage: true } });
-  const sum = runs.reduce((total, { usage }) => {
+  return runs.reduce((total, { usage }) => {
     const amount = usage && typeof usage === 'object' && !Array.isArray(usage) ? usage.estimatedUSD : undefined;
-    return typeof amount === 'number' && Number.isFinite(amount) && amount > 0 ? total + amount : total;
+    return typeof amount === 'number' && Number.isFinite(amount) && amount > 0 ? total + nanos(amount) : total;
   }, 0);
-  return Math.round(sum * 100) / 100;
 }
 
 /** Answers a routine route: its result, a refusal with its code, or 400 for a malformed body. */
