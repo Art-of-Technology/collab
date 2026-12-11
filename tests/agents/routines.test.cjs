@@ -591,4 +591,120 @@ test('a due routine files its issue once, and the daily cap stops it', async t =
     assert.equal(issues.at(-1).assigneeId, seat.userId);
     assert.equal(await activities(), marked + 1);
   });
+
+  /** A finished run of the seat on an issue, with this usage record or none. */
+  const run = (issueId, estimatedUSD) => raw.agentRun.create({ data: { workspaceId: 'w', issueId, seatId: seat.id, userId: seat.userId, runner: 'runner',
+    generation: 'g', state: 'finished', outcome: 'done', endedAt: new Date(),
+    // Only estimatedUSD counts, as on Project Burn: the other amounts are far above any cap here.
+    ...(estimatedUSD !== undefined && { usage: { day: new Date().toISOString().slice(0, 10), chargedUSD: 100, reservedUSD: 100, estimatedUSD, unknownUSD: 100,
+      restarts: 0, starts: 1, totalStarts: 1, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 } }) } });
+  const capped = async (title, spendCapUSD = 5) => {
+    await raw.agentRoutine.updateMany({ where: { seatId: seat.id }, data: { enabled: false } });
+    const made = await raw.agentRoutine.create({ data: { workspaceId: 'w', projectId: A, seatId: seat.id, title, body,
+      everyMinutes: 60, dailyCap: 24, spendCapUSD, nextDueAt: ago(1), createdById: owner } });
+    return {
+      due: () => raw.agentRoutine.update({ where: { id: made.id }, data: { nextDueAt: ago(1) } }),
+      issues: () => raw.issue.findMany({ where: { projectId: A, title }, orderBy: { createdAt: 'asc' } }),
+      state: () => raw.agentRoutine.findUniqueOrThrow({ where: { id: made.id }, select: { enabled: true, pausedReason: true } }),
+    };
+  };
+
+  await t.test("when the day's recorded spend of the routine's issues passes spendCapUSD the routine is switched off with a pausedReason", async () => {
+    const routine = await capped('Capped');
+    await read();
+    const [first] = await routine.issues();
+    assert.ok(first, 'nothing is spent yet: the routine files');
+    await run(first.id, 3);
+    await routine.due();
+    await read();
+    const [, second] = await routine.issues();
+    assert.ok(second, '$3 of a $5 cap: the routine files again');
+    // $5 is the cap, not above it: the routine still files.
+    await run(second.id, 2);
+    await routine.due();
+    await read();
+    const third = (await routine.issues())[2];
+    assert.ok(third, 'exactly the cap: the routine files again');
+    assert.deepEqual(await routine.state(), { enabled: true, pausedReason: null });
+
+    // $5.50 is above the cap: the routine is switched off, says why, and files nothing.
+    await run(third.id, 0.5);
+    await routine.due();
+    await read();
+    assert.equal((await routine.issues()).length, 3);
+    assert.deepEqual(await routine.state(), { enabled: false,
+      pausedReason: 'Spend cap reached: the issues this routine filed today cost $5.50, above its cap of $5.00.' });
+    // It stays off: the next read files nothing either.
+    await routine.due();
+    await read();
+    assert.equal((await routine.issues()).length, 3);
+  });
+
+  await t.test('a run with no usage record counts as zero and switches nothing off', async () => {
+    const routine = await capped('Unbilled');
+    await read();
+    const [first] = await routine.issues();
+    assert.ok(first);
+    await run(first.id);
+    await run(first.id);
+    await routine.due();
+    await read();
+    const issues = await routine.issues();
+    assert.equal(issues.length, 2, 'runs with no usage record cost nothing: the routine files');
+    assert.deepEqual(await routine.state(), { enabled: true, pausedReason: null });
+    // The cap is in force for this routine: a run with a record above it does switch it off.
+    await run(issues[1].id, 6);
+    await routine.due();
+    await read();
+    assert.equal((await routine.issues()).length, 2);
+    assert.equal((await routine.state()).enabled, false);
+  });
+
+  /** The routine files once, its issue's runs cost `estimates`, and the routine is due again and read. */
+  const spendAgainst = async (title, spendCapUSD, estimates) => {
+    const routine = await capped(title, spendCapUSD);
+    await read();
+    const [first] = await routine.issues();
+    assert.ok(first, 'nothing is spent yet: the routine files');
+    for (const estimatedUSD of estimates) await run(first.id, estimatedUSD);
+    await routine.due();
+    await read();
+    return routine;
+  };
+
+  await t.test('a spend above the cap by less than a cent switches the routine off, and the reason shows the difference', async () => {
+    const routine = await spendAgainst('Over by a fraction', 5, [5.004]);
+    assert.equal((await routine.issues()).length, 1);
+    assert.deepEqual(await routine.state(), { enabled: false,
+      pausedReason: 'Spend cap reached: the issues this routine filed today cost $5.004, above its cap of $5.000.' });
+  });
+
+  await t.test('a cap below a whole cent is not rounded up to it', async () => {
+    const routine = await spendAgainst('Cap of a fraction', 4.996, [5]);
+    assert.equal((await routine.issues()).length, 1);
+    assert.deepEqual(await routine.state(), { enabled: false,
+      pausedReason: 'Spend cap reached: the issues this routine filed today cost $5.000, above its cap of $4.996.' });
+  });
+
+  await t.test('a spend above the cap by less than a billionth switches the routine off, and the reason shows the difference', async () => {
+    const routine = await spendAgainst('Over by a sliver', 5, [5.0000000004]);
+    assert.equal((await routine.issues()).length, 1);
+    assert.deepEqual(await routine.state(), { enabled: false,
+      pausedReason: 'Spend cap reached: the issues this routine filed today cost $5.0000000004, above its cap of $5.0000000000.' });
+  });
+
+  await t.test('a cap with more places than a billionth keeps all of them', async () => {
+    // The column holds any number of places: this cap is stored as written, below $5 by less than a billionth.
+    const routine = await spendAgainst('Cap of a sliver', '4.9999999996', [5]);
+    assert.equal((await routine.issues()).length, 1);
+    assert.deepEqual(await routine.state(), { enabled: false,
+      pausedReason: 'Spend cap reached: the issues this routine filed today cost $5.0000000000, above its cap of $4.9999999996.' });
+  });
+
+  await t.test('amounts that add up to exactly the cap are not above it', async () => {
+    // 0.1 + 0.2 is 0.30000000000000004 in floating point: the sum must not pass a $0.30 cap.
+    const routine = await spendAgainst('Exactly the cap', 0.3, [0.1, 0.2]);
+    assert.equal((await routine.issues()).length, 2);
+    assert.deepEqual(await routine.state(), { enabled: true, pausedReason: null });
+  });
 });

@@ -175,7 +175,7 @@ export async function deleteRoutine(scope: RoutineScope, routineId: string) {
 export const ROUTINE_CREATED = 'AGENT_ROUTINE_CREATED';
 const routineMark = (routineId: string) => `"routineId":${JSON.stringify(routineId)}`;
 
-type DueRoutine = Pick<Row, 'id' | 'title' | 'body' | 'everyMinutes' | 'dailyCap' | 'nextDueAt'> & { workspaceId: string; projectId: string; createdById: string };
+type DueRoutine = Pick<Row, 'id' | 'title' | 'body' | 'everyMinutes' | 'dailyCap' | 'spendCapUSD' | 'nextDueAt'> & { workspaceId: string; projectId: string; createdById: string };
 
 /**
  * The seat's own inbox read is the clock (CLB-964): no scheduler runs in the app, and a person's view of a seat's inbox
@@ -187,7 +187,8 @@ export async function fireDueRoutines(caller: { user: { id: string }; workspace:
   if (!seat || seat.retiredAt || seat.workspaceId !== caller.workspace.id) return [];
   const due = await prisma.agentRoutine.findMany({ where: { seatId: seat.id, enabled: true, nextDueAt: { lte: new Date() } },
     orderBy: [{ nextDueAt: 'asc' }, { id: 'asc' }],
-    select: { id: true, workspaceId: true, projectId: true, title: true, body: true, everyMinutes: true, dailyCap: true, nextDueAt: true, createdById: true } });
+    select: { id: true, workspaceId: true, projectId: true, title: true, body: true, everyMinutes: true, dailyCap: true, spendCapUSD: true, nextDueAt: true,
+      createdById: true } });
   const filed: Prisma.IssueGetPayload<object>[] = [];
   for (const routine of due) {
     try { await assertLegacyProjectWriteAllowed(routine.projectId); } catch (error) {
@@ -212,7 +213,8 @@ export async function fireDueRoutines(caller: { user: { id: string }; workspace:
  * several times since the last read files once and keeps its time of day. In the same transaction the caller files a
  * Task with the routine's title and body, reported by the person who saved it and assigned to the seat, with an
  * `AGENT_ROUTINE_CREATED` activity naming the routine; not when the routine filed `dailyCap` issues this UTC day, nor
- * when its seat is retired or cannot be assigned the Task. The moved time stays in each of those cases.
+ * when its seat is retired or cannot be assigned the Task. The moved time stays in each of those cases. A routine whose
+ * issues of this UTC day cost more than its `spendCapUSD` is switched off instead, with the reason (CLB-969).
  */
 async function fire(tx: Prisma.TransactionClient, routine: DueRoutine, seatId: string) {
   const now = new Date(), step = routine.everyMinutes * 60_000;
@@ -224,9 +226,21 @@ async function fire(tx: Prisma.TransactionClient, routine: DueRoutine, seatId: s
     SELECT "userId" FROM "AgentSeat" WHERE "id" = ${seatId} AND "projectId" = ${routine.projectId} AND "retiredAt" IS NULL FOR SHARE`;
   if (!seat) return null;
   const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-  const filedToday = await tx.issueActivity.count({ where: { action: ROUTINE_CREATED, projectId: routine.projectId, createdAt: { gte: today },
-    details: { contains: routineMark(routine.id) } } });
-  if (filedToday >= routine.dailyCap) return null;
+  const filedToday = await tx.issueActivity.findMany({ where: { action: ROUTINE_CREATED, projectId: routine.projectId, createdAt: { gte: today },
+    details: { contains: routineMark(routine.id) } }, select: { itemId: true } });
+  // Checked before the daily cap, so a routine over both is switched off today, not let off tomorrow when its count is 0.
+  if (routine.spendCapUSD !== null) {
+    const [cap, spent] = sameScale(decimal(String(routine.spendCapUSD)), await spentOn(tx, filedToday.map(mark => mark.itemId)));
+    if (spent.units > cap.units) {
+      // Cents, or as many places as it takes for the reason to show the spend above the cap.
+      let places = 2;
+      while (places < cap.scale && usd(spent, places) === usd(cap, places)) places++;
+      await tx.agentRoutine.update({ where: { id: routine.id }, data: { enabled: false,
+        pausedReason: `Spend cap reached: the issues this routine filed today cost $${usd(spent, places)}, above its cap of $${usd(cap, places)}.` } });
+      return null;
+    }
+  }
+  if (filedToday.length >= routine.dailyCap) return null;
   const { workspaceId, projectId, createdById } = routine;
   try {
     await assertAssignable(tx, { workspaceId, projectId, agentRequestRole: null }, seat.userId);
@@ -244,6 +258,49 @@ async function fire(tx: Prisma.TransactionClient, routine: DueRoutine, seatId: s
   await tx.issueActivity.create({ data: { action: ROUTINE_CREATED, itemType: 'ISSUE', itemId: issue.id, userId: createdById, workspaceId, projectId,
     details: JSON.stringify({ routineId: routine.id }) } });
   return issue;
+}
+
+/** An exact amount of dollars: `units` / 10^`scale`. */
+type Amount = { units: bigint; scale: number };
+const pow10 = (places: number) => BigInt(10) ** BigInt(places);
+
+/**
+ * The exact decimal a number or a stored amount is written as, so amounts add up and compare without losing a place:
+ * 0.1 + 0.2 is 0.3, and $5.0000000004 is above $5. A number counts as its shortest written form, as its JSON has it.
+ */
+function decimal(written: string): Amount {
+  const parts = /^(\d+)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(written);
+  if (!parts) throw new Error(`Not a nonnegative decimal amount: ${written}`);
+  const [, whole, fraction = '', exponent = '0'] = parts;
+  const shift = Number(exponent) - fraction.length;
+  const digits = BigInt(whole + fraction);
+  return shift >= 0 ? { units: digits * pow10(shift), scale: 0 } : { units: digits, scale: -shift };
+}
+
+/** The amounts, each written with the most places any of them has. */
+function sameScale(...amounts: Amount[]) {
+  const scale = Math.max(0, ...amounts.map(amount => amount.scale));
+  return amounts.map(({ units, scale: own }) => ({ units: units * pow10(scale - own), scale }));
+}
+
+/** The amount in dollars with `places` decimal places, rounded half up. */
+function usd({ units, scale }: Amount, places: number) {
+  const rounded = places >= scale ? units * pow10(places - scale) : (units + BigInt(5) * pow10(scale - places - 1)) / pow10(scale - places);
+  const text = rounded.toString().padStart(places + 1, '0');
+  return places ? `${text.slice(0, -places)}.${text.slice(-places)}` : text;
+}
+
+/**
+ * What the runs on these issues cost, exactly, counted as Project Burn counts it: each run's `usage.estimatedUSD` when
+ * it is a number above 0. A run with no usage record costs nothing.
+ */
+async function spentOn(tx: Prisma.TransactionClient, issueIds: string[]): Promise<Amount> {
+  const runs = issueIds.length ? await tx.agentRun.findMany({ where: { issueId: { in: issueIds } }, select: { usage: true } }) : [];
+  const amounts = runs.flatMap(({ usage }) => {
+    const amount = usage && typeof usage === 'object' && !Array.isArray(usage) ? usage.estimatedUSD : undefined;
+    return typeof amount === 'number' && Number.isFinite(amount) && amount > 0 ? [decimal(String(amount))] : [];
+  });
+  return sameScale(...amounts).reduce((total, { units, scale }) => ({ units: total.units + units, scale }), { units: BigInt(0), scale: 0 });
 }
 
 /** Answers a routine route: its result, a refusal with its code, or 400 for a malformed body. */
