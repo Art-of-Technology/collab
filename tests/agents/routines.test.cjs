@@ -267,6 +267,11 @@ test('routines: save, list, change and switch off, with the template check', asy
     const retired = await prisma.agentSeat.update({ where: { id: 'seat-dev' }, data: { retiredAt: new Date() } });
     assert.ok(retired.retiredAt);
     await prisma.agentSeat.update({ where: { id: 'seat-dev' }, data: { retiredAt: null } });
+
+    // A routine deleted while a change of it is under way: the change finds no routine, a 404 rather than a failure.
+    between = () => prisma.agentRoutine.delete({ where: { id: saved.id } });
+    assert.deepEqual((await change(owner, saved.id, { title: 'Too late' })).map((part, index) => index ? part.error : part), [404, 'not_found']);
+    assert.equal(await prisma.agentRoutine.findUnique({ where: { id: saved.id } }), null);
     await prisma.agentRoutine.deleteMany({ where: { id: { notIn: kept } } });
   });
 

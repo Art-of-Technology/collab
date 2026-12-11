@@ -120,7 +120,11 @@ export async function updateRoutine(scope: RoutineScope, routineId: string, inpu
       ...input,
       ...(input.everyMinutes !== undefined && { nextDueAt: dueAfter(input.everyMinutes) }),
       ...(input.enabled && { pausedReason: null }),
-    } }));
+    } }).catch(error => {
+      // Deleted since it was read: Prisma's "record to update not found".
+      if ((error as { code?: string }).code === 'P2025') throw new RoutineError('not_found', 'Routine not found', 404);
+      throw error;
+    }));
   });
 }
 
