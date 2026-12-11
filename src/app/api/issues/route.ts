@@ -14,7 +14,8 @@ import { NotificationService, NotificationType } from "@/lib/notification-servic
 import { emitIssueCreated } from "@/lib/event-bus";
 import { tellIssueEvent, type IssueEvent } from "@/lib/notification-issue-events";
 import { buildIssueRelations, RelationMap } from "@/utils/issueRelations";
-import { assertAssignable, HandoffError } from "@/lib/issue-assignee";
+import { HandoffError } from "@/lib/issue-assignee";
+import { lockSeatWrite } from "@/lib/agent-seats";
 import { issueAccessWhere, issueReadAccessWhere } from "@/lib/issue-finder";
 import { withoutRequests } from "@/lib/issue-requests";
 import {
@@ -460,9 +461,6 @@ export async function POST(request: NextRequest) {
 
     // null is what the assignee selector sends for "Unassigned"
     if (assigneeId != null && typeof assigneeId !== 'string') return NextResponse.json({ error: "Invalid assignee" }, { status: 400 });
-    if (assigneeId) {
-      await assertAssignable(prisma, { workspaceId: workspace.id, projectId: project.id, agentRequestRole: null }, assigneeId);
-    }
 
     // A parent must be an issue of this workspace: checked before anything else looks at it.
     if (parentId && (typeof parentId !== 'string' || !await prisma.issue.findFirst({
@@ -477,6 +475,8 @@ export async function POST(request: NextRequest) {
 
     const labelEvents: IssueEvent[] = [];
     const created = await prisma.$transaction(async (tx) => {
+      // Who may be assigned, decided with the write (CLB-965): retiring the assignee's seat waits for this transaction.
+      if (assigneeId) await lockSeatWrite(tx, { user: { id: session.user.id } }, { project: { workspaceId: workspace.id, projectId: project.id }, assigneeId });
       const issueKey = await allocateIssueKey(tx, projectId);
 
       // Find the ProjectStatus for the given status and project

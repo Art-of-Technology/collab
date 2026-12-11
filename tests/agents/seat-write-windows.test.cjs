@@ -274,4 +274,69 @@ test('seat write windows', async t => {
       assert.equal(JSON.parse(entry.details).reason, 'seat_retired', way);
     }
   });
+
+  await t.test('retiring a seat waits for a web assignment to it, and the issue ends unassigned', async () => {
+    // The paths a person's browser and the assistant take (CLB-965), signed in as the person.
+    const web = { ...deps, '@/lib/agent-label-triggers': load('src/lib/agent-label-triggers.ts', { 'node:crypto': require('node:crypto') }),
+      '@/lib/request-session': { getServerSession: async () => ({ user: { id: person } }) }, '@/lib/auth-options': {},
+      '@/lib/session': { getCurrentUser: async () => ({ id: person }) },
+      '@/lib/board-item-activity-service': { trackCreation: async () => {} }, '@/utils/mentions': { extractMentionUserIds: () => [] },
+      '@/lib/notification-service': { NotificationService: { notifyUsers: async () => {} }, NotificationType: {} }, '@/utils/issueRelations': {} };
+    web['@/lib/issue-mutation'] = load('src/lib/issue-mutation.ts', web);
+    const webIssues = load('src/app/api/issues/route.ts', web, globals), assistant = load('src/app/api/ai/action/route.ts', web, globals);
+    const post = (handler, body) => handler(new Request('https://collab.test/api', { method: 'POST', body: JSON.stringify(body) }));
+    const created = async (title, response) => {
+      const made = await prisma.issue.findFirst({ where: { title } });
+      return { status: response.status, body: made ? { id: made.id } : await response.json().catch(() => null), made };
+    };
+    const ways = {
+      'web create': async worker => {
+        const title = `web for ${worker.name}`;
+        let made = null;
+        return { lock: tx => tx.$queryRaw`SELECT "id" FROM "Project" WHERE "id" = ${A} FOR UPDATE`, pattern: '%Project%',
+          request: async () => { const result = await created(title, await post(webIssues.POST, { title, workspaceId: 'w', projectId: A, assigneeId: worker.userId })); made = result.made?.id; return result; },
+          id: () => made };
+      },
+      'web update': async worker => {
+        const target = await issue(A);
+        return { lock: tx => tx.$queryRaw`SELECT "id" FROM "Issue" WHERE "id" = ${target.id} FOR UPDATE`, pattern: '%Issue%',
+          request: async () => { const result = await web['@/lib/issue-mutation'].updateIssue(person, target.id, { assigneeId: worker.userId }, 'w');
+            return { status: result.status ?? 200, body: result }; },
+          id: () => target.id };
+      },
+      'assistant create': async worker => {
+        const title = `assistant for ${worker.name}`;
+        let made = null;
+        return { lock: tx => tx.$queryRaw`SELECT "id" FROM "Project" WHERE "id" = ${A} FOR UPDATE`, pattern: '%Project%',
+          request: async () => { const result = await created(title, await post(assistant.POST, { action: { type: 'create_issue', params: { title, projectId: A, assigneeId: worker.userId } },
+            context: { workspace: { id: 'w' } } })); made = result.made?.id; return result; },
+          id: () => made };
+      },
+    };
+    for (const [way, setup] of Object.entries(ways)) {
+      const worker = await seat(`dev-retire-${way.replace(' ', '-')}`, A, 'developer');
+      const { lock, pattern, request, id } = await setup(worker);
+      const holder = await hold(lock);
+      let assigning, retiring;
+      try {
+        assigning = request();
+        assert.ok(await waits(pattern), `${way}: the assignment is under way`);
+        retiring = seats.retireSeat({ workspaceId: 'w', actorId: owner, seatId: worker.id });
+        retiring.catch(() => {});
+        assert.ok(await waits('%AgentSeat%FOR UPDATE%'), `${way}: retiring the seat waits for the assignment to it`);
+      } finally {
+        holder.release();
+        await holder.done;
+      }
+      const assigned = await assigning;
+      assert.ok([200, 201].includes(assigned.status), `${way}: ${JSON.stringify(assigned.body)}`);
+      const retired = await retiring;
+      const row = await prisma.issue.findUniqueOrThrow({ where: { id: id() } });
+      assert.deepEqual(retired.unassigned, [row.issueKey], way);
+      assert.equal(row.assigneeId, null, way);
+      assert.equal(await prisma.issueAssignee.count({ where: { issueId: row.id, userId: worker.userId } }), 0, way);
+      const [entry] = await prisma.issueActivity.findMany({ where: { itemId: row.id, action: 'UNASSIGNED', fieldName: 'assignee', oldValue: worker.userId } });
+      assert.equal(JSON.parse(entry.details).reason, 'seat_retired', way);
+    }
+  });
 });
