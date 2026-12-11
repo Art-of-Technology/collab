@@ -1,4 +1,5 @@
 import OpenAI from 'openai';
+import { OPENAI_TEXT_MODEL, openAIOutputLimit } from '@/lib/ai/openai-model';
 import { IssueType, AIPRReviewSeverity } from '@prisma/client';
 
 interface IssueData {
@@ -38,7 +39,7 @@ export class AIContentGenerator {
   async enhanceIssueTitle(title: string, description?: string): Promise<string> {
     try {
       const response = await this.openai.chat.completions.create({
-        model: 'gpt-3.5-turbo',
+        model: OPENAI_TEXT_MODEL,
         messages: [
           {
             role: 'system',
@@ -56,8 +57,7 @@ export class AIContentGenerator {
             `
           }
         ],
-        temperature: 0.3,
-        max_tokens: 100,
+        max_completion_tokens: openAIOutputLimit(100),
       });
 
       return response.choices[0]?.message?.content?.trim() || title;
@@ -73,7 +73,7 @@ export class AIContentGenerator {
   async generateIssueSummary(title: string, description?: string, type?: IssueType): Promise<string> {
     try {
       const response = await this.openai.chat.completions.create({
-        model: 'gpt-3.5-turbo',
+        model: OPENAI_TEXT_MODEL,
         messages: [
           {
             role: 'system',
@@ -93,8 +93,7 @@ export class AIContentGenerator {
             `
           }
         ],
-        temperature: 0.4,
-        max_tokens: 200,
+        max_completion_tokens: openAIOutputLimit(200),
       });
 
       return response.choices[0]?.message?.content?.trim() || 
@@ -113,7 +112,7 @@ export class AIContentGenerator {
       const categorizedIssues = this.categorizeIssues(issues);
       
       const response = await this.openai.chat.completions.create({
-        model: 'gpt-4',
+        model: OPENAI_TEXT_MODEL,
         messages: [
           {
             role: 'system',
@@ -147,8 +146,7 @@ export class AIContentGenerator {
             `
           }
         ],
-        temperature: 0.5,
-        max_tokens: 1500,
+        max_completion_tokens: openAIOutputLimit(1500),
       });
 
       return response.choices[0]?.message?.content?.trim() || this.generateFallbackChangelog(issues);
@@ -172,7 +170,7 @@ export class AIContentGenerator {
       };
 
       const response = await this.openai.chat.completions.create({
-        model: 'gpt-3.5-turbo',
+        model: OPENAI_TEXT_MODEL,
         messages: [
           {
             role: 'system',
@@ -199,8 +197,7 @@ export class AIContentGenerator {
             `
           }
         ],
-        temperature: 0.6,
-        max_tokens: 300,
+        max_completion_tokens: openAIOutputLimit(300),
       });
 
       return response.choices[0]?.message?.content?.trim() || 
@@ -223,7 +220,7 @@ export class AIContentGenerator {
   async generateDeploymentNotes(issues: IssueData[], environment: string): Promise<string> {
     try {
       const response = await this.openai.chat.completions.create({
-        model: 'gpt-3.5-turbo',
+        model: OPENAI_TEXT_MODEL,
         messages: [
           {
             role: 'system',
@@ -247,8 +244,7 @@ export class AIContentGenerator {
             `
           }
         ],
-        temperature: 0.3,
-        max_tokens: 150,
+        max_completion_tokens: openAIOutputLimit(150),
       });
 
       return response.choices[0]?.message?.content?.trim() || 
@@ -270,7 +266,7 @@ export class AIContentGenerator {
   ): Promise<PRReviewResult> {
     try {
       const response = await this.openai.chat.completions.create({
-        model: 'gpt-4',
+        model: OPENAI_TEXT_MODEL,
         messages: [
           {
             role: 'system',
@@ -321,8 +317,7 @@ ${diff}
 Analyze the code changes and provide your review as JSON.`
           }
         ],
-        temperature: 0.3,
-        max_tokens: 2000,
+        max_completion_tokens: openAIOutputLimit(2000),
         response_format: { type: "json_object" },
       });
 

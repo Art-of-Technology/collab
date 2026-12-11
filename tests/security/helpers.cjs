@@ -136,6 +136,8 @@ function load(file, dependencies = {}, globals = {}) {
       if (!(name in dependencies) && name === '@/lib/issue-comment-acks') return load('src/lib/issue-comment-acks.ts', { '@/lib/prisma': dependencies['@/lib/prisma'], '@/lib/redis': dependencies['@/lib/redis'] }, globals);
       if (!(name in dependencies) && name === '@prisma/client') return require('@prisma/client');
       if (!(name in dependencies) && name === 'crypto') return require('node:crypto');
+      // The OpenAI model name is a constant, so no fixture has to stand in for it.
+      if (!(name in dependencies) && name === '@/lib/ai/openai-model') return load('src/lib/ai/openai-model.ts');
       if (!(name in dependencies) && name === '@/lib/avatar-settings') return load('src/lib/avatar-settings.ts', { ...dependencies, zod: require('zod') }, globals);
       if (!(name in dependencies)) throw new Error(`Unexpected dependency: ${name}`);
       return dependencies[name];

@@ -1,5 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
+import { OPENAI_TEXT_MODEL, openAIOutputLimit } from '@/lib/ai/openai-model';
 import type { AgentDefinition, AgentAction, AgentSuggestion } from './agents/types';
 import { getAgent, getDefaultAgent } from './agents/registry';
 // Tools removed — MCP connector handles tools now via stream route
@@ -85,7 +86,7 @@ export class AgentAssistant {
   constructor(config: AIAssistantConfig = { provider: 'anthropic' }) {
     this.config = {
       provider: config.provider || 'anthropic',
-      model: config.model || (config.provider === 'openai' ? 'gpt-4-turbo-preview' : 'claude-sonnet-4-6'),
+      model: config.model || (config.provider === 'openai' ? OPENAI_TEXT_MODEL : 'claude-sonnet-4-6'),
       temperature: config.temperature ?? 0.7,
       maxTokens: config.maxTokens ?? 2048,
     };
@@ -281,9 +282,8 @@ export class AgentAssistant {
       const messages = this.buildOpenAIMessages(this.agent?.systemPrompt || '', conversationHistory, fullPrompt);
 
       const stream = await this.openai.chat.completions.create({
-        model: this.config.model || 'gpt-4-turbo-preview',
-        max_tokens: this.config.maxTokens || 2048,
-        temperature: this.config.temperature || 0.7,
+        model: this.config.model || OPENAI_TEXT_MODEL,
+        max_completion_tokens: openAIOutputLimit(this.config.maxTokens || 2048),
         messages,
         stream: true,
       });
@@ -434,9 +434,8 @@ You have access to tools that let you query real data from the workspace. Use th
     const messages = this.buildOpenAIMessages(systemPrompt, conversationHistory, prompt);
 
     const response = await this.openai.chat.completions.create({
-      model: this.config.model || 'gpt-4-turbo-preview',
-      max_tokens: this.config.maxTokens || 2048,
-      temperature: this.config.temperature || 0.7,
+      model: this.config.model || OPENAI_TEXT_MODEL,
+      max_completion_tokens: openAIOutputLimit(this.config.maxTokens || 2048),
       messages,
     });
 

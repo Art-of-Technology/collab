@@ -3,6 +3,7 @@ import { getCurrentUser } from "@/lib/session";
 import { prisma } from "@/lib/prisma";
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
+import { OPENAI_TEXT_MODEL, openAIOutputLimit } from '@/lib/ai/openai-model';
 
 // Initialize AI clients
 function getAnthropicClient(): Anthropic | null {
@@ -51,8 +52,8 @@ async function generateSummary(prompt: string, data: string): Promise<string> {
   if (openai) {
     try {
       const response = await openai.chat.completions.create({
-        model: 'gpt-4-turbo-preview',
-        max_tokens: 1024,
+        model: OPENAI_TEXT_MODEL,
+        max_completion_tokens: openAIOutputLimit(1024),
         messages: [
           { role: 'system', content: SUMMARIZE_PROMPT },
           { role: 'user', content: data },
