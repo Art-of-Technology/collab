@@ -83,10 +83,6 @@ export async function setWorkspaceMembership(input: {
         tx.user.findUnique({ where: { id: input.userId }, select: { email: true } }),
       ]);
       if (!workspace || !user) return 'not_found';
-      // An account with no email is an agent token's service account: the Agent tokens page has its own rules for those.
-      if (!user.email) return 'agent';
-      // The owner is in the workspace through ownership, not through a membership that could be switched.
-      if (workspace.ownerId === input.userId) return 'owner';
       const member = await tx.workspaceMember.findUnique({ where: { userId_workspaceId: key }, select: { status: true, role: true } });
       if (member) requireLocked(input.userId);
       // Someone new to the workspace must be a person the actor already works with; a stranger needs an
@@ -94,6 +90,10 @@ export async function setWorkspaceMembership(input: {
       if (!member && !actor?.platformAdmin && !await tx.workspace.findFirst({
         where: { AND: [postWorkspaceAccessWhere(input.actorId), postWorkspaceAccessWhere(input.userId)] }, select: { id: true },
       })) return 'not_found';
+      // An account with no email is an agent token's service account: the Agent tokens page has its own rules for those.
+      if (!user.email) return 'agent';
+      // The owner is in the workspace through ownership, not through a membership that could be switched.
+      if (workspace.ownerId === input.userId) return 'owner';
       // The rank rule; someone new joins as a standard role. A platform admin, member or not, keeps the answer this path gave before it.
       const target = { userId: input.userId, level: member ? levelOfRole(member.role) : 'STANDARD' as const };
       if (!actor?.platformAdmin && !mayActOn(actor, target, { holdsChangeRoles: false })) return 'rank';

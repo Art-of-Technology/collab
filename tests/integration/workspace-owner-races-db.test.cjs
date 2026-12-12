@@ -183,15 +183,24 @@ test('workspace member writes', async t => {
   });
   await t.test('nonshared and missing accounts match', async () => {
     await reset();
+    await prisma.user.create({ data: { id: 'other-agent', name: 'Other agent', email: null } });
     actorId = 'admin';
     for (const active of [true, false]) {
       const missing = await byUser('missing', active);
-      const stranger = await byUser('stranger', active);
       assert.equal(missing.status, 404);
-      assert.equal(stranger.status, 404);
-      assert.deepEqual(await stranger.json(), await missing.json());
+      const body = await missing.json();
+      for (const id of ['stranger', 'other-agent']) {
+        const stranger = await byUser(id, active);
+        assert.equal(stranger.status, 404);
+        assert.deepEqual(await stranger.json(), body);
+      }
     }
     actorId = 'root';
+    for (const active of [true, false]) {
+      const answer = await byUser('other-agent', active);
+      assert.equal(answer.status, 409);
+      assert.equal((await answer.json()).error, 'Agents are managed on the Agent tokens page');
+    }
     assert.deepEqual(await (await byUser('stranger', false)).json(), { active: false, changed: false });
     assert.deepEqual(await (await byUser('stranger', true)).json(), { active: true, changed: true });
   });
