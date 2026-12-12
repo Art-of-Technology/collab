@@ -81,13 +81,12 @@ const seatComment = (issueId, content, data = {}) => raw.issueComment.create({ d
   issueId, content, authorId: 'seat-user', createdAt: date(-2), ...data,
 } });
 
-test("the question is the seat's own last comment since its run ended, and nobody else's", async () => {
+test("a single comment from the run supplies the question preview and reply words", async () => {
   await waiting('current');
   await waiting('fallback');
   await waiting('read-denied', { statusId: 'foreign-status' });
   const question = '<strong>Check the result</strong> ' + 'x'.repeat(2000) + '\nExpected reply: `yes`.';
   await seatComment('current', 'Earlier request', { id: 'earlier', createdAt: date(-3) });
-  await seatComment('current', 'Same time, older comment', { id: 'first' });
   await seatComment('current', question, { id: 'last' });
   await seatComment('current', 'Somebody else at the cutoff', { id: 'newest', authorId: 'other' });
   // Seats write their question seconds before the run ends; the run started at date(-2.5).
@@ -472,7 +471,7 @@ test('canAct follows the permissions the comment and clear routes check', async 
     issue: { id: 'legacy-question', issueKey: 'LEGACY-QUESTION', title: 'legacy-question',
       project: { id: 'project', slug: 'release', name: 'Release', color: null } },
     seat: { id: 'owned-seat', name: 'Developer' }, text: 'Read the result.', pullRequestUrl: null, runId: 'run-legacy-question', canAct: true,
-    question: 'Reply `yes`.', ask: 'here', replyOn: null, options: ['yes'], suggested: null,
+    runComments: ['Reply `yes`.'], question: 'Reply `yes`.', ask: 'here', replyOn: null, options: ['yes'], suggested: null,
   });
 });
 
@@ -519,4 +518,50 @@ test('a review whose repository cannot be resolved for the viewer has no pull re
     'bitbucket-dc': 'https://dc.example.test/scm/projects/team/repos/bitbucket-dc/pull-requests/1/overview',
     'foreign-repo': null, ambiguous: null, unsafe: null,
   });
+});
+
+test('isolate the asking run', async () => {
+  const run = await waiting('round', { askedUser: 'viewer' });
+  await waiting('empty', { askedUser: 'viewer' });
+  await waiting('hidden', { askedUser: 'viewer', statusId: 'foreign-status' });
+  await seatComment('hidden', 'Private question');
+  await seatComment('empty', 'Earlier question', { createdAt: date(-3) });
+  await seatComment('round', 'Earlier question', { createdAt: date(-3) });
+  await seatComment('round', 'First?', { id: 'z', createdAt: run.startedAt });
+  await seatComment('round', 'Another author', { authorId: 'other', createdAt: date(-2.3) });
+  await seatComment('round', 'Third? Reply `yes`.', { id: 'b', createdAt: run.endedAt });
+  await seatComment('round', 'Second?', { id: 'a', parentId: 'z', createdAt: run.endedAt });
+  await seatComment('round', 'After the finish', { createdAt: date(-1) });
+  const { items } = await read({ scope: 'mine' });
+  assert.deepEqual(Object.fromEntries(items.map(row => [row.issue.id, row.runComments])), {
+    round: ['First?', 'Second?', 'Third? Reply `yes`.'], empty: [],
+  });
+  assert.equal(items.find(row => row.issue.id === 'round').ask, 'issue');
+  assert.doesNotMatch(JSON.stringify(items), /Earlier question|After the finish|Private question/);
+});
+
+test('preserve declaration and answer rules', async () => {
+  await waiting('declared', { ask: { kind: 'decision', questions: [migration] } });
+  await waiting('comments');
+  for (const id of ['declared', 'comments']) {
+    await seatComment(id, 'First?', { createdAt: date(-2.4) });
+    await seatComment(id, 'Second?', { createdAt: date(-2.2) });
+  }
+  const { items } = await read();
+  const declared = items.find(item => item.issue.id === 'declared');
+  assert.equal(declared.question, migration.question);
+  assert.doesNotMatch(JSON.stringify(declared), /First|Second/);
+  assert.deepEqual(items.find(item => item.issue.id === 'comments').runComments, ['First?', 'Second?']);
+  await seatComment('comments', 'Answered early', { authorId: 'viewer', createdAt: date(-2.1) });
+  await seatComment('declared', 'Answered later', { authorId: 'viewer', createdAt: date(-1) });
+  assert.deepEqual((await read()).items, []);
+});
+
+test('unavailable reply destinations are redacted across the whole round', async () => {
+  await waiting('round');
+  await seatComment('round', 'Reply on REL-93 with `yes`.', { createdAt: date(-2.3) });
+  await seatComment('round', 'Also check REL-93.');
+  const [row] = (await read()).items;
+  assert.deepEqual(row.runComments, ['Reply on [issue unavailable] with `yes`.', 'Also check [issue unavailable].']);
+  assert.doesNotMatch(JSON.stringify(row), /REL-93/);
 });
