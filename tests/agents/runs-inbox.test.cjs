@@ -65,13 +65,13 @@ test('seat inbox: only what was assigned, in a fixed order, each with its reason
   const middleware = load('src/lib/apps/auth-middleware.ts', { crypto: require('node:crypto'), 'next/server': response,
     '@/lib/apps/crypto': crypto, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'), '@/lib/post-access': load('src/lib/post-access.ts'),
     '@/lib/auth-error-diagnostics': load('src/lib/auth-error-diagnostics.ts'), '@/lib/prisma': { prisma } }, globals);
-  const runs = load('src/lib/agent-runs.ts', { zod, '@/lib/prisma': { prisma }, '@/lib/agent-seats': seats, '@/lib/issue-finder': {}, '@/lib/permissions': {}, '@/lib/agent-tokens': tokens }, { Date });
+  const runs = load('src/lib/agent-runs.ts', { zod, '@/lib/prisma': { prisma }, '@/lib/agent-seats': seats, '@/lib/issue-finder': load('src/lib/issue-finder.ts', { '@/lib/prisma': { prisma } }), '@/lib/permissions': {}, '@/lib/agent-tokens': tokens }, { Date });
   const route = load('src/app/api/apps/auth/seats/me/inbox/route.ts', { '@/lib/apps/auth-middleware': middleware,
     '@/lib/agent-handoff-http': load('src/lib/agent-handoff-http.ts', { zod, 'next/server': response, './agent-handoffs': handoffs }, globals),
     '@/lib/agent-runs': runs }, globals);
 
-  const seat = async (name, projectId) => {
-    const made = await seats.createSeat({ workspaceId: 'w', actorId: owner, projectId, role: 'developer', ownerId: person, name, expiresInDays: 30 });
+  const seat = async (name, projectId, role = 'developer') => {
+    const made = await seats.createSeat({ workspaceId: 'w', actorId: owner, projectId, role, ownerId: person, name, expiresInDays: 30 });
     return { ...made.seat, token: made.token.token };
   };
   const devA = await seat('dev-a', A), otherA = await seat('other-a', A), devB = await seat('dev-b', B);
@@ -101,6 +101,72 @@ test('seat inbox: only what was assigned, in a fixed order, each with its reason
   const move = (target, status, minutes) => raw.issue.update({ where: { id: target.id }, data: { statusId: `${target.projectId}-${status}`, updatedAt: ago(minutes) } });
   const link = (source, relationType, target) => raw.issueRelation.create({ data: { sourceIssueId: source.id, targetIssueId: target.id, relationType } });
   const clear = async () => { await raw.issueRelation.deleteMany(); await raw.issue.deleteMany(); };
+
+  const lead = await seat('lead-a', A, 'lead');
+  const waitingEpic = async (who = lead, project = A) => {
+    const epic = await issue(who, { project, type: 'EPIC' });
+    await run(epic, who, { outcome: 'blocked' });
+    return epic;
+  };
+
+  await t.test('a standalone blocker releases only the waiting epic', async t => {
+    t.after(clear);
+    const epic = await waitingEpic(), unrelated = await waitingEpic();
+    const blocker = await issue(otherA);
+    await link(await issue(null, { parentId: unrelated.id }), 'RELATES_TO', blocker);
+    for (let i = 0; i < 2; i++) await link(await issue(null, { parentId: epic.id }), 'BLOCKED_BY', blocker);
+    assert.deepEqual(await inbox(lead.token), []);
+    await move(blocker, 'done', 10);
+    assert.deepEqual((await inbox(lead.token)).map(item => [item.issueId, item.reason]), [[epic.id, 'unassigned_ready']]);
+
+    await run(epic, lead, { outcome: 'blocked', startedAt: new Date(), ended: 0 });
+    await raw.issue.update({ where: { id: blocker.id }, data: { title: 'Edited after completion' } });
+    assert.deepEqual(await inbox(lead.token), []);
+  });
+
+  await t.test('last blocker anywhere', async t => {
+    t.after(clear);
+    const epic = await waitingEpic(), child = await issue(null, { parentId: epic.id });
+    const first = await issue(null, { parentId: (await issue(person, { type: 'EPIC' })).id });
+    const last = await issue(devB);
+    await link(child, 'BLOCKED_BY', first);
+    await link(last, 'BLOCKS', child);
+    await move(first, 'done', 20);
+    await run(last, devB, { outcome: 'blocked' });
+    assert.deepEqual(await inbox(lead.token), []);
+    await run(last, devB, { state: 'stopped', ended: 15 });
+    assert.deepEqual(await inbox(lead.token), []);
+    await move(last, 'done', 10);
+    const items = await inbox(lead.token);
+    assert.deepEqual(items.map(item => [item.issueId, item.reason]), [[epic.id, 'unassigned_ready']]);
+    for (const blocker of [first, last]) {
+      for (const detail of [blocker.id, blocker.issueKey, blocker.title]) assert.ok(!JSON.stringify(items).includes(detail));
+    }
+  });
+
+  await t.test('the workspace lead wakes only where it can still place the child', async t => {
+    t.after(clear);
+    const workspaceLead = await seat('workspace-lead', null, 'lead');
+    const blocker = await issue(otherA);
+    const waiting = await waitingEpic(workspaceLead, B), local = await waitingEpic(workspaceLead, A);
+    for (const epic of [waiting, local]) {
+      await link(blocker, 'BLOCKS', await issue(null, { project: epic.projectId, parentId: epic.id }));
+    }
+    await move(blocker, 'done', 10);
+    assert.deepEqual((await inbox(workspaceLead.token)).map(item => [item.issueId, item.reason]), [[waiting.id, 'unassigned_ready']]);
+  });
+
+  await t.test('held issue still returns', async t => {
+    t.after(clear);
+    const epic = await waitingEpic(), held = await issue(devA, { parentId: epic.id });
+    const blocker = await issue(otherA);
+    await run(held, devA, { outcome: 'blocked', ended: 120 });
+    await link(blocker, 'BLOCKS', held);
+    assert.deepEqual(await inbox(devA.token), []);
+    await move(blocker, 'done', 5);
+    assert.deepEqual((await inbox(devA.token)).map(item => [item.issueId, item.reason]), [[held.id, 'blocker_resolved']]);
+    assert.deepEqual(await inbox(lead.token), []);
+  });
 
   await t.test('rule 1: nothing unassigned and nothing assigned to someone else ever appears', async () => {
     const mine = await issue(devA);
