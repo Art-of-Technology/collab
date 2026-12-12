@@ -2595,6 +2595,30 @@ test('seat run: a program that finishes its run leaves it finished, and no close
   assert.equal(s.runs.get('run-1').runner, 'test');
 });
 
+test('seat run leaves a program that finished its own run to end by itself', async t => {
+  const s = await seatServer(t, { inbox: () => ['APP-1'] });
+  const confirmed = path.join(s.dir, 'confirmed');
+  const renewMs = 50;
+  const api = async (method, route, body) => {
+    const response = await s.api(method, route, body);
+    if (method === 'GET' && route === 'runs/run-1' && response.run.state === 'finished') writeFileSync(confirmed, '');
+    return response;
+  };
+  // Wait for the status read, then stay alive long enough to see if renewals continue.
+  const script = `${finishes}.then(() => {
+    const deadline = Date.now() + 5000;
+    const wait = setInterval(() => {
+      if (require('node:fs').existsSync(process.argv[2])) {
+        clearInterval(wait);
+        setTimeout(() => process.exit(7), ${renewMs * 4});
+      } else if (Date.now() >= deadline) process.exit(8);
+    }, 10);
+  });`;
+  const result = await seatRun({ ...fast, renewMs, api, program: process.execPath, args: ['-e', script, s.url, confirmed], once: true });
+  assert.deepEqual(outcome(result), [{ issueKey: 'APP-1', runId: 'run-1', state: 'finished', exitCode: 7 }]);
+  assert.deepEqual(s.log.slice(s.log.indexOf('finish run-1')), ['finish run-1', 'renew run-1']);
+});
+
 test('seat run: a program that exits without finishing gets close, and its run is stopped', async t => {
   const s = await seatServer(t, { inbox: () => ['APP-1'] });
   const result = await seatRun({ ...fast, api: s.api, program: process.execPath, args: ['-e', 'process.exit(3)'], once: true });
@@ -2633,14 +2657,15 @@ test('seat run: a checkout refused for want of a default repository waits and is
   assert.deepEqual(outcome(result), [{ issueKey: 'APP-1', runId: 'run-1', state: 'finished', exitCode: 0 }]);
 });
 
-test('seat run: a fenced renew stops the program and closes the run', async t => {
+test('seat run still stops a program whose run was fenced', async t => {
   const s = await seatServer(t, { inbox: () => ['APP-1'], fenceRenew: true });
-  const start = Date.now();
-  const result = await seatRun({ ...fast, renewMs: 100, api: s.api, program: process.execPath, args: ['-e', sleeps(60000)], once: true });
-  assert.ok(Date.now() - start < 30000);
-  assert.deepEqual(s.log.slice(0, 3), ['inbox 1', 'checkout id-APP-1', 'renew run-1']);
-  assert.equal(s.log.at(-1), 'close run-1');
-  assert.equal(result.runs[0].state, 'stopped');
+  const api = (method, route, body) => {
+    if (method === 'GET' && route === 'runs/run-1') s.log.push('read run-1');
+    return s.api(method, route, body);
+  };
+  const result = await seatRun({ ...fast, renewMs: 100, api, program: process.execPath, args: ['-e', sleeps(2000)], once: true });
+  assert.deepEqual(outcome(result), [{ issueKey: 'APP-1', runId: 'run-1', state: 'stopped', exitCode: null }]);
+  assert.deepEqual(s.log, ['inbox 1', 'checkout id-APP-1', 'renew run-1', 'read run-1', 'read run-1', 'close run-1']);
 });
 
 test('seat run: an issue whose run ends unfinished three times in a row is left alone, and a poll the server does not answer is skipped', async t => {

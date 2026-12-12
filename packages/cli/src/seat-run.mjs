@@ -49,7 +49,7 @@ export async function seatRun({ api, program, args, once, runner, signal, pollMs
     const issueKey = item.issueKey ?? item.issueId;
     log({ event: 'run_started', issueKey, runId: run.id });
     // The program's output goes to stderr: stdout is this command's one JSON result.
-    let failed = false, exitCode = null, dir = null;
+    let failed = false, exitCode = null, dir = null, confirmedFinished = false;
     if (!signal?.aborted) {
       let child;
       dir = await instructionsFile(issueKey);
@@ -68,9 +68,25 @@ export async function seatRun({ api, program, args, once, runner, signal, pollMs
         let killer, active = true;
         const stop = () => { if (active) { child.kill(); killer ??= setTimeout(() => child.kill('SIGKILL'), killMs); } };
         signal?.addEventListener('abort', stop, { once: true });
-        // A renew the server refuses means the run is fenced: the issue went to someone else or the run was marked lost.
-        // The program has to stop before anyone else can start, so it is stopped here and the run closed below.
-        const timer = setInterval(() => api('PATCH', `runs/${run.id}`, { event: 'renew', generation }).catch(error => { if (!serverAway(error)) stop(); }), renewMs);
+        let renewing = false;
+        const timer = setInterval(async () => {
+          if (renewing) return;
+          renewing = true;
+          try {
+            await api('PATCH', `runs/${run.id}`, { event: 'renew', generation });
+          } catch (error) {
+            if (!active || serverAway(error)) return;
+            clearInterval(timer);
+            // The server also fences renewals after a successful finish. Give that program time to exit on its own.
+            if (error.code === 'run_fenced' && error.details?.status === 409) {
+              const current = await api('GET', `runs/${run.id}`).catch(() => null);
+              confirmedFinished = current?.run?.state === 'finished' && current.run.id === run.id && current.run.generation === generation;
+            }
+            if (!confirmedFinished) stop();
+          } finally {
+            renewing = false;
+          }
+        }, renewMs);
         if (signal?.aborted) stop();
         exitCode = await new Promise(resolve => {
           child.on('error', () => { failed = true; active = false; resolve(null); });
@@ -80,14 +96,16 @@ export async function seatRun({ api, program, args, once, runner, signal, pollMs
       }
       if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
     }
-    let state;
-    try {
-      state = (await patient(() => api('GET', `runs/${run.id}`))).run?.state;
-      if (state !== 'finished') state = (await patient(() => api('PATCH', `runs/${run.id}`, { event: 'close', generation }))).run?.state;
-    } catch (error) {
-      // 409: a person cleared the run first, or it is a release seat's and waits for a person. It is not this runner's to end.
-      if (error.details?.status !== 409) throw error;
-      state = error.code;
+    let state = 'finished';
+    if (!confirmedFinished) {
+      try {
+        state = (await patient(() => api('GET', `runs/${run.id}`))).run?.state;
+        if (state !== 'finished') state = (await patient(() => api('PATCH', `runs/${run.id}`, { event: 'close', generation }))).run?.state;
+      } catch (error) {
+        // 409: a person cleared the run first, or it is a release seat's and waits for a person. It is not this runner's to end.
+        if (error.details?.status !== 409) throw error;
+        state = error.code;
+      }
     }
     runs.push({ issueKey, runId: run.id, state, exitCode });
     log({ event: 'run_ended', issueKey, runId: run.id, state, exitCode });
