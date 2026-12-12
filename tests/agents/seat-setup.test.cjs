@@ -196,4 +196,14 @@ test('seat setup: one command gives an existing project its seats and switches i
     assert.deepEqual((await apply(asPerson(owner), 'SE', input)).projects.map(project => project.created.length), [0, 0]);
   });
 
+  await t.test('an apply-time name conflict identifies the completed project and the project to retry', async () => {
+    await seats.createSeat({ workspaceId: 'w', actorId: owner, projectId: S, role: 'developer', ownerId: person,
+      name: 'Elsewhere Documentation Manager', expiresInDays: 30, byRunner: true });
+    await assert.rejects(apply(asPerson(owner), 'SE', { projects: ['EL'], roles: ['docs'] }), error => {
+      assert.equal(error.code, 'seat_exists');
+      assert.deepEqual(plain(error.body), { project: 'EL', completedProjects: ['SE'] });
+      return true;
+    });
+  });
+
 });

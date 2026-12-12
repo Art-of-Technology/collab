@@ -51,9 +51,9 @@ type Selection = z.infer<typeof setupSchema>;
 /** Validate the whole batch before any project can change. Count a shared creation only once. */
 async function previewProjects(context: Caller, projectRef: string, input: Selection) {
   await managingPerson(context);
-  const roles = new Set((input.roles ?? SETUP_ROLES).map(value => {
+  const roles = new Set((input.roles ?? SETUP_ROLES).map((value, roleIndex) => {
     const role = ROLE_CATALOGUE.getRole(value) ?? ROLE_CATALOGUE.roles.find(entry => entry.name.toLowerCase().replaceAll(' ', '-') === value);
-    if (!role) throw new HandoffError('invalid_role', `Unknown catalogue role: ${value}`);
+    if (!role) throw Object.assign(new HandoffError('invalid_role', `Unknown catalogue role: ${value}`), { body: { roleIndex } });
     return role.id;
   }));
   const projects = [];
@@ -139,7 +139,16 @@ export async function setupSeats(context: Caller, projectRef: string, input: z.i
       { body: { project: preview.project.issuePrefix, blocked: preview.blocked, missingGroups: preview.missingGroups } });
   }
   const projects = [];
-  for (const preview of previews) projects.push(await applySetup(context.workspace.id, context.user.id, preview, input));
+  for (const preview of previews) {
+    try {
+      projects.push(await applySetup(context.workspace.id, context.user.id, preview, input));
+    } catch (error) {
+      if (error instanceof HandoffError && input.projects?.length) {
+        throw Object.assign(error, { body: { project: preview.project.issuePrefix, completedProjects: projects.map(result => result.project.issuePrefix) } });
+      }
+      throw error;
+    }
+  }
   return input.projects?.length ? { projects } : projects[0];
 }
 

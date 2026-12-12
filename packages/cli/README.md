@@ -24,6 +24,8 @@ The [release process](#validation-and-release) publishes [CLI 0.17.4 assets and 
 
 Version 0.17.4 adds catalogue role selection and multi-project previews to `seat setup`.
 
+Version 0.17.3 adds `run ask` to send a question to the seat’s owner and `run show` to read the answer.
+
 Version 0.17.2 lets a program exit on its own when the server confirms it finished its run.
 
 Version 0.17.1 lists `docs`, `changelog` and `design` in `seat request` help. These requests go to the project's Documentation Manager, Changelog Manager and Software Architect seats, respectively.

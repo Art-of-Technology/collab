@@ -172,6 +172,13 @@ export async function request(base, endpoint, { token, method = 'GET', body, tim
         template = { ...(issueType && { issueType }), missingSections: names(remote.missing_sections),
           missingFields: names(remote.missing_fields, ['priority', 'dueDate', 'startDate', 'assigneeId', 'storyPoints', 'labels']) };
       }
+      if (/^\/api\/apps\/auth\/seats\/setup\//.test(endpoint) && response.status === 400 && remoteCode === 'invalid_role') {
+        const roles = body?.roles ?? new URL(endpoint, base).searchParams.getAll('role');
+        if (Number.isInteger(remote.roleIndex) && typeof roles[remote.roleIndex] === 'string') {
+          code = remoteCode;
+          retrievalMessage = `Unknown catalogue role: ${names([roles[remote.roleIndex]])[0]}.`;
+        }
+      }
       // Seats and runs: the session acts on the code, and on what a finish still lacks.
       const seatRefusals = {
         seat_required: [403, 'This needs a seat token: an agent token made for one project and one role.'],

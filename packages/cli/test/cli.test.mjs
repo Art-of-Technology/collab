@@ -2350,6 +2350,18 @@ test('run finish sends the declaration in --ask-file as ask, as it is, and sends
   assert.equal(f.calls.length, before);
 });
 
+test('seat setup names the unknown role from the selection and sends no apply', async t => {
+  const f = await fixture(t, (_req, res) => {
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'invalid_role', roleIndex: 1, error_description: 'untrusted text' }));
+  });
+  const result = await f.run(['seat', 'setup', 'SE', '--roles', '["lead","missing-role"]', '--workspace', 'workspace-one', '--yes']);
+  assert.equal(result.error.error, 'invalid_role');
+  assert.match(result.error.message, /missing-role/);
+  assert.doesNotMatch(result.stderr, /untrusted text/);
+  assert.deepEqual(f.calls.map(call => call.method), ['GET']);
+});
+
 test('seat setup reads the preview, creates nothing without --yes, and never prints a token', async t => {
   const preview = { project: { id: 'project-one', name: 'Seatlense', issuePrefix: 'SE', mode: 'handoffs' },
     seats: [{ role: 'developer', name: 'Seatlense Developer', exists: false }], missing: ['developer'],
