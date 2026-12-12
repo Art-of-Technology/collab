@@ -277,15 +277,12 @@ export async function loadNeedsYou({
     ]);
 
     const answered = new Set<string>();
-    const commentDates = new Map<string, Date>();
     const during = new Set<string>();
     for (const reply of comments) {
       const current = waiting.get(reply.issueId);
       const latest = reply._max.createdAt;
-      if (!current || !latest || latest < current.startedAt) continue;
-      // Seats write their question during the run; only a later comment by someone else answers it.
-      if (reply.authorId === current.seat.userId) commentDates.set(reply.issueId, latest);
-      else if (latest > current.endedAt) answered.add(reply.issueId);
+      if (!current || !latest || latest < current.startedAt || reply.authorId === current.seat.userId) continue;
+      if (latest > current.endedAt) answered.add(reply.issueId);
       else during.add(reply.issueId);
     }
     // Somebody else commented during the run: a person's comment that is later than the seat's last comment of that run
@@ -314,24 +311,29 @@ export async function loadNeedsYou({
         ? [{ ...row, facts }] : [];
     });
 
-    // The grouped read supplies the exact timestamps, so we fetch no comment history.
-    const latestCommentWhere = seatRows.flatMap(({ issue, seat }) => {
-      const createdAt = commentDates.get(issue.id);
-      return createdAt ? [{ issueId: issue.id, authorId: seat.userId, createdAt }] : [];
-    });
-    const latestComments = latestCommentWhere.length ? await prisma.issueComment.findMany({
-      where: { issue: readableIssues, OR: latestCommentWhere },
+    // Read replies as well as top-level comments, only for visible runs without a declaration.
+    const runFilters = seatRows.filter(row => !row.facts.ask).map(({ issue, seat, startedAt, endedAt }) => ({
+      issueId: issue.id, authorId: seat.userId, createdAt: { gte: startedAt, lte: endedAt },
+    }));
+    const runComments = runFilters.length ? await prisma.issueComment.findMany({
+      where: { issue: readableIssues, OR: runFilters },
       select: { issueId: true, content: true },
-      orderBy: { id: 'desc' },
-      distinct: ['issueId'],
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     }) : [];
-    const commentByIssue = new Map(latestComments.map(comment => [comment.issueId, comment.content]));
+    const commentsByIssue = new Map<string, string[]>();
+    for (const { issueId, content } of runComments) {
+      const list = commentsByIssue.get(issueId) ?? [];
+      list.push(content);
+      commentsByIssue.set(issueId, list);
+    }
     const parsedRows = seatRows.map(row => {
-      // A finish that says what it asks is not read out of a comment, so it names no other issue for the reply.
-      const content = row.facts.ask ? undefined : commentByIssue.get(row.issue.id);
-      const { options, suggested, destinations } = replyDetails(content ?? '');
-      return { ...row, content, options, suggested,
-        destinations: destinations.filter(key => key !== row.issue.issueKey?.toUpperCase()) };
+      const contents = commentsByIssue.get(row.issue.id) ?? [];
+      const replies = contents.map(replyDetails);
+      // Check destinations in every comment, but only offer inline choices for a single comment.
+      const destinations = new Set(replies.flatMap(reply => reply.destinations));
+      const single = replies.length === 1 ? replies[0] : null;
+      return { ...row, contents, options: single?.options ?? [], suggested: single?.suggested ?? null,
+        destinations: [...destinations].filter(key => key !== row.issue.issueKey?.toUpperCase()) };
     });
     const targetKeys = [...new Set(parsedRows.flatMap(row => row.destinations))];
     const targets = targetKeys.length ? await prisma.issue.findMany({
@@ -343,7 +345,7 @@ export async function loadNeedsYou({
       if (!target.issueKey) continue;
       targetByKey.set(target.issueKey, targetByKey.has(target.issueKey) ? null : { id: target.id, issueKey: target.issueKey });
     }
-    for (const { issue, seat, runId, endedAt, facts, content, options, suggested, destinations } of parsedRows) {
+    for (const { issue, seat, runId, endedAt, facts, contents, options, suggested, destinations } of parsedRows) {
       if (facts.ask) {
         const declared = facts.ask;
         // One question is answered here. Several are answered on the issue, and work for the person's hands waits on them.
@@ -356,14 +358,18 @@ export async function loadNeedsYou({
       }
       const [destination] = destinations;
       const target = destinations.length === 1 ? targetByKey.get(destination) : null;
-      const ask = !options.length || (destinations.length > 0 && !target) ? 'none' : target ? 'elsewhere' : 'here';
+      const ask = contents.length > 1 ? 'issue'
+        : !options.length || (destinations.length > 0 && !target) ? 'none' : target ? 'elsewhere' : 'here';
       const hiddenKeys = destinations.filter(key => !targetByKey.get(key));
-      const visible = (text: string | null) => text && hiddenKeys.length ? redactDestinations(text, hiddenKeys) : text;
+      const visible = (text: string) => hiddenKeys.length ? redactDestinations(text, hiddenKeys) : text;
+      const visibleComments = contents.map(visible);
+      const text = facts.nextStep && visible(facts.nextStep);
       add(facts.pullRequest ? 'review' : 'question', issue, endedAt, {
         seat: { id: seat.id, name: seat.name },
         runId,
-        text: visible(facts.nextStep),
-        question: visible(content ?? facts.nextStep)?.slice(0, 2000) ?? null,
+        text,
+        runComments: visibleComments,
+        question: contents.length > 1 ? null : (visibleComments[0] ?? text)?.slice(0, 2000) ?? null,
         ask,
         replyOn: ask === 'elsewhere' ? target ?? null : null,
         options: ask === 'none' ? [] : options,

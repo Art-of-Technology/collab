@@ -111,9 +111,9 @@ test('a row is a question only when that comment has reply words; otherwise it w
   await waiting('note', { days: -5 });
   await waiting('real-question', { days: -3 });
   await waiting('real-review', { days: -4, pullRequest: 'team/repo#7' });
-  await seatComment('note', 'No new assignment. The next slice follows the agreed order.');
-  await seatComment('real-question', 'Expected reply after the check: `CLB-938 used`.');
-  await seatComment('real-review', 'Reply `yes` or `wait`.');
+  await seatComment('note', 'No new assignment. The next slice follows the agreed order.', { createdAt: date(-5) });
+  await seatComment('real-question', 'Expected reply after the check: `CLB-938 used`.', { createdAt: date(-3) });
+  await seatComment('real-review', 'Reply `yes` or `wait`.', { createdAt: date(-4) });
   const result = await read();
   assert.deepEqual(result.items.map(row => [row.issue.id, row.ask, row.canAct]), [
     ['real-review', 'here', true], ['real-question', 'here', true],
@@ -364,7 +364,7 @@ test("My work keeps rows that name the viewer, the viewer's seats or the viewer'
 
 test('the chosen kind is applied before the 20 rows are taken, and counts stay exact', async () => {
   for (let i = 0; i < 21; i++) await waiting(`question-${i}`, { days: -30 + i });
-  await seatComment('question-0', 'Reply `yes`.');
+  await seatComment('question-0', 'Reply `yes`.', { createdAt: date(-30) });
   await waiting('review', { pullRequest: 'team/repo#7' });
   await failed('lease-expired', { projectId: 'dormant' });
   await failed('state-lost', { state: 'lost', leaseUntil: null, projectId: 'dormant' });
