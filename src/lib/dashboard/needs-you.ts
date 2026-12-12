@@ -332,7 +332,8 @@ export async function loadNeedsYou({
       // Check destinations in every comment, but only offer inline choices for a single comment.
       const destinations = new Set(replies.flatMap(reply => reply.destinations));
       const single = replies.length === 1 ? replies[0] : null;
-      return { ...row, contents, options: single?.options ?? [], suggested: single?.suggested ?? null,
+      return { ...row, contents, hasReplyWords: replies.some(reply => reply.options.length > 0),
+        options: single?.options ?? [], suggested: single?.suggested ?? null,
         destinations: [...destinations].filter(key => key !== row.issue.issueKey?.toUpperCase()) };
     });
     const targetKeys = [...new Set(parsedRows.flatMap(row => row.destinations))];
@@ -345,7 +346,7 @@ export async function loadNeedsYou({
       if (!target.issueKey) continue;
       targetByKey.set(target.issueKey, targetByKey.has(target.issueKey) ? null : { id: target.id, issueKey: target.issueKey });
     }
-    for (const { issue, seat, runId, endedAt, facts, contents, options, suggested, destinations } of parsedRows) {
+    for (const { issue, seat, runId, endedAt, facts, contents, hasReplyWords, options, suggested, destinations } of parsedRows) {
       if (facts.ask) {
         const declared = facts.ask;
         // One question is answered here. Several are answered on the issue, and work for the person's hands waits on them.
@@ -358,8 +359,8 @@ export async function loadNeedsYou({
       }
       const [destination] = destinations;
       const target = destinations.length === 1 ? targetByKey.get(destination) : null;
-      const ask = contents.length > 1 ? 'issue'
-        : !options.length || (destinations.length > 0 && !target) ? 'none' : target ? 'elsewhere' : 'here';
+      const ask = !hasReplyWords ? 'none' : contents.length > 1 ? 'issue'
+        : destinations.length > 0 && !target ? 'none' : target ? 'elsewhere' : 'here';
       const hiddenKeys = destinations.filter(key => !targetByKey.get(key));
       const visible = (text: string) => hiddenKeys.length ? redactDestinations(text, hiddenKeys) : text;
       const visibleComments = contents.length === 1 ? [visible(contents[0]).slice(0, 2000)] : contents.map(visible);
