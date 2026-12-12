@@ -9,7 +9,7 @@ const { PrismaClient } = require('@prisma/client');
  * `seed` wrote. `prisma db push` cannot create the partial unique indexes the seat rules rest on, so
  * every seats test gets its database from here.
  */
-exports.seatsDatabase = async (seed = async () => {}) => {
+exports.seatsDatabase = async (seed = async () => {}, beforeCompanyRunners) => {
   const directory = mkdtempSync(join(tmpdir(), 'collab-seats-pg-'));
   const bindir = execFileSync('pg_config', ['--bindir'], { encoding: 'utf8' }).trim();
   const data = join(directory, 'data');
@@ -52,6 +52,7 @@ exports.seatsDatabase = async (seed = async () => {}) => {
     psql(readFileSync(resolve('prisma/migrations/20261125000100_agent_custom_roles/migration.sql'), 'utf8'));
     psql(readFileSync(resolve('prisma/migrations/20261125000400_agent_routines/migration.sql'), 'utf8'));
     psql(readFileSync(resolve('prisma/migrations/20261126000100_seat_without_project/migration.sql'), 'utf8'));
+    await beforeCompanyRunners?.(prisma);
     return { prisma, url, stop, psql };
   } catch (error) {
     await stop();

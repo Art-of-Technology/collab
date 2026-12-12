@@ -64,3 +64,63 @@ test('the seats migration over a database that already has rows', async t => {
     await seat('d', 'developer', { isDefault: true });
   });
 });
+
+test('company runners', async t => {
+  const run = (issueId, state, seatId = 'seat') => ({
+    workspaceId: 'w', issueId, userId: 'owner', runner: 'legacy', generation: 'g', state, seatId,
+  });
+  const { prisma, stop } = await seatsDatabase(async client => {
+    await client.user.create({ data: { id: 'owner', name: 'Owner' } });
+    await client.workspace.create({ data: { id: 'w', name: 'Work', slug: 'work', ownerId: 'owner' } });
+    await client.project.create({ data: { id: 'p', workspaceId: 'w', name: 'Project', slug: 'p', issuePrefix: 'P' } });
+    await client.issue.createMany({ data: [1, 2, 3, 4, 5].map(n => ({
+      id: 'i' + n, workspaceId: 'w', projectId: 'p', title: 'Old', issueKey: 'P-' + n,
+    })) });
+  }, async client => {
+    await client.agentSeat.createMany({ data: [{ id: 'seat', workspaceId: 'w', projectId: 'p', userId: 'owner', role: 'developer', name: 'Dev', room: 42 }] });
+    await client.agentRunner.createMany({ data: [
+      { id: 'personal', name: 'Personal', credentialHash: 'a', workspaceId: 'w', ownerId: 'owner' },
+      { id: 'pending', name: 'Pending', credentialHash: 'b' },
+    ] });
+    await client.agentRun.createMany({ data: [run('i1', 'running')] });
+  });
+  t.after(stop);
+
+  await t.test('the company runner migration over a database that already has rows', async () => {
+    assert.deepEqual((await prisma.agentRunner.findMany()).map(row => row.kind), ['person', 'person']);
+    const old = await prisma.agentRun.findFirstOrThrow();
+    assert.deepEqual([old.runner, old.runnerId, old.account], ['legacy', null, null]);
+    assert.equal((await prisma.agentSeat.findFirstOrThrow()).room, 42);
+
+    const company = { name: 'Pool', kind: 'company', workspaceId: 'w', credentialHash: 'c' };
+    for (const invalid of [{ kind: 'other' }, { ownerId: 'owner' }, { workspaceId: null }]) {
+      await assert.rejects(prisma.agentRunner.create({ data: { ...company, ...invalid } }), /AgentRunner_kind_check/);
+    }
+    const { id: runnerId } = await prisma.agentRunner.create({ data: company });
+    const room = { seatId: 'seat', runnerId, at: new Date(), room: 100 };
+    for (const value of [-1, 101]) {
+      await assert.rejects(prisma.agentSeatRoom.create({ data: { ...room, room: value } }), /AgentSeatRoom_room_check/);
+    }
+    await prisma.agentSeatRoom.create({ data: room });
+    await assert.rejects(prisma.agentSeatRoom.create({ data: room }), { code: 'P2002' });
+    await prisma.agentSeatRoom.create({ data: { ...room, runnerId: 'personal', room: 0 } });
+    await prisma.agentRun.update({ where: { id: old.id }, data: { runnerId, account: 'ops' } });
+    await prisma.agentRunner.delete({ where: { id: runnerId } });
+    assert.deepEqual(await prisma.agentSeatRoom.findMany({ select: { runnerId: true } }), [{ runnerId: 'personal' }]);
+    const saved = await prisma.agentRun.findUniqueOrThrow({ where: { id: old.id } });
+    assert.deepEqual([saved.runnerId, saved.account], [null, 'ops']);
+  });
+
+  await t.test('a second running or waiting run of one seat is refused by the index, and a lost run is not counted', async () => {
+    const start = (issueId, state, seatId) => prisma.agentRun.create({ data: run(issueId, state, seatId) });
+    await assert.rejects(start('i2', 'running'), { code: 'P2002' });
+    await assert.rejects(start('i2', 'waiting'), { code: 'P2002' });
+    await prisma.agentRun.updateMany({ where: { issueId: 'i1' }, data: { state: 'lost' } });
+    const waiting = await start('i2', 'waiting');
+    await assert.rejects(start('i3', 'running'), { code: 'P2002' });
+    await prisma.agentRun.update({ where: { id: waiting.id }, data: { endedAt: new Date() } });
+    await start('i3', 'running');
+    await start('i4', 'running', null);
+    await start('i5', 'waiting', null);
+  });
+});
