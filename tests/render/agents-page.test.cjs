@@ -89,12 +89,12 @@ test('"Handoffs (old)" is a tab only while a project still uses handoffs', () =>
   const { AgentsTabs } = load('src/components/agents/AgentsTabs.tsx', { 'react/jsx-runtime': jsx, 'next/link': link });
   const tabs = props => renderToStaticMarkup(React.createElement(AgentsTabs, { base: '/team', ...props }));
   const mixed = tabs({ current: 'inbox', handoffs: true });
-  assert.match(text(mixed), /Agents Seats Inbox Today Floor Runners Handoffs \(old\)/);
+  assert.match(text(mixed), /Agents Seats Inbox Today Routines Floor Runners Handoffs \(old\)/);
   assert.match(mixed, /<a[^>]*href="\/team\/agent-inbox"[^>]*>Handoffs \(old\)<\/a>/);
   assert.match(mixed, /<a[^>]*aria-current="page"[^>]*>Inbox<\/a>/);
-  for (const [name, href] of [['Seats', '/team/agents'], ['Inbox', '/team/agents/inbox'], ['Today', '/team/agents/today'], ['Floor', '/team/agents/floor'], ['Runners', '/team/agents/runners']]) assert.match(mixed, new RegExp(`<a[^>]*href="${href}"[^>]*>${name}</a>`));
+  for (const [name, href] of [['Seats', '/team/agents'], ['Inbox', '/team/agents/inbox'], ['Today', '/team/agents/today'], ['Routines', '/team/agents/routines'], ['Floor', '/team/agents/floor'], ['Runners', '/team/agents/runners']]) assert.match(mixed, new RegExp(`<a[^>]*href="${href}"[^>]*>${name}</a>`));
   const switched = tabs({ current: 'seats', handoffs: false });
-  assert.match(text(switched), /Agents Seats Inbox Today Floor Runners $/);
+  assert.match(text(switched), /Agents Seats Inbox Today Routines Floor Runners $/);
   assert.doesNotMatch(switched, /Handoffs|agent-inbox/);
 });
 
@@ -105,7 +105,7 @@ const seats = [
     waiting: [{ issueId: 'i1', issueKey: 'CLB-1', title: '<b>First</b>', priority: 'high', category: 'todo', reason: 'resume', lastRunAt: null }] },
   { id: 'seat-rel', name: 'Collab Release', role: 'release', isDefault: true, project: 'Collab', owner: null, ownerId: null, runner: null, room: null, working: [], waiting: [] },
 ];
-function page({ user = 'alice', view = { workspace: { id: 'ws', slug: 'team' }, seats }, handoffs = false, manage = false } = {}) {
+function page({ user = 'alice', view = { workspace: { id: 'ws', slug: 'team' }, seats }, handoffs = false, manage = false, routinesView = null } = {}) {
   const calls = [];
   const tabs = load('src/components/agents/AgentsTabs.tsx', { 'react/jsx-runtime': jsx, 'next/link': link });
   const Page = load('src/app/(main)/[workspaceId]/agents/[[...tab]]/page.tsx', {
@@ -119,6 +119,8 @@ function page({ user = 'alice', view = { workspace: { id: 'ws', slug: 'team' }, 
     '@/lib/agent-floor': { readAgentFloor: async (userId, workspaceId) => { calls.push('floor'); assert.deepEqual([userId, workspaceId], ['alice', 'team']); return view && { workspace: { ...view.workspace, name: 'Team' } }; } },
     '@/lib/agents-today': { readToday: async () => { calls.push('today'); return null; } }, '@/components/agents/AgentsTodayView': {},
     '@/components/agents/AgentsTabs': tabs,
+    './read-routines': { readRoutines: async (userId, workspaceId) => { calls.push('routines'); assert.deepEqual([userId, workspaceId], ['alice', 'team']); return routinesView; } },
+    '@/components/agents/AgentRoutinesView': { AgentRoutinesView: props => React.createElement(routinesComponent(), props) },
     '@/components/agents/AgentSeatsView': load('src/components/agents/AgentSeatsView.tsx', { 'react/jsx-runtime': jsx, 'next/link': link,
       '@/components/ui/button': { Button: ({ children }) => children }, '@/components/agents/AgentsTabs': tabs,
       '@/components/agents/AgentOwnSeats': load('src/components/agents/AgentOwnSeats.tsx', { react: React, 'react/jsx-runtime': jsx, 'next/navigation': { useRouter: () => ({}) },
@@ -134,10 +136,10 @@ function page({ user = 'alice', view = { workspace: { id: 'ws', slug: 'team' }, 
 }
 
 test('the Agents page reads nothing for a visitor, a stranger to the workspace or an unknown tab', async () => {
-  for (const [options, tab, error] of [[{ user: null }, [], /redirect:\/login/], [{ view: null }, [], /404/], [{ view: null }, ['inbox'], /404/], [{ view: null }, ['floor'], /404/], [{ view: null }, ['runners'], /404/]]) {
+  for (const [options, tab, error] of [[{ user: null }, [], /redirect:\/login/], [{ view: null }, [], /404/], [{ view: null }, ['inbox'], /404/], [{ view: null }, ['floor'], /404/], [{ view: null }, ['runners'], /404/], [{ routinesView: null }, ['routines'], /404/]]) {
     await assert.rejects(page(options).open(...tab), error);
   }
-  for (const tab of [['handoffs'], ['seats'], ['seats', 'extra'], ['today', 'x'], ['inbox', 'x'], ['floor', 'x'], ['runners', 'x']]) {
+  for (const tab of [['handoffs'], ['seats'], ['seats', 'extra'], ['today', 'x'], ['routines', 'x'], ['inbox', 'x'], ['floor', 'x'], ['runners', 'x']]) {
     const f = page(); await assert.rejects(f.open(...tab), /404/); assert.deepEqual(f.calls, []);
   }
   const anonymous = page({ user: null }); await assert.rejects(anonymous.open('floor'), /redirect:\/login/); assert.deepEqual(anonymous.calls, []);
@@ -360,6 +362,7 @@ function todayPage(view = day) {
     '@/lib/request-session': { getServerSession: async () => ({ user: { id: 'alice' } }) }, '@/lib/auth': { authOptions: {} },
     '@/lib/agents-page': { usesHandoffs: async () => false },
     '@/lib/agents-today': { readToday: async (userId, workspaceId) => { calls.push('today'); assert.deepEqual([userId, workspaceId], ['alice', 'team']); return view; } },
+    './read-routines': {}, '@/components/agents/AgentRoutinesView': {},
     '@/lib/agent-floor': {}, '@/components/agents/AgentsTabs': tabs, '@/components/agents/AgentSeatsView': {}, '@/components/agents/AgentRunnersView': {},
     '@/components/agents/SeatRuleSwitch': {}, '@/components/agents/floor/OrganisationFloor': {},
     '@/components/agents/AgentsTodayView': load('src/components/agents/AgentsTodayView.tsx', { 'react/jsx-runtime': jsx, 'next/link': link, '@/components/agents/AgentsTabs': tabs }),
@@ -383,4 +386,89 @@ test('the Today tab lists a paused routine with its reason (criterion 3)', async
   // A day with nothing to show says so in one line.
   assert.match(text(await todayPage({ ...day, seats: [], questions: [], routines: [] }).open()), /Nothing happened today\./);
   await assert.rejects(todayPage(null).open(), /404/);
+});
+
+const routinesView = {
+  workspace: { id: 'ws', slug: 'team' },
+  limits: { minMinutes: 60, maxMinutes: 525600, maxDailyCap: 24 },
+  projects: [{ id: 'project', slug: 'collab', name: 'Collab', seats: [{ id: 'seat-dev', name: 'Collab Developer' }] }],
+  routines: [
+    { id: 'r1', projectId: 'project', project: 'Collab', seatId: 'seat-dev', seat: 'Collab Developer', title: 'Nightly triage', body: 'Triage new issues.',
+      everyMinutes: 1440, dailyCap: 2, spendCapUSD: 8.5, nextDueAt: '2026-12-12T12:00:00.000Z', enabled: true, pausedReason: null },
+    { id: 'r2', projectId: 'project', project: 'Collab', seatId: 'seat-rel', seat: 'Collab Release', title: 'Release sweep', body: 'Check releases.',
+      everyMinutes: 60, dailyCap: 3, spendCapUSD: null, nextDueAt: '2026-12-12T13:00:00.000Z', enabled: false, pausedReason: 'Daily spend cap reached' },
+  ],
+};
+
+function routinesComponent({ fetch, refresh } = {}) {
+  const element = tag => props => React.createElement(tag, props);
+  return load('src/components/agents/AgentRoutinesView.tsx', {
+    react: React, 'react/jsx-runtime': jsx,
+    'next/navigation': { useRouter: () => ({ refresh }) },
+    '@/components/ui/button': { Button: ({ variant: _variant, size: _size, ...props }) => React.createElement('button', props) },
+    '@/components/ui/input': { Input: element('input') }, '@/components/ui/textarea': { Textarea: element('textarea') },
+  }, { fetch, FormData: global.window?.FormData }).AgentRoutinesView;
+}
+
+test('the Routines list shows each routine with its seat, interval, caps and state', async () => {
+  const viewer = page({ routinesView: { ...routinesView, projects: [] } });
+  const html = await viewer.open('routines');
+  assert.deepEqual(viewer.calls, ['routines']);
+  assert.match(html, /<a[^>]*aria-current="page"[^>]*>Routines<\/a>/);
+  assert.match(text(html), /Nightly triage.*Collab Developer.*1,440 minutes.*Daily cap 2.*Spend cap \$8\.50.*Next due 2026-12-12 12:00 UTC.*On/);
+  assert.match(text(html), /Release sweep.*Collab Release.*60 minutes.*Daily cap 3.*Spend cap None.*Next due 2026-12-12 13:00 UTC.*Off.*Daily spend cap reached/);
+  assert.doesNotMatch(html, /<form|Add routine|>Edit<|Switch (on|off)/);
+  const editable = await page({ routinesView }).open('routines');
+  assert.match(text(editable), /Add routine.*Nightly triage.*Edit.*Switch off.*Release sweep.*Edit.*Switch on/);
+});
+
+test('an enabled routine in an inactive project offers its eligible viewer only Switch off', async () => {
+  const [routine, stopped] = routinesView.routines.map(row => ({ ...row, body: null }));
+  const view = { ...routinesView, projects: [], routines: [{ ...routine, stopProjectSlug: 'collab' }, stopped] };
+  const document = new (require('jsdom').JSDOM)(await page({ routinesView: view }).open('routines')).window.document;
+  const rows = [...document.querySelectorAll('ul[aria-label="Routines"] > li')];
+  assert.deepEqual(rows.map(row => [...row.querySelectorAll('button')].map(button => button.textContent)), [['Switch off'], []]);
+  assert.doesNotMatch(document.body.textContent, /Add routine/);
+});
+
+test('a refused save shows which template section is missing', async () => {
+  const { JSDOM } = require('jsdom');
+  const dom = new JSDOM('<div id="root"></div>');
+  const savedGlobals = { window: global.window, document: global.document, IS_REACT_ACT_ENVIRONMENT: global.IS_REACT_ACT_ENVIRONMENT };
+  Object.assign(global, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = require('react-dom/client').createRoot(document.getElementById('root'));
+  const calls = [];
+  let refreshed = false;
+  try {
+    const View = routinesComponent({
+      fetch: async (url, { method, body }) => {
+        calls.push([url, method, JSON.parse(body)]);
+        return { ok: false, json: async () => ({ error: 'template_required', missingSections: ['Done when'] }) };
+      },
+      refresh: () => { refreshed = true; },
+    });
+    await React.act(async () => root.render(React.createElement(View, { view: routinesView })));
+    const button = label => [...document.querySelectorAll('button')].find(node => node.textContent === label);
+    await React.act(async () => button('Add routine').click());
+    const form = document.querySelector('form');
+    form.elements.title.value = 'Check labels';
+    form.elements.body.value = '## What\n\nReview the labels.';
+    form.elements.spendCapUSD.value = '0';
+    await React.act(async () => button('Save routine').click());
+    assert.deepEqual(calls, []);
+    assert.match(form.querySelector('[role="alert"]').textContent, /greater than zero/);
+    form.elements.spendCapUSD.value = '';
+    await React.act(async () => button('Save routine').click());
+    assert.deepEqual(calls, [['/api/workspaces/ws/projects/collab/routines', 'POST', {
+      seatId: 'seat-dev', title: 'Check labels', body: '## What\n\nReview the labels.', everyMinutes: 60, dailyCap: 3, spendCapUSD: null,
+    }]]);
+    assert.match(form.querySelector('[role="alert"]').textContent, /Done when/);
+    assert.equal(form.elements.title.value, 'Check labels');
+    assert.equal(form.elements.body.value, '## What\n\nReview the labels.');
+    assert.equal(refreshed, false);
+  } finally {
+    await React.act(async () => root.unmount());
+    dom.window.close();
+    Object.assign(global, savedGlobals);
+  }
 });

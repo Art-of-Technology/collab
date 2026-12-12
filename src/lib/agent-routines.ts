@@ -4,7 +4,7 @@
 // body that has every section the workspace's Task template requires: it is refused when saved, never when it fires.
 import { z } from 'zod';
 import { NextResponse } from 'next/server';
-import type { Prisma } from '@prisma/client';
+import type { Prisma, Project } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import { getServerSession } from '@/lib/request-session';
 import { authOptions } from '@/lib/auth-options';
@@ -62,23 +62,40 @@ export async function listRoutines(db: DB, projectIds: string[]) {
 
 export interface RoutineScope { workspaceId: string; projectId: string; actorId: string }
 
-/**
- * The project a signed-in member of its workspace names; for a change, only a person who may assign issues there.
- * A seat's account is never that person, whatever its workspace role.
- */
-export async function routineScope(params: Promise<{ workspaceId: string; projectSlug: string }>, change: boolean): Promise<RoutineScope> {
+/** A person who may assign issues can manage routines, regardless of how the routine list is opened. */
+export async function canManageRoutines(userId: string, workspaceId: string) {
+  const [seat, permission] = await Promise.all([
+    prisma.agentSeat.findUnique({ where: { userId }, select: { id: true } }),
+    checkUserPermission(userId, workspaceId, Permission.ASSIGN_TASK),
+  ]);
+  return !seat && permission.hasPermission;
+}
+
+export function isRoutineProjectEditable(project: Pick<Project, 'agentMode' | 'isArchived'>) {
+  return project.agentMode === 'seats' && !project.isArchived;
+}
+
+export function requireEditableRoutineProject({ canEdit }: { canEdit: boolean }) {
+  if (!canEdit) throw new RoutineError('forbidden', 'Editing routines requires an active seats project', 403);
+}
+
+/** Resolve the readable project and determine whether the caller can manage its routines. */
+export async function routineScope(params: Promise<{ workspaceId: string; projectSlug: string }>, change: boolean) {
   const session = await getServerSession(authOptions);
   const actorId = session?.user?.id;
   if (!actorId) throw new RoutineError('unauthorized', 'Unauthorized', 401);
   const { workspaceId: slugOrId, projectSlug } = await params;
   const workspaceId = await resolveWorkspaceSlug(slugOrId);
-  const project = workspaceId && await prisma.project.findFirst({ where: { workspaceId, slug: projectSlug, ...issueAccessWhere(actorId) }, select: { id: true } });
+  const project = workspaceId && await prisma.project.findFirst({
+    where: { workspaceId, slug: projectSlug, ...issueAccessWhere(actorId) },
+    select: { id: true, agentMode: true, isArchived: true },
+  });
   if (!workspaceId || !project) throw new RoutineError('not_found', 'Project not found', 404);
-  if (change && (await prisma.agentSeat.findUnique({ where: { userId: actorId }, select: { id: true } })
-    || !(await checkUserPermission(actorId, workspaceId, Permission.ASSIGN_TASK)).hasPermission)) {
-    throw new RoutineError('forbidden', 'Saving a routine needs the permission to assign issues in the project', 403);
+  const canManage = await canManageRoutines(actorId, workspaceId);
+  if (change && !canManage) {
+    throw new RoutineError('forbidden', 'Managing routines requires permission to assign issues in the project', 403);
   }
-  return { workspaceId, projectId: project.id, actorId };
+  return { workspaceId, projectId: project.id, actorId, canEdit: canManage && isRoutineProjectEditable(project) };
 }
 
 /**
