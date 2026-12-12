@@ -605,6 +605,37 @@ ID is the resource ID.
 | --- | --- | --- |
 | `--generation` | string | required |
 
+### `collab run ask`
+
+Writes.
+
+```sh
+collab run ask ID
+```
+
+Ask the seat's owner a question. Use --ask TEXT or --ask-file FILE|- to send plain text with its spaces and line breaks.
+
+ID is the resource ID.
+
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--generation` | string | required |
+| `--ask` | string | required |
+
+### `collab run show`
+
+Reads.
+
+```sh
+collab run show ID
+```
+
+Read the run, including its questions and answers in run.ask.
+
+ID is the resource ID.
+
+No flags of its own.
+
 ### `collab run finish`
 
 Writes.
