@@ -2293,6 +2293,35 @@ test('seat request help lists the new roles and the CLI forwards each role', asy
   }
 });
 
+test('run ask sends the ask event with the question as typed', async t => {
+  const f = await fixture(t);
+  const question = '  May I restart the worker?\n  Keep the queue?  \n';
+  const file = path.join(f.dir, 'question.txt');
+  writeFileSync(file, question);
+  const args = ['run', 'ask', 'run-one', '--generation', 'gen-one'];
+  for (const flags of [['--ask', question], ['--ask-file', file], ['--ask-file', '-']]) {
+    const result = await f.run([...args, ...flags], { input: question });
+    assert.equal(result.code, 0, result.stderr);
+    const call = f.calls.at(-1);
+    assert.equal(call.method, 'PATCH');
+    assert.equal(call.url, '/api/apps/auth/runs/run-one');
+    assert.deepEqual(JSON.parse(call.body), { event: 'ask', generation: 'gen-one', ask: question });
+  }
+});
+
+test('run show reads a run with its questions and answers', async t => {
+  const answer = { decision: 'approved', text: 'Go ahead', userId: 'owner', at: '2026-11-21T12:00:00Z' };
+  const ask = [{ id: 'first', text: 'Restart?', answer }, { id: 'second', text: 'Continue?', answer: null }];
+  const payload = { run: { id: 'run-one', state: 'waiting', ask }, now: '2026-11-21T12:05:00Z' };
+  const f = await fixture(t, (_req, res) => res.end(JSON.stringify(payload)));
+  const result = await f.run(['run', 'show', 'run-one']);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].method, 'GET');
+  assert.equal(f.calls[0].url, '/api/apps/auth/runs/run-one');
+  assert.deepEqual(result.data, payload);
+});
+
 test('run finish sends the declaration in --ask-file as ask, as it is, and sends nothing when the file is not JSON', async t => {
   const f = await fixture(t, (_req, res) => res.end(JSON.stringify({ run: { id: 'run-one' } })));
   const note = '## Done\nAsked\n## Decisions\nNone\n## Evidence\nNone\n## Next\nAnswer';
