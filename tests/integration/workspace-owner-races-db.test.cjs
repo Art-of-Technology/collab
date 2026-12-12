@@ -67,9 +67,9 @@ test('workspace member writes', async t => {
     where: { id: 'm-' + userId }, select: { status: true, role: true },
   });
 
-  // Release the first transaction only once PostgreSQL reports a waiter, or the operation has
-  // already finished. This exercises both orderings without guessing how long a handler takes.
-  async function pending(first, operation) {
+  // Let PostgreSQL report when the operation is waiting for the first transaction.
+  // An unrelated lock must let the operation finish before the first transaction commits.
+  async function pending(first, operation, expectWait = true) {
     let result;
     await prisma.$transaction(async tx => {
       await first(tx);
@@ -82,6 +82,7 @@ test('workspace member writes', async t => {
         assert.ok(Date.now() < deadline, 'expected a pending member write');
         await new Promise(resolve => setTimeout(resolve, 10));
       }
+      assert.equal(!finished, expectWait, 'member write waited for the first transaction');
     });
     return result;
   }
@@ -125,7 +126,9 @@ test('workspace member writes', async t => {
   await t.test('ordinary changes still work', async () => {
     await reset();
     actorId = 'alice';
-    assert.equal((await patch('bob', false)).status, 200);
+    const lockWorkspace = tx => tx.$queryRaw`SELECT id FROM "Workspace" WHERE id = ${workspaceId} FOR UPDATE`;
+    const answer = await pending(lockWorkspace, () => patch('bob', false), false);
+    assert.equal(answer.status, 200);
     assert.equal((await changeRole('carol')).status, 200);
     await prisma.$transaction(async tx => {
       assert.deepEqual(await read('bob', tx), { role: 'OWNER', status: false });

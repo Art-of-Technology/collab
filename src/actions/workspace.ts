@@ -10,6 +10,7 @@ import { getCurrentUser } from '@/lib/session';
 import { checkUserPermission, Permission, WorkspaceRole } from '@/lib/permissions';
 import { postWorkspaceAccessWhere } from '@/lib/post-access';
 import { generateWorkspaceSlug } from '@/lib/utils';
+import { checkMemberStatusChange, lockWorkspaceMembers } from '@/lib/workspace-membership';
 import { getWorkspaceAuthority, levelOfRole, may, mayActOn, rolesMayGrant } from '@/lib/workspace-authority';
 
 async function resolveWorkspaceReadId(slugOrId: string) {
@@ -452,59 +453,62 @@ export async function removeWorkspaceMember(data: {
     throw new Error('User not found');
   }
   
-  // Get the workspace
-  const workspace = await prisma.workspace.findUnique({
-    where: {
-      id: workspaceId
-    }
-  });
-  
-  if (!workspace) {
-    throw new Error('Workspace not found');
-  }
-  
-  // Anyone but the primary owner may leave; removing someone else follows the rank rule
-  const leaving = currentUser.id === userId;
-  if (leaving && workspace.ownerId === userId) {
-    throw new Error('The primary owner cannot leave the workspace');
-  }
-  const actor = leaving ? null : await getWorkspaceAuthority(currentUser.id, workspaceId);
-  if (!leaving && !may(actor, 'members.manage')) {
-    throw new Error('Only Owners and Admins can remove other members');
-  }
-  
-  // Find the member to remove
-  const member = await prisma.workspaceMember.findFirst({
-    where: {
-      workspaceId,
-      userId,
-      status: true
-    },
-    include: { user: { select: { email: true } } }
-  });
-  
-  if (!member) {
-    throw new Error('Member not found');
-  }
+  return prisma.$transaction(async tx => {
+    await lockWorkspaceMembers(tx, workspaceId, currentUser.id, { userId });
+    // Get the workspace
+    const workspace = await tx.workspace.findUnique({
+      where: {
+        id: workspaceId
+      }
+    });
 
-  // An account with no email is an agent token's service account: the Agent tokens page has its own rules for those.
-  if (!leaving && !member.user.email) {
-    throw new Error('Agents are managed on the Agent tokens page');
-  }
-
-  const target = { userId, level: userId === workspace.ownerId ? 'PRIMARY_OWNER' as const : levelOfRole(member.role) };
-  if (!leaving && !mayActOn(actor, target, { holdsChangeRoles: false })) {
-    throw new Error('You can only remove members below your own level');
-  }
-  
-  // Remove the member
-  await prisma.workspaceMember.delete({
-    where: {
-      id: member.id
+    if (!workspace) {
+      throw new Error('Workspace not found');
     }
+
+    // Anyone but the primary owner may leave; removing someone else follows the rank rule
+    const leaving = currentUser.id === userId;
+    if (leaving && workspace.ownerId === userId) {
+      throw new Error('The primary owner cannot leave the workspace');
+    }
+    const actor = leaving ? null : await getWorkspaceAuthority(currentUser.id, workspaceId, tx);
+    if (!leaving && !may(actor, 'members.manage')) {
+      throw new Error('Only Owners and Admins can remove other members');
+    }
+
+    // Find the member to remove
+    const member = await tx.workspaceMember.findFirst({
+      where: {
+        workspaceId,
+        userId,
+        status: true
+      },
+      include: { user: { select: { email: true } } }
+    });
+
+    if (!member) {
+      throw new Error('Member not found');
+    }
+
+    // An account with no email is an agent token's service account: the Agent tokens page has its own rules for those.
+    if (!leaving && !member.user.email) {
+      throw new Error('Agents are managed on the Agent tokens page');
+    }
+
+    const target = { userId, level: userId === workspace.ownerId ? 'PRIMARY_OWNER' as const : levelOfRole(member.role) };
+    if (!leaving && !mayActOn(actor, target, { holdsChangeRoles: false })) {
+      throw new Error('You can only remove members below your own level');
+    }
+
+    // Remove the member
+    await tx.workspaceMember.delete({
+      where: {
+        id: member.id
+      }
+    });
+
+    return { success: true };
   });
-  
-  return { success: true };
 }
 
 /**
@@ -839,81 +843,14 @@ export async function updateWorkspaceMemberStatus(data: {
     throw new Error('User not found');
   }
   
-  // Get the workspace and check permissions
-  const workspace = await prisma.workspace.findUnique({
-    where: {
-      id: workspaceId
-    },
-    include: {
-      owner: {
-        select: {
-          id: true
-        }
-      }
-    }
-  });
-  
-  if (!workspace) {
-    throw new Error('Workspace not found');
-  }
-  
-  // Check if user is an Owner or an Admin of the workspace
-  const actor = await getWorkspaceAuthority(currentUser.id, workspaceId);
-  if (!may(actor, 'members.manage')) {
-    throw new Error('Only workspace owners and admins can update member status');
-  }
-  
-  // Find the member to update
-  const member = await prisma.workspaceMember.findFirst({
-    where: {
-      id: memberId,
-      workspaceId
-    },
-    include: {
-      user: {
-        select: {
-          id: true,
-          name: true,
-          email: true
-        }
-      }
-    }
-  });
-  
-  if (!member) {
-    throw new Error('Member not found');
-  }
+  return prisma.$transaction(async tx => {
+    const refusal = await checkMemberStatusChange(tx, workspaceId, currentUser.id, memberId);
+    if (refusal) throw new Error(refusal.error);
 
-  // An account with no email is an agent token's service account: the Agent tokens page has its own rules for those.
-  if (!member.user.email) {
-    throw new Error('Agents are managed on the Agent tokens page');
-  }
-  
-  // The rank rule, which also keeps the workspace owner's membership on. A platform admin keeps the
-  // answer this action gave an Admin before it: anyone but the workspace owner.
-  const target = { userId: member.userId, level: member.userId === workspace.ownerId ? 'PRIMARY_OWNER' as const : levelOfRole(member.role) };
-  if (actor?.platformAdmin ? target.level === 'PRIMARY_OWNER' : !mayActOn(actor, target, { holdsChangeRoles: false })) {
-    throw new Error('You can only switch on or off members below your own level');
-  }
-  
-  // Update the member status
-  const updatedMember = await prisma.workspaceMember.update({
-    where: {
-      id: memberId
-    },
-    data: {
-      status
-    },
-    include: {
-      user: {
-        select: {
-          id: true,
-          name: true,
-          email: true
-        }
-      }
-    }
+    return tx.workspaceMember.update({
+      where: { id: memberId },
+      data: { status },
+      include: { user: { select: { id: true, name: true, email: true } } },
+    });
   });
-  
-  return updatedMember;
-} 
+}
