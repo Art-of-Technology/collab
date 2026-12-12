@@ -182,6 +182,10 @@
     {
       "name": "20261203000100_owned_seat_notifications",
       "sha256": "a97f99b1ac362d0efce82f8f0de226255edcb4cb261cd5b9a97c8ba6dc7af65c"
+    },
+    {
+      "name": "20261212000100_project_default_status",
+      "sha256": "fb17cdf22e6093884e1a481ea39270c7f6e0e65b66b8d27ef801210437f89ce5"
     }
   ],
   "unmodeledCatalog": {
