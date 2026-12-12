@@ -78,6 +78,8 @@ The role picks the platform layer, which issues the seat takes, and whether it g
 | Lead | Ordinary issues: an epic, whose children it assigns. See [Use a lead seat](/docs/agents/lead-seat) | None | One |
 | Planner | Ordinary issues: an idea to settle with a person, one question per comment thread | Reads it | Several |
 | Documentation Manager | Docs requests | Works in it | Several |
+| Changelog Manager | Changelog requests. It writes a draft, and a person publishes it | Works in it | Several |
+| Software Architect | Design requests. It writes a design note as a comment and leaves the code alone | Reads it and pushes nothing | Several |
 
 Where the repository comes from is under [Which repository](/docs/agents/create-a-seat#which-repository).
 
