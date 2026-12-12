@@ -182,7 +182,7 @@ Needs `issues:write`.
 
 The reply is `{ "run": { ... }, "now": "2026-11-16T10:00:20.000Z" }` with `leaseUntil` 60 seconds from now. A waiting seat run keeps its lease even while no session is running. The runner renews it on the same schedule.
 
-A renewal is refused with `409 run_fenced` when the generation is wrong, the run has ended or is lost, or the issue was given to someone else. After `run_fenced`, stop renewing and read the run. If the reply confirms `state: "finished"` for the same run and generation, let the session exit on its own. Otherwise stop the session and follow the close procedure after it exits.
+A renewal is refused with `409 run_fenced` when the generation is wrong, the run has ended or is lost, or the issue was given to someone else. After `run_fenced`, stop renewing and read the run. If the reply confirms `state: "finished"` for the same run and generation, give the session time to exit on its own, then stop it if it is still running. `collab seat run` gives it 60 seconds from confirmation. If the read does not confirm a finish, stop the session and follow the close procedure after it exits.
 
 ## Ask the seat's owner: PATCH runs/{id}
 

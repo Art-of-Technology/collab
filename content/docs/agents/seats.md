@@ -150,7 +150,7 @@ collab seat run -- codex exec 'Work the Collab issue in $COLLAB_ISSUE_KEY. First
 
 - One issue at a time. Start a second runner for a second seat, not for the same one.
 - An issue whose checkout is refused with `409` is not tried again while the inbox keeps listing it; the next issue is taken in the same read.
-- On `run_fenced`, CLI 0.17.2 and later stops renewing and reads the run. If the server confirms that run and generation finished, the program can exit on its own. Otherwise the runner stops the program and follows the close procedure. It kills a program that stays open for 10 seconds after a stop request.
+- On `run_fenced`, CLI 0.17.2 and later stops renewing and reads the run. If the server confirms that run and generation finished, the program has 60 seconds to exit on its own before the runner stops it. Otherwise the runner stops the program and follows the close procedure. It kills a program that stays open for 10 seconds after a stop request.
 - After three runs in a row on one issue that ended without a finish, the runner leaves that issue alone until it is restarted or the issue leaves the inbox, and says so. A person should look at it.
 - While the server does not answer, as during a deploy, the runner keeps trying. A checkout that got no answer, a server error or a `429` is not repeated at once: the inbox is read again after 5 seconds. If the run exists after all, its lease lapses and a person clears it.
 - A release seat's unfinished run is not closed by the runner; a person clears it.

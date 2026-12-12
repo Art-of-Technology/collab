@@ -2619,6 +2619,15 @@ test('seat run leaves a program that finished its own run to end by itself', asy
   assert.deepEqual(s.log.slice(s.log.indexOf('finish run-1')), ['finish run-1', 'renew run-1']);
 });
 
+test('seat run stops a finished program that outlasts its grace period', async t => {
+  const s = await seatServer(t, { inbox: () => ['APP-1'] });
+  const script = `${finishes}.then(() => { ${sleeps(1500)} });`;
+  const result = await seatRun({ ...fast, renewMs: 50, finishGraceMs: 250, api: s.api, program: process.execPath,
+    args: ['-e', script, s.url], once: true });
+  assert.deepEqual(outcome(result), [{ issueKey: 'APP-1', runId: 'run-1', state: 'finished', exitCode: null }]);
+  assert.deepEqual(s.log.slice(s.log.indexOf('finish run-1')), ['finish run-1', 'renew run-1']);
+});
+
 test('seat run: a program that exits without finishing gets close, and its run is stopped', async t => {
   const s = await seatServer(t, { inbox: () => ['APP-1'] });
   const result = await seatRun({ ...fast, api: s.api, program: process.execPath, args: ['-e', 'process.exit(3)'], once: true });

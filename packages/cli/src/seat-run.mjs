@@ -9,7 +9,7 @@ import { serverAway } from './inbox-watch.mjs';
 
 // The interim runner: it waits for the seat's next issue in plain code, then starts one fresh program per issue.
 // Only the program named on the command line is run, with the arguments given and no shell. Remote content is never code.
-export async function seatRun({ api, program, args, once, runner, signal, pollMs = 5000, renewMs = 15000, killMs = 10000,
+export async function seatRun({ api, program, args, once, runner, signal, pollMs = 5000, renewMs = 15000, killMs = 10000, finishGraceMs = 60000,
   log = event => process.stderr.write(JSON.stringify(event) + '\n') }) {
   // Issues this runner leaves alone while the inbox keeps listing them, how often each ended unfinished in a row, and
   // the ones whose project waits for a default repository, which are tried again rather than left alone.
@@ -65,7 +65,7 @@ export async function seatRun({ api, program, args, once, runner, signal, pollMs
       }
       if (child) {
         // A program that does not stop when asked is killed: a fenced session must not go on working.
-        let killer, active = true;
+        let killer, finishGrace, active = true;
         const stop = () => { if (active) { child.kill(); killer ??= setTimeout(() => child.kill('SIGKILL'), killMs); } };
         signal?.addEventListener('abort', stop, { once: true });
         let renewing = false;
@@ -80,9 +80,11 @@ export async function seatRun({ api, program, args, once, runner, signal, pollMs
             // The server also fences renewals after a successful finish. Give that program time to exit on its own.
             if (error.code === 'run_fenced' && error.details?.status === 409) {
               const current = await api('GET', `runs/${run.id}`).catch(() => null);
+              if (!active) return;
               confirmedFinished = current?.run?.state === 'finished' && current.run.id === run.id && current.run.generation === generation;
             }
-            if (!confirmedFinished) stop();
+            if (confirmedFinished) finishGrace = setTimeout(stop, finishGraceMs);
+            else stop();
           } finally {
             renewing = false;
           }
@@ -92,7 +94,7 @@ export async function seatRun({ api, program, args, once, runner, signal, pollMs
           child.on('error', () => { failed = true; active = false; resolve(null); });
           child.on('close', code => { active = false; resolve(code); });
         });
-        clearInterval(timer); clearTimeout(killer); signal?.removeEventListener('abort', stop);
+        clearInterval(timer); clearTimeout(finishGrace); clearTimeout(killer); signal?.removeEventListener('abort', stop);
       }
       if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
     }
