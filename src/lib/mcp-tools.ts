@@ -7,6 +7,8 @@ import * as userWorkspaces from '@/app/api/apps/auth/user/workspaces/route';
 import * as projects from '@/app/api/apps/auth/projects/route';
 import * as projectStatuses from '@/app/api/apps/auth/projects/[projectId]/statuses/route';
 import * as labels from '@/app/api/apps/auth/labels/route';
+import type { TemplateRefusal } from '@/lib/issue-template-enforcement';
+import * as issueTemplate from '@/app/api/apps/auth/issue-templates/[type]/route';
 import * as issues from '@/app/api/apps/auth/issues/route';
 import * as issue from '@/app/api/apps/auth/issues/[issueIdOrKey]/route';
 import * as comments from '@/app/api/apps/auth/issues/[issueIdOrKey]/comments/route';
@@ -103,7 +105,9 @@ export const tools: McpTool[] = [
     projectId: id, assigneeId: id, milestoneId: id, status: text, type: issueType, priority, search: text, page: integer(1), limit: integer(1, 100),
   }),
   tool('issues_get', 'One issue with its details.', ['issues:read'], 'GET', 'issues/:issueIdOrKey', issue.GET, { issueIdOrKey }, ['issueIdOrKey']),
-  tool('issues_create', 'Create an issue. The token\'s identity is recorded as its creator.', ['issues:write'], 'POST', 'issues', issues.POST, {
+  tool('issue_templates_get', 'Read the workspace template for one issue type. Returns type, version (number), standard and enforced (booleans), sections (each with a title and guidance string and a required boolean), requiredFields (an array of issue field names) and body (Markdown).',
+    ['issues:read'], 'GET', 'issue-templates/:type', issueTemplate.GET, { type: oneOf('BUG', 'STORY', 'EPIC', 'MILESTONE', 'TASK') }, ['type']),
+  tool('issues_create', 'Create an issue. First use issue_templates_get with the issue type to check required sections and fields. Subtasks are free-form. The token\'s identity is recorded as its creator.', ['issues:write'], 'POST', 'issues', issues.POST, {
     title: { type: 'string', minLength: 1, maxLength: 200 }, projectId: id, ...issueFields,
   }, ['title', 'projectId']),
   tool('issues_update', 'Change fields of an issue. Send null to clear a field; labels replaces the whole set.', ['issues:write'], 'PATCH', 'issues/:issueIdOrKey', issue.PATCH, {
@@ -181,6 +185,17 @@ export type ToolResult = { content: Array<{ type: 'text'; text: string }>; isErr
 
 const failure = (error: string, error_description: string): ToolResult => ({ content: [{ type: 'text', text: JSON.stringify({ error, error_description }) }], isError: true });
 
+// Replace only the API's final CLI hint, leaving workspace-defined names and the structured refusal intact.
+function issueError(body: string): string {
+  let refusal: TemplateRefusal;
+  try { refusal = JSON.parse(body); } catch { return body; }
+  if (refusal?.error !== 'template_required' || typeof refusal.error_description !== 'string') return body;
+  const hint = `Get the template with "collab templates get ${refusal.issue_type}".`;
+  if (!refusal.error_description.endsWith(hint)) return body;
+  const lookup = `Call issue_templates_get with ${JSON.stringify({ type: refusal.issue_type })}.`;
+  return JSON.stringify({ ...refusal, error_description: refusal.error_description.slice(0, -hint.length) + lookup });
+}
+
 /** Run one tool by calling its API route in-process with the caller's own Authorization header. */
 export async function callTool(tool: McpTool, input: Args, authorization: string, base: string): Promise<ToolResult> {
   const { workspaceId: workspace, ...args } = input;
@@ -211,7 +226,11 @@ export async function callTool(tool: McpTool, input: Args, authorization: string
       return failure('timeout', read ? 'The request took longer than 30 seconds.' : 'The request took longer than 30 seconds and may still complete. Read the current state before retrying.');
     }
     const body = await response.text();
-    if (!response.ok) return { content: [{ type: 'text', text: body }], isError: true };
+    if (!response.ok) {
+      const issueWrite = tool.name === 'issues_create' || tool.name === 'issues_update';
+      const text = issueWrite && response.status === 422 ? issueError(body) : body;
+      return { content: [{ type: 'text', text }], isError: true };
+    }
     const withheld = tool.refuse?.(JSON.parse(body));
     return withheld ? failure('unsupported_note_type', withheld) : { content: [{ type: 'text', text: body }] };
   } catch (error) {
