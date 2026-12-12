@@ -15,7 +15,7 @@ import {
  * A file lives in one folder and is read by whoever reads that folder: the members of its workspace.
  * Its bytes are kept in Collab's own bucket, which only this server reaches, so there is no storage
  * address to copy or pass on. Every read goes through
- * `/api/context/files/[id]/download`, which asks who is calling first and then hands the bytes over as
+ * an authenticated download route, which asks who is calling first and then hands the bytes over as
  * an attachment that cannot run as a page of Collab's site.
  *
  * The size is checked against a stated limit, and the type is worked out from the content, never from
@@ -73,13 +73,17 @@ async function loadLiveFolder(db: Database, userId: string, id: unknown): Promis
 }
 
 /** A file in a folder that is in Trash went there with it: it is not found until the folder comes back. */
-async function loadFile(db: Database, userId: string, id: unknown, trashed = false): Promise<LoadedFile> {
+async function loadFile(
+  db: Database, userId: string, id: unknown, { trashed = false, workspaceId }: { trashed?: boolean; workspaceId?: string } = {},
+): Promise<LoadedFile> {
   const fileId = requiredId(id, 'A file');
   const file = await db.contextFile.findFirst({
     where: {
       id: fileId,
       deletedAt: trashed ? { not: null } : null,
-      folder: { AND: [{ deletedAt: null }, contextFolderAccessWhere(userId)] },
+      folder: {
+        AND: [{ deletedAt: null, ...(workspaceId !== undefined && { workspaceId }) }, contextFolderAccessWhere(userId)],
+      },
     },
     select: {
       ...FILE_FIELDS, storageUrl: true,
@@ -226,7 +230,7 @@ export async function trashContextFile(userId: string, id: unknown) {
 
 export async function restoreContextFile(userId: string, id: unknown) {
   return inTransaction(async db => {
-    const file = await loadFile(db, userId, id, true);
+    const file = await loadFile(db, userId, id, { trashed: true });
     await assertCanManage(db, file, userId);
     await db.contextFile.update({ where: { id: file.id }, data: { deletedAt: null, deletedById: null } });
     return { id: file.id, name: file.name, folderId: file.folderId };
@@ -241,9 +245,9 @@ async function openStorage(file: { storageUrl: string }): Promise<ReadableStream
   } catch (error) { throw storageFailure(error, 'This file could not be read from storage'); }
 }
 
-/** The bytes, for whoever may read the folder. */
-export async function readContextFileBytes(userId: string, id: unknown) {
-  const file = await loadFile(prisma, userId, id);
+/** The bytes, for whoever may read the folder. Token callers bind the lookup to their workspace. */
+export async function readContextFileBytes(userId: string, id: unknown, workspaceId?: string) {
+  const file = await loadFile(prisma, userId, id, { workspaceId });
   return { file, body: await openStorage(file) };
 }
 
@@ -286,8 +290,7 @@ export type ContextFileFacts = PreviewFile & { folderId: string; createdAt: Date
 export async function readContextFilePrefix(
   userId: string, id: unknown, workspaceId: string, limit: (file: ContextFileFacts) => number,
 ): Promise<{ file: ContextFileFacts; projectId: string | null; bytes: Uint8Array }> {
-  const loaded = await loadFile(prisma, userId, id);
-  if (loaded.folder.workspaceId !== workspaceId) throw new ContextFolderError(404, 'File not found');
+  const loaded = await loadFile(prisma, userId, id, { workspaceId });
   const file: ContextFileFacts = {
     id: loaded.id, name: loaded.name, mimeType: loaded.mimeType, size: loaded.size,
     folderId: loaded.folderId, createdAt: loaded.createdAt, updatedAt: loaded.updatedAt,
