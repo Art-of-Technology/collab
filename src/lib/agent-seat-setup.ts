@@ -1,3 +1,4 @@
+import { ROLE_CATALOGUE } from '@/lib/agent-role-catalogue';
 import { prisma } from '@/lib/prisma';
 import { z } from 'zod';
 import { HandoffError } from '@/lib/agent-handoffs';
@@ -14,9 +15,11 @@ export { HandoffError };
 type Caller = Pick<AppAuthContext, 'user' | 'app' | 'workspace'>;
 
 /** The seats a project is given, in the order they are made. The first of a role becomes its default. */
-export const SETUP_ROLES = ['developer', 'reviewer', 'release', 'security'] as const;
+export const SETUP_ROLES = ROLE_CATALOGUE.roles.filter(role => role.setupDefault).map(role => role.id);
 /** What stops the setup. While one of these holds, the preview is all there is and nothing is made. */
 const STOPS = {
+  workspace_scope_forbidden: 'Creating a workspace seat requires permission to manage workspace permissions',
+  no_default_seat: 'Carrying claims requires a default developer seat. Include developer or choose an empty carry-over list',
   project_archived: 'This project is archived: an archived project keeps no seat token a runner fetched. Unarchive it first',
   status_groups: 'Before this project uses seats, put a status in the in progress group and one in the done group: a run moves its issue there when it starts and when it is done',
   no_runner: "No runner is connected to this workspace, so nothing would fetch the seats' tokens. Start the pairing on the machine that runs the seats and type its code under Agents, Runners",
@@ -26,6 +29,8 @@ const STOPS = {
 
 export const setupSchema = z.object({
   /** Issue keys or ids of the claims to carry over; without it every claim in the preview is carried. */
+  projects: z.array(z.string().min(1).max(128)).max(49).optional(),
+  roles: z.array(z.string().trim().min(1).max(128)).min(1).max(100).optional(),
   carryOver: z.array(z.string().trim().min(1).max(128)).max(200).optional(),
 }).strict();
 
@@ -41,15 +46,32 @@ async function managingPerson(context: Caller) {
   }
 }
 
-/**
- * Rule 5: what `collab seat setup` would do to a project, and what stops it. It changes nothing.
- * The four seats with the name a missing one would get, the runner that would run them, the status groups the switch
- * still needs, and the recent claims that would go to the developer seat. A seat of a role that already exists is
- * listed as it is and left alone, whoever made it and however it is run.
- */
-export async function seatSetupState(context: Caller, projectRef: string) {
+type Selection = z.infer<typeof setupSchema>;
+
+/** Validate the whole batch before any project can change. Count a shared creation only once. */
+async function previewProjects(context: Caller, projectRef: string, input: Selection) {
   await managingPerson(context);
-  return previewSetup(context.workspace.id, context.user.id, projectRef);
+  const roles = new Set((input.roles ?? SETUP_ROLES).map((value, roleIndex) => {
+    const role = ROLE_CATALOGUE.getRole(value) ?? ROLE_CATALOGUE.roles.find(entry => entry.name.toLowerCase().replaceAll(' ', '-') === value);
+    if (!role) throw Object.assign(new HandoffError('invalid_role', `Unknown catalogue role: ${value}`), { body: { roleIndex } });
+    return role.id;
+  }));
+  const projects = [];
+  const ids = new Set<string>();
+  const shared = new Set<string>();
+  for (const ref of new Set([projectRef, ...(input.projects ?? [])])) {
+    const preview = await previewSetup(context.workspace.id, context.user.id, ref, roles, input, shared);
+    if (ids.has(preview.project.id)) continue;
+    ids.add(preview.project.id);
+    for (const seat of preview.seats) if (seat.scope === 'workspace' && seat.create) shared.add(seat.role);
+    projects.push(preview);
+  }
+  return projects;
+}
+
+export async function seatSetupState(context: Caller, projectRef: string, input: Selection = {}) {
+  const projects = await previewProjects(context, projectRef, input);
+  return input.projects?.length ? { projects } : projects[0];
 }
 
 /** The runner a person's new seats go to: their own, or with none of their own the workspace's single runner. */
@@ -60,33 +82,42 @@ async function setupRunner(workspaceId: string, personId: string) {
 }
 
 /** The preview of `seatSetupState` for `actorId`, who is known to set projects up here: a person who manages agents, or the owner's rule. */
-async function previewSetup(workspaceId: string, actorId: string, projectRef: string) {
+async function previewSetup(workspaceId: string, actorId: string, projectRef: string, roles = new Set(SETUP_ROLES), input: Selection = {}, shared = new Set<string>()) {
   const project = await prisma.project.findFirst({ where: { workspaceId, OR: [{ id: projectRef }, { issuePrefix: projectRef }] },
     select: { id: true, name: true, issuePrefix: true, isArchived: true } });
   if (!project) throw new HandoffError('project_not_found', 'Project not found in this workspace', 404);
 
   const state = await agentModeState(prisma, project.id);
-  const existing = await prisma.agentSeat.findMany({ where: { projectId: project.id, retiredAt: null },
-    orderBy: { createdAt: 'asc' }, select: { id: true, name: true, role: true, byRunner: true, isDefault: true } });
-  const seats = SETUP_ROLES.map(role => {
-    const has = existing.find(seat => seat.role === role);
-    return has ? { role, name: has.name, exists: true, byRunner: has.byRunner, isDefault: has.isDefault }
-      : { role, name: seatName(project.name, role), exists: false, byRunner: true, isDefault: true };
+  const existing = await prisma.agentSeat.findMany({ where: { workspaceId, OR: [{ projectId: project.id }, { projectId: null }], retiredAt: null },
+    orderBy: { createdAt: 'asc' }, select: { projectId: true, name: true, role: true, byRunner: true, isDefault: true } });
+  const catalogue = ROLE_CATALOGUE.roles.map(entry => {
+    const role = entry.id, scope = entry.setupScope ?? 'project';
+    const has = existing.find(seat => seat.role === role && seat.projectId === project.id)
+      ?? (scope === 'workspace' ? existing.find(seat => seat.role === role && seat.projectId === null) : undefined);
+    const selected = roles.has(role);
+    return { role, scope: has?.projectId ? 'project' : scope, selected, exists: !!has, create: selected && !has && !shared.has(role),
+      name: has?.name ?? seatName(scope === 'workspace' ? 'Workspace' : project.name, entry.name),
+      byRunner: has?.byRunner ?? true, isDefault: has?.isDefault ?? true };
   });
+  const seats = catalogue.filter(row => row.selected);
   // The person's own runner runs the new seats; with none of their own, the workspace's single runner does.
   const { runners, runner } = await setupRunner(workspaceId, actorId);
   // Only the switch needs the groups, so a project already on seats is not held up by them.
   const missingGroups = state.mode === 'seats' ? []
     : (['in_progress', 'done'] as const).filter(group => !state.statuses.some(status => status.category === group));
-  const missing = seats.filter(seat => !seat.exists);
+  const missing = seats.filter(seat => seat.create);
   // The seats would be the runner's person's, and someone else's seat follows the rank rule (CLB-1185): the apply would refuse.
   const above = !!missing.length && !!runner && (await seatOwnerAccess(actorId, workspaceId, runner.ownerId))() === 'refused';
-  const blocked = project.isArchived ? 'project_archived' : missingGroups.length ? 'status_groups'
+  const workspaceDenied = missing.some(seat => seat.scope === 'workspace') &&
+    !(await checkUserPermission(actorId, workspaceId, Permission.MANAGE_WORKSPACE_PERMISSIONS)).hasPermission;
+  const needsDeveloper = !state.carryTo && !roles.has('developer') && state.claims.some(claim =>
+    !input.carryOver || input.carryOver.includes(claim.issueId) || input.carryOver.includes(claim.issueKey ?? ''));
+  const blocked = workspaceDenied ? 'workspace_scope_forbidden' : needsDeveloper ? 'no_default_seat' : project.isArchived ? 'project_archived' : missingGroups.length ? 'status_groups'
     : !missing.length ? null : !runner ? runners.length ? 'runner_choice' : 'no_runner' : above ? 'runner_above' : null;
 
   return {
     project: { id: project.id, name: project.name, issuePrefix: project.issuePrefix, mode: state.mode },
-    seats, missing: missing.map(seat => seat.role), statuses: state.statuses, missingGroups,
+    catalogue, seats, missing: missing.map(seat => seat.role), statuses: state.statuses, missingGroups,
     runner: runner ? { id: runner.id, name: runner.name, ownerId: runner.ownerId, lastSeenAt: runner.lastSeenAt, yours: runner.ownerId === actorId } : null,
     claims: state.claims.map(claim => ({ issueId: claim.issueId, issueKey: claim.issueKey, title: claim.title, agent: claim.agent, touchedAt: claim.touchedAt })),
     blocked, reason: blocked ? STOPS[blocked] : null,
@@ -101,9 +132,24 @@ async function previewSetup(workspaceId: string, actorId: string, projectRef: st
  * an issue that already belongs to a seat is no longer a claim to carry.
  */
 export async function setupSeats(context: Caller, projectRef: string, input: z.infer<typeof setupSchema>) {
-  const preview = await seatSetupState(context, projectRef);
-  if (preview.blocked) throw Object.assign(new HandoffError('setup_blocked', preview.reason!, 409), { body: { blocked: preview.blocked, missingGroups: preview.missingGroups } });
-  return applySetup(context.workspace.id, context.user.id, preview, input);
+  const previews = await previewProjects(context, projectRef, input);
+  for (const preview of previews) {
+    if (preview.blocked === 'workspace_scope_forbidden') throw new HandoffError(preview.blocked, STOPS.workspace_scope_forbidden, 403);
+    if (preview.blocked) throw Object.assign(new HandoffError('setup_blocked', preview.reason!, 409),
+      { body: { project: preview.project.issuePrefix, blocked: preview.blocked, missingGroups: preview.missingGroups } });
+  }
+  const projects = [];
+  for (const preview of previews) {
+    try {
+      projects.push(await applySetup(context.workspace.id, context.user.id, preview, input));
+    } catch (error) {
+      if (error instanceof HandoffError && input.projects?.length) {
+        throw Object.assign(error, { body: { project: preview.project.issuePrefix, completedProjects: projects.map(result => result.project.issuePrefix) } });
+      }
+      throw error;
+    }
+  }
+  return input.projects?.length ? { projects } : projects[0];
 }
 
 /** What `setupSeats` does once its preview stops nothing, for `actorId`. */
@@ -111,8 +157,8 @@ async function applySetup(workspaceId: string, actorId: string, preview: Awaited
   const projectId = preview.project.id;
 
   const created: string[] = [];
-  for (const seat of preview.seats.filter(row => !row.exists)) {
-    const made = await createSeat({ workspaceId, actorId, projectId, role: seat.role, ownerId: preview.runner?.ownerId ?? null,
+  for (const seat of preview.seats.filter(row => row.create)) {
+    const made = await createSeat({ workspaceId, actorId, projectId: seat.scope === 'workspace' ? null : projectId, role: seat.role, ownerId: preview.runner?.ownerId ?? null,
       name: seat.name, expiresInDays: RUNNER_TOKEN_DAYS, byRunner: true });
     if (made.error) throw new HandoffError(made.error, `The ${seat.role} seat could not be created (${made.error}); the seats made before it stay`, 409);
     created.push(seat.name);

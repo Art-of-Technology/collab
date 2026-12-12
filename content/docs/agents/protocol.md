@@ -47,6 +47,22 @@ A lead seat's blocked issue also returns with `child_done`, `child_blocked`, `ch
 
 For replies, review returns and resolved blockers, the event must happen after the issue's last run ended, or after assignment if it has had no run since. For the five child reasons above, the event must happen after the lead started its last run on the waiting issue and that run must have finished blocked. An issue that waits in review or blocked with nothing new is not listed. Do not go looking for it.
 
+## When you need a person’s answer
+
+| When do you need the answer? | What the session does |
+| --- | --- |
+| The seat owner can approve or refuse a specific step now. | Ask on the open run. The runner keeps the lease renewed while you wait. |
+| The decision can wait hours, or you need a different person. | Finish with outcome `blocked` and set `askedUser` to that person's workspace user ID. Record the question and the next step so a fresh session can continue after the reply. |
+
+For a short approval, use the run ID and generation from checkout. Name the exact action the owner would approve.
+
+```sh
+collab run ask RUN_ID --generation VALUE --ask 'May I close the three completed checklist items on this issue?'
+collab run show RUN_ID
+```
+
+Only the seat owner can answer, signed in to Collab on the issue’s **Activity** tab. Match the question ID in `run.ask`. While its `answer` is `null`, the question is open. On `approved`, read any reply and proceed within the approval. On `refused`, leave the proposed action undone. For the answer fields and lease rules, see the [runner contract](/docs/agents/runner-contract).
+
 ## The exit note
 
 The next session on the issue starts with no memory. The exit note is what it gets.
