@@ -16,6 +16,10 @@ function appNotesHarness() {
     rows.push(row); return row;
   }
   const db = {
+    $transaction: work => work(db),
+    issue: { count: async ({ where }) => (state.issues ?? []).filter(issue => matches(issue, where)).length },
+    $queryRaw: async () => [],
+    agentSeat: { findUnique: async ({ where }) => state.seat?.userId === where.userId ? state.seat : null },
     workspace: { findFirst: async ({ where, select }) => {
       if (!matches(workspace, where)) return null;
       return { ...workspace, members: workspace.members.filter(member => !select?.members?.where || matches(member, select.members.where)) };
@@ -45,7 +49,13 @@ function appNotesHarness() {
         state.reads += page.length; return page;
       },
       count: async ({ where }) => { state.counts++; return rows.filter(row => matches(row, where)).length; },
-      update: async ({ where, data }) => { state.writes++; const row = rows.find(row => row.id === where.id); Object.assign(row, data); return row; },
+      update: async ({ where, data }) => {
+        const row = rows.find(row => matches(row, where));
+        if (!row) throw Object.assign(new Error('Note not found'), { code: 'P2025' });
+        state.writes++;
+        Object.assign(row, data);
+        return row;
+      },
       create: async ({ data }) => { state.writes++; return add('created', data); },
     },
     noteActivityLog: { create: async () => { state.audits++; } },
@@ -73,6 +83,13 @@ function appNotesHarness() {
       decryptVariables: (...args) => { state.decryptions++; return secrets.decryptVariables(...args); },
     },
   };
+  const handoffs = load('src/lib/agent-handoffs.ts', {
+    ...deps, 'node:crypto': require('node:crypto'), 'node:buffer': require('node:buffer'),
+    '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'),
+  });
+  deps['@/lib/agent-seats'] = load('src/lib/agent-seats.ts', {
+    ...deps, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': {}, '@/lib/agent-repository': {},
+  });
   const searchQuery = load('src/lib/agent-search-query.ts', { zod: require('zod') }, { Buffer });
   deps['@/lib/agent-search-query'] = searchQuery;
   deps['@/lib/agent-context-folders'] = load('src/lib/agent-context-folders.ts', {
@@ -275,4 +292,102 @@ test('app-notes: create, get and update preserve complete Markdown and HTML cont
     // This fixture uses a fixed create id, so clear it between independent round trips.
     h.rows.length = 0;
   }
+});
+
+const otherProjectId = 'c9999999999999999999999999';
+
+function seatNotes(role = 'planner') {
+  const h = appNotesHarness();
+  h.state.seat = { userId: 'alice', role, projectId: h.project.id, workspaceId: h.workspace.id, retiredAt: null };
+  const note = h.add('plan', { scope: 'PROJECT', projectId: h.project.id, project: h.project, authorId: 'alice' });
+  return { ...h, note,
+    create: fields => h.call('context', 'POST', '', { title: 'Decisions', content: 'plan', ...fields }),
+    update: fields => h.call('context/[id]', 'PUT', note.id, fields),
+  };
+}
+
+async function denied(h, response, code = 'seat_scope') {
+  assert.equal(response.status, 403);
+  assert.equal((await response.json()).error, code);
+  assert.equal(h.state.writes, 0);
+}
+
+test('a planner seat creates a project note in its own project', async () => {
+  const h = seatNotes();
+  for (const fields of [{}, { scope: 'PROJECT' }]) {
+    const response = await h.create({ projectId: h.project.id, ...fields });
+    assert.equal(response.status, 201);
+    const created = h.rows.at(-1);
+    assert.equal(created.projectId, h.project.id);
+    assert.equal(created.scope, 'PROJECT');
+    assert.equal(created.authorId, h.state.seat.userId);
+  }
+});
+
+test('a planner seat cannot create a note in another project', async () => {
+  const h = seatNotes();
+  await denied(h, await h.create({ scope: 'PROJECT', projectId: otherProjectId }), 'wrong_project');
+});
+
+test('a planner seat cannot create a workspace or public note', async () => {
+  const h = seatNotes();
+  for (const fields of [{}, { scope: 'PROJECT' }, ...['WORKSPACE', 'PUBLIC', 'PERSONAL'].map(scope => ({ scope, projectId: h.project.id }))]) {
+    await denied(h, await h.create(fields));
+  }
+  assert.equal((await h.create({ projectId: h.project.id })).status, 201);
+});
+
+test('a seat of another role still cannot create a note', async () => {
+  const h = seatNotes('developer');
+  await denied(h, await h.create({ scope: 'PROJECT', projectId: h.project.id }));
+  await denied(h, await h.update({ content: 'new' }));
+  h.state.seat.role = 'planner';
+  assert.equal((await h.create({ projectId: h.project.id })).status, 201);
+});
+
+test('a planner seat updates a note in its own project', async () => {
+  const h = seatNotes();
+  assert.equal((await h.update({ content: 'new' })).status, 200);
+  assert.equal(h.note.content, 'new');
+});
+
+test('a planner seat cannot move a note out of its project', async () => {
+  const h = seatNotes();
+  for (const fields of [{ projectId: otherProjectId }, { projectId: null }, { scope: 'WORKSPACE' }]) {
+    await denied(h, await h.update(fields));
+  }
+  h.note.scope = 'WORKSPACE';
+  await denied(h, await h.update({ content: 'new' }));
+  h.note.scope = 'PROJECT';
+  h.note.projectId = otherProjectId;
+  await denied(h, await h.update({ content: 'new' }), 'wrong_project');
+});
+
+test('a retired planner seat cannot write notes', async () => {
+  const h = seatNotes();
+  h.state.seat.retiredAt = new Date();
+  await denied(h, await h.create({ scope: 'PROJECT', projectId: h.project.id }));
+  await denied(h, await h.update({ content: 'new' }));
+  h.state.seat.retiredAt = null;
+  assert.equal((await h.create({ projectId: h.project.id })).status, 201);
+});
+
+test('a seat still cannot delete a note', async () => {
+  const h = seatNotes();
+  await denied(h, await h.call('context/[id]', 'DELETE', h.note.id));
+  assert.ok(h.rows.includes(h.note));
+  assert.equal((await h.update({ content: 'retained' })).status, 200);
+});
+
+
+test('a whole-workspace planner writes where it has open work', async () => {
+  const h = seatNotes();
+  h.state.seat.projectId = null;
+  const fields = { projectId: h.project.id, scope: 'PROJECT' };
+  await denied(h, await h.create(fields), 'wrong_project');
+  await denied(h, await h.update({ content: 'new' }), 'wrong_project');
+  h.state.issues = [{ assigneeId: 'alice', statusId: null, workspaceId: h.workspace.id,
+    workspace: h.workspace, projectId: h.project.id, project: h.project }];
+  assert.equal((await h.create(fields)).status, 201);
+  assert.equal((await h.update({ content: 'new' })).status, 200);
 });

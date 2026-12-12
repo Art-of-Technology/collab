@@ -12,6 +12,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { userHasWorkspaceAccess } from '@/lib/issue-finder';
 import { noteAccessWhere } from '@/lib/secrets/access';
 import { noteTagAccessWhere, noteTagConnections } from '@/lib/note-tag-access';
+import { HandoffError, lockSeatWrite, seatWriteGuard } from '@/lib/agent-seats';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import { withAppAuth, AppAuthContext } from '@/lib/apps/auth-middleware';
 import { z } from 'zod';
@@ -201,8 +203,19 @@ export const POST = withAppAuth(
           { status: 403 }
         );
       }
+      const seat = await prisma.agentSeat.findUnique({ where: { userId: context.user.id }, select: { role: true } });
+      if (seat && seat.role !== 'planner') {
+        throw new HandoffError('seat_scope', 'A seat token may not make this change', 403);
+      }
       const body = await request.json();
       const noteData = CreateNoteSchema.parse(body);
+      if (seat) {
+        if (!noteData.projectId || (body.scope !== undefined && noteData.scope !== NoteScope.PROJECT)) {
+          throw new HandoffError('seat_scope', 'A planner may only create project notes', 403);
+        }
+        noteData.scope = NoteScope.PROJECT;
+        await seatWriteGuard(prisma, context, noteData.projectId);
+      }
 
       // Validate project if projectId is provided
       if (noteData.projectId) {
@@ -248,7 +261,7 @@ export const POST = withAppAuth(
         );
       }
 
-      const note = await prisma.note.create({
+      const args = {
         data: {
           title: noteData.title,
           content: noteData.content,
@@ -299,7 +312,15 @@ export const POST = withAppAuth(
             },
           },
         },
-      });
+      } satisfies Prisma.NoteCreateArgs;
+
+      const projectId = noteData.projectId;
+      const note = seat && projectId ? await prisma.$transaction(async tx => {
+        await lockSeatWrite(tx, context, { project: { workspaceId: context.workspace.id, projectId } });
+        const planner = await tx.agentSeat.findUnique({ where: { userId: context.user.id }, select: { role: true } });
+        if (planner?.role !== 'planner') throw new HandoffError('seat_scope', 'A seat token may not make this change', 403);
+        return tx.note.create(args);
+      }) : await prisma.note.create(args);
 
       // Fire-and-forget: emit context event for Qdrant sync
       emitContextCreated(
@@ -325,6 +346,9 @@ export const POST = withAppAuth(
 
       return NextResponse.json(note, { status: 201 });
     } catch (error) {
+      if (error instanceof HandoffError) {
+        return NextResponse.json({ error: error.code, error_description: error.message }, { status: error.status });
+      }
       if (error instanceof z.ZodError) {
         return NextResponse.json(
           {
@@ -343,5 +367,5 @@ export const POST = withAppAuth(
       );
     }
   },
-  { requiredScopes: ['context:write'] }
+  { requiredScopes: ['context:write'], seatWrites: true }
 );

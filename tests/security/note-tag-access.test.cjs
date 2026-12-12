@@ -195,6 +195,7 @@ test('issue previews use current issue, project and status access; owner and ext
 
 function appFixture() {
   const f = fixture();
+  f.db.agentSeat = { findUnique: async () => null };
   const context = { user: { id: 'alice' }, workspace: f.ws[1], token: { scopes: [] } };
   const route = file => f.route(file, {
     zod: require('zod'),
