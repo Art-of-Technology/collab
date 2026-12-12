@@ -101,6 +101,7 @@ test("a single comment from the run supplies the question preview and reply word
     'before-end': 'Asked during the run. Reply `ship` (recommended) or `hold`.',
   });
   assert.deepEqual(items.find(row => row.issue.id === 'before-end').options, ['ship', 'hold']);
+  assert.deepEqual(items.find(row => row.issue.id === 'current').runComments, [question.slice(0, 2000)]);
   assert.deepEqual(items.find(row => row.issue.id === 'current').options, ['yes']);
   await seatComment('current', 'Later reply by somebody else', { authorId: 'other', createdAt: date(-1) });
   assert.deepEqual((await read()).items.map(row => row.issue.id).sort(), ['before-end', 'fallback']);

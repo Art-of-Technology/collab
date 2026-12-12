@@ -376,3 +376,15 @@ test('no comments', async () => {
     assert.doesNotMatch(row(0).textContent, /Show details|Check the result/);
   });
 });
+
+test('single comments and the next step fallback keep the bounded question preview', async () => {
+  const question = 'x'.repeat(2000);
+  const content = question + 'outside preview';
+  for (const runComments of [[content], []]) {
+    await interact([makeItem('question', 'rel-3', { ask: 'none', runComments, question, text: content })], async ({ row, click }) => {
+      await click('Show details');
+      assert.ok(row(0).textContent.includes(question));
+      assert.doesNotMatch(row(0).textContent, /outside preview/);
+    });
+  }
+});

@@ -101,7 +101,7 @@ function NeedsYouRow({ item, workspaceSlug, reference, open, onToggle, onComplet
   // Continue is for any seat row, also one that names somebody else or asks nothing that can be answered here.
   const canContinue = item.canAct && run && seatRow && !submitted;
   const round = item.runComments && item.runComments.length > 1 ? item.runComments : null;
-  const detail = item.runComments ? item.runComments[0] ?? item.text : item.question;
+  const detail = item.runComments?.length === 0 && !item.text ? null : item.question;
   const showDetails = !actionable && seatRow && !round && !!detail && !submitted;
   const options = item.suggested ? [item.suggested, ...item.options.filter(option => option !== item.suggested)] : item.options;
   const question = detail && <p className="whitespace-pre-wrap break-words text-sm text-collab-50">

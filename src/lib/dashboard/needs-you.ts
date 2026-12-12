@@ -362,14 +362,14 @@ export async function loadNeedsYou({
         : !options.length || (destinations.length > 0 && !target) ? 'none' : target ? 'elsewhere' : 'here';
       const hiddenKeys = destinations.filter(key => !targetByKey.get(key));
       const visible = (text: string) => hiddenKeys.length ? redactDestinations(text, hiddenKeys) : text;
-      const visibleComments = contents.map(visible);
+      const visibleComments = contents.length === 1 ? [visible(contents[0]).slice(0, 2000)] : contents.map(visible);
       const text = facts.nextStep && visible(facts.nextStep);
       add(facts.pullRequest ? 'review' : 'question', issue, endedAt, {
         seat: { id: seat.id, name: seat.name },
         runId,
         text,
         runComments: visibleComments,
-        question: contents.length > 1 ? null : (visibleComments[0] ?? text)?.slice(0, 2000) ?? null,
+        question: contents.length > 1 ? null : visibleComments[0] ?? text?.slice(0, 2000) ?? null,
         ask,
         replyOn: ask === 'elsewhere' ? target ?? null : null,
         options: ask === 'none' ? [] : options,
