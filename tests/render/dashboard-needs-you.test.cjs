@@ -356,3 +356,35 @@ test('the suggested answer is first and labelled, and pressing it fills the fiel
       assert.equal(refreshes(), 0);
     });
 });
+
+test('one row for the round', async () => {
+  const runComments = ['First?', '<strong>Second?</strong>', 'Third?'];
+  await interact([makeItem('question', 'rel-1', { ask: 'issue', runComments, question: null })], ({ container }) => {
+    const rows = container.querySelectorAll('#needs-you > ul > li');
+    assert.equal(rows.length, 1);
+    assert.deepEqual([...rows[0].querySelectorAll('ol li')].map(item => item.textContent), runComments);
+    assert.equal(rows[0].querySelector('ol strong'), null);
+    assert.equal(rows[0].querySelector('a').getAttribute('href'), '/work/issues/REL-1');
+    assert.doesNotMatch(rows[0].textContent, /Answer|Show details/);
+  });
+});
+
+test('no comments', async () => {
+  await interact([makeItem('question', 'rel-2', { ask: 'none', runComments: [], text: null })], ({ row }) => {
+    assert.equal(row(0).querySelector('a').getAttribute('href'), '/work/issues/REL-2');
+    assert.equal(row(0).querySelector('ol'), null);
+    assert.doesNotMatch(row(0).textContent, /Show details|Check the result/);
+  });
+});
+
+test('single comments and the next step fallback keep the bounded question preview', async () => {
+  const question = 'x'.repeat(2000);
+  const content = question + 'outside preview';
+  for (const runComments of [[content], []]) {
+    await interact([makeItem('question', 'rel-3', { ask: 'none', runComments, question, text: content })], async ({ row, click }) => {
+      await click('Show details');
+      assert.ok(row(0).textContent.includes(question));
+      assert.doesNotMatch(row(0).textContent, /outside preview/);
+    });
+  }
+});

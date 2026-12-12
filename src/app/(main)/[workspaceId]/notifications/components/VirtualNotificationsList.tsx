@@ -293,7 +293,9 @@ export default function VirtualNotificationsList({
                         "flex flex-row items-center gap-1.5 text-xs md:text-sm leading-relaxed flex-1",
                         item.notification!.read ? "text-muted-foreground" : "text-foreground"
                       )}>     
-                        { (item.notification!.content || '').includes('@[') || (item.notification!.content || '').includes('#[') || /<[^>]+>/.test(item.notification!.content || "") ? (
+                        {item.notification!.type === "WORKSPACE_TRANSFER" ? (
+                          item.notification!.content
+                        ) : (item.notification!.content || '').includes('@[') || (item.notification!.content || '').includes('#[') || /<[^>]+>/.test(item.notification!.content || "") ? (
                           <MarkdownContent htmlContent={item.notification!.content} className="inline text-xs md:text-sm" asSpan />
                         ) : (
                           <CollabText content={item.notification!.content} small asSpan />

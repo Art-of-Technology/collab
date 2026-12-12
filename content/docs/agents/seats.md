@@ -99,7 +99,7 @@ Assign the issue to the seat, as you would to a person. The assignee picker mark
 3. `blocker_resolved` or `reply`: the issue is blocked and the last of the issues blocking it is now done, or someone else commented on it or on a request the seat filed for it.
 4. `assigned`: everything else, by priority (urgent, high, medium, low), oldest first.
 
-A lead seat's blocked issue is also offered with `child_done`, `child_blocked`, `child_idle`, `child_no_room` or `other_child_done`: see [Lead seat](#lead-seat).
+A lead seat's blocked issue is also offered with `child_done`, `child_blocked`, `child_idle`, `child_no_room` or `unassigned_ready`: see [Lead seat](#lead-seat).
 
 From the CLI: `collab seat inbox`. With `--wait-seconds 30` (1 to 60) it waits until there is work, so a plain script can wait without a model. `collab seat show` names the seat behind the token.
 
@@ -410,13 +410,13 @@ A lead seat decides which seat works which issue. It is a seat like the others: 
 | 2 | The lead | Reads the [run context](#start-from-the-run-context): the epic, its `children` and the project's seats under `lead`, the seats of a role [with the most room first](#what-the-lead-is-given). |
 | 3 | The lead | Assigns child issues to seats: `PATCH /api/apps/auth/issues/<key>` with `{ "assigneeId": "<the seat's userId>" }`, or `collab issues update <key> --assignee-id <the seat's userId>`. |
 | 4 | The lead | Finishes its run `blocked` with nothing named: it waits for the children. |
-| 5 | Collab | Offers the epic to the lead again when something happens to a child, or when a child is done under another epic the lead holds and this one has a child to place. |
+| 5 | Collab | Offers the epic to the lead again when something happens to a child or when an unassigned child clears its last blocker. |
 | 6 | The lead | Assigns the next children, or finishes the epic `done` when every child is done. |
 
 What the lead may assign:
 
 - An issue of its own project, to another seat of that project. That seat's role must take the issue, as for any assignment.
-- For the Lead seat of the whole workspace: an issue of a project where it works and that has no active lead seat, to a seat of that project or a Developer seat of the whole workspace. Its children are the issues of each epic's own project, and only `child_done`, `child_blocked`, `child_idle` and `reply` bring an epic back to it.
+- For the Lead seat of the whole workspace: an issue of a project where it works and that has no active lead seat, to a seat of that project or a Developer seat of the whole workspace. Its children are the issues of each epic's own project, and it can receive all the reasons listed below except `child_no_room`.
 - Only an existing issue, and only through the call above. Creating an issue with an assignee, unassigning, assigning to a person or to itself, and assigning an issue that is done or that the same call marks done are refused with `seat_scope`. Another project's issue or seat is refused with `wrong_project`, a retired seat with `assignee_not_found`.
 - Only an issue with no assignee that no lead has placed before, or an issue whose current assignee the lead itself set. Anything else was decided by someone else and stands: `403 assign_by_person`. So an issue a person assigned is not moved, and an issue the lead placed that was then unassigned, by a person or because its seat was retired, waits for a person.
 - A seat holds at most 3 open issues from the lead. One more is refused with `429 lead_cap`, and the lead waits. Open means not in a done status. Issues a person gave the seat do not count. The limit is checked when the lead assigns, and a done issue cannot be assigned: reopening an issue that was done after the lead placed it, or restoring one from Trash, is not refused, and that issue counts from then on. Two assignments at the same moment that would pass the limit together: one is refused with `409 issue_conflict`.
@@ -429,7 +429,7 @@ What brings the epic back, each as the `reason` in the lead's inbox:
 - `child_blocked`: a run on a child issue finished `blocked` after the lead's last run started.
 - `child_idle`: a seat has held a child issue for 2 hours and no run has started on it since it was assigned. Offered once per assignment, when the 2 hours are up.
 - `child_no_room`: a child issue the lead placed sits on a developer seat without room, and another developer seat has a number and is under its limit. Either no run ever started on it and the seat has had [no room for 10 minutes](#when-a-seat-has-had-no-room-for-10-minutes), or it is [started work](#started-work) that may move after 30 minutes. The item has `noRoom`: a list of `{ issueKey, seat, reason }`, one per such child, and a started child's entry also has the `pullRequest` its last run pushed. Offered once per time the seat is without room: after the lead's next run it is not offered again until the seat has had room and lost it again.
-- `other_child_done`: a child issue of another issue the lead holds in its project reached a final done status after the lead's last run on this one started, and this one has a child the lead may place: open, not a request, with no assignee, and never placed by a lead. So an epic whose next child waited for work under another epic comes back when that work is done, also when no relation links the two. An epic with nothing to place is not offered, and an issue of another project or one the lead does not hold neither comes back nor counts. Only the moment the child's status became final counts: editing a child that was already done brings nothing back, and neither does a done status that is not final.
+- `unassigned_ready` means the last recorded blocker of a child the lead can place reached a final done status since the lead last started a run on the epic. The child must be open, unassigned, never placed by a lead and have no active run. Seat requests are excluded. Collab follows `BLOCKS` and `BLOCKED_BY` links, including standalone blockers and blockers in other projects. Every blocker must be in the same workspace and have a done status the lead can read. Editing a finished blocker does not bring the epic back.
 - `reply`, as for any blocked issue: someone else commented on the epic.
 
 When two of these hold, the first in this list is the reason given.
@@ -443,7 +443,7 @@ The rules:
 - A child blocked on a question for a person: the lead does not answer for the person and does not name them again. The child already named them, so the lead finishes `blocked` with nothing named. The child returns to its own seat when the person replies on it, and the epic returns to the lead when the child is done. The lead names a person with `askedUser` only for a question it needs answered itself.
 - A lead may create child issues in its project, from the issue templates, like any seat, and then assign them.
 - The lead starts and restarts no runner, assigns nothing across projects, and gives no person work.
-- A project without a lead seat is not affected by any of this.
+- The [workspace Lead](/docs/agents/lead-seat#a-workspace-lead) can place children only in projects without their own lead.
 
 ## Finish a run
 

@@ -31,7 +31,7 @@ const ORDER: Record<string, number> = { resume: 0, in_review: 1, blocked: 2 };
 
 export interface InboxItem {
   issueId: string; issueKey: string | null; title: string; priority: string; category: string;
-  reason: 'resume' | 'review_returned' | 'reply' | 'blocker_resolved' | 'child_done' | 'child_blocked' | 'child_idle' | 'child_no_room' | 'other_child_done' | 'assigned'; lastRunAt: string | null;
+  reason: 'resume' | 'review_returned' | 'reply' | 'blocker_resolved' | 'child_done' | 'child_blocked' | 'child_idle' | 'child_no_room' | 'unassigned_ready' | 'assigned'; lastRunAt: string | null;
   /**
    * With `child_no_room`: the child issues to move, each with the seat it sits on and why that seat has no room, and for
    * a child a run has started on the pull request its last run pushed (CLB-809).
@@ -60,8 +60,8 @@ const statusSelect = { select: { category: true, isFinal: true } } as const;
  * has sat with a seat for `CHILD_IDLE_MS` without a run, or one sits on a developer seat that has had no room while another
  * developer seat could take it (`child_no_room`): for `NO_ROOM_MOVE_MS` when no run ever started on it (CLB-780), for
  * `STARTED_MOVE_MS` when its seat's inbox offers it for its next run and its last run pushed its work (`waitsPushed`, CLB-809).
- * A child that reached final done under another issue the lead holds in its project counts if it clears a recorded
- * dependency for a child the lead may place and that child has no open blockers (`other_child_done`, CLB-1196).
+ * A newly finished blocker anywhere the lead can read counts when it clears the last dependency of an unassigned
+ * child the lead may place (`unassigned_ready`).
  */
 export async function seatInbox(context: Caller): Promise<{ items: InboxItem[] }> {
   await markLost(context.workspace.id);
@@ -130,8 +130,7 @@ export async function inboxOf(workspaceId: string, me: string, seat: { projectId
     agentRuns: { orderBy: { startedAt: 'desc' }, take: 1, select: { outcome: true, startedAt: true, endedAt: true } },
   } }) : [];
   const now = Date.now();
-  // A project's lead's alone: the moves of CLB-780 and CLB-809 and the completions under its other epics (CLB-1196).
-  // The workspace's Lead is woken by an epic's own children only.
+  // Only a project's own lead moves placed work between developer seats.
   const own = lead?.projectId ?? null;
 
   // CLB-780. Developer work is the lead's to move, and only what the lead may move is offered: a child the lead itself
@@ -174,17 +173,18 @@ export async function inboxOf(workspaceId: string, me: string, seat: { projectId
     select: { itemId: true } }) : []).map(entry => entry.itemId));
   const toPlace = loose.filter(child => !placedBefore.has(child.id)).map(child => child.id);
   const readyEpics = new Set<string>();
-  if (own && toPlace.length) {
+  if (toPlace.length) {
     const blockerScope = { workspaceId, ...issueReadAccessWhere(me) };
     // A recorded blocker outside this scope prevents an offer without its status being read.
     const hiddenBlocker = { NOT: { AND: [blockerScope] } };
-    const blockerSelect = {
-      projectId: true, projectStatus: statusSelect, finishedAt: true,
-      parent: { where: { workspaceId, projectId: own, assigneeId: me }, select: { id: true } },
-    } as const;
+    const blockerSelect = { projectStatus: statusSelect, finishedAt: true } as const;
+    // As in leadPlaces, the workspace lead can only route work where there is no project lead.
+    const routable = own ? { projectId: own } : {
+      AND: [{ OR: epics }], project: { agentSeats: { none: { role: 'lead', retiredAt: null } } },
+    };
     const linkedChildren = await db.issue.findMany({
       where: {
-        id: { in: toPlace }, workspaceId, projectId: own, assigneeId: null, agentRequestRole: null, ...NOT_DONE,
+        id: { in: toPlace }, workspaceId, ...routable, assigneeId: null, agentRequestRole: null, ...NOT_DONE,
         sourceRelations: { none: { relationType: 'BLOCKED_BY', targetIssue: hiddenBlocker } },
         targetRelations: { none: { relationType: 'BLOCKS', sourceIssue: hiddenBlocker } },
       },
@@ -200,8 +200,7 @@ export async function inboxOf(workspaceId: string, me: string, seat: { projectId
       if (!ranBlocked) continue;
       const blockers = [...child.sourceRelations.map(relation => relation.targetIssue), ...child.targetRelations.map(relation => relation.sourceIssue)];
       // finishedAt records entry into a final status, so editing an old done blocker does not offer the epic again.
-      if (blockers.every(isDone) && blockers.some(blocker => blocker.projectId === own && blocker.parent
-        && blocker.parent.id !== child.parentId && blocker.finishedAt && blocker.finishedAt > ranBlocked)) {
+      if (blockers.every(isDone) && blockers.some(blocker => blocker.finishedAt && blocker.finishedAt > ranBlocked)) {
         readyEpics.add(child.parentId);
       }
     }
@@ -242,7 +241,7 @@ export async function inboxOf(workspaceId: string, me: string, seat: { projectId
       return !isDone(child) && child.assignee?.agentSeat && (child.agentRuns[0]?.startedAt.getTime() ?? 0) < assigned && unseen(new Date(due)) && due <= now;
     })) return 'child_idle';
     if (noRoomOf(issue.id, ranBlocked).length) return 'child_no_room';
-    if (readyEpics.has(issue.id)) return 'other_child_done';
+    if (readyEpics.has(issue.id)) return 'unassigned_ready';
     return [detail, ...requests].some(other => after(other.comments[0]?.createdAt)) ? 'reply' : null;
   };
   const rank = (priority: string) => (PRIORITIES.indexOf(priority.toLowerCase()) + PRIORITIES.length + 1) % (PRIORITIES.length + 1);

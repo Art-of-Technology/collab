@@ -81,13 +81,12 @@ const seatComment = (issueId, content, data = {}) => raw.issueComment.create({ d
   issueId, content, authorId: 'seat-user', createdAt: date(-2), ...data,
 } });
 
-test("the question is the seat's own last comment since its run ended, and nobody else's", async () => {
+test("a single comment from the run supplies the question preview and reply words", async () => {
   await waiting('current');
   await waiting('fallback');
   await waiting('read-denied', { statusId: 'foreign-status' });
   const question = '<strong>Check the result</strong> ' + 'x'.repeat(2000) + '\nExpected reply: `yes`.';
   await seatComment('current', 'Earlier request', { id: 'earlier', createdAt: date(-3) });
-  await seatComment('current', 'Same time, older comment', { id: 'first' });
   await seatComment('current', question, { id: 'last' });
   await seatComment('current', 'Somebody else at the cutoff', { id: 'newest', authorId: 'other' });
   // Seats write their question seconds before the run ends; the run started at date(-2.5).
@@ -102,6 +101,7 @@ test("the question is the seat's own last comment since its run ended, and nobod
     'before-end': 'Asked during the run. Reply `ship` (recommended) or `hold`.',
   });
   assert.deepEqual(items.find(row => row.issue.id === 'before-end').options, ['ship', 'hold']);
+  assert.deepEqual(items.find(row => row.issue.id === 'current').runComments, [question.slice(0, 2000)]);
   assert.deepEqual(items.find(row => row.issue.id === 'current').options, ['yes']);
   await seatComment('current', 'Later reply by somebody else', { authorId: 'other', createdAt: date(-1) });
   assert.deepEqual((await read()).items.map(row => row.issue.id).sort(), ['before-end', 'fallback']);
@@ -112,9 +112,9 @@ test('a row is a question only when that comment has reply words; otherwise it w
   await waiting('note', { days: -5 });
   await waiting('real-question', { days: -3 });
   await waiting('real-review', { days: -4, pullRequest: 'team/repo#7' });
-  await seatComment('note', 'No new assignment. The next slice follows the agreed order.');
-  await seatComment('real-question', 'Expected reply after the check: `CLB-938 used`.');
-  await seatComment('real-review', 'Reply `yes` or `wait`.');
+  await seatComment('note', 'No new assignment. The next slice follows the agreed order.', { createdAt: date(-5) });
+  await seatComment('real-question', 'Expected reply after the check: `CLB-938 used`.', { createdAt: date(-3) });
+  await seatComment('real-review', 'Reply `yes` or `wait`.', { createdAt: date(-4) });
   const result = await read();
   assert.deepEqual(result.items.map(row => [row.issue.id, row.ask, row.canAct]), [
     ['real-review', 'here', true], ['real-question', 'here', true],
@@ -365,7 +365,7 @@ test("My work keeps rows that name the viewer, the viewer's seats or the viewer'
 
 test('the chosen kind is applied before the 20 rows are taken, and counts stay exact', async () => {
   for (let i = 0; i < 21; i++) await waiting(`question-${i}`, { days: -30 + i });
-  await seatComment('question-0', 'Reply `yes`.');
+  await seatComment('question-0', 'Reply `yes`.', { createdAt: date(-30) });
   await waiting('review', { pullRequest: 'team/repo#7' });
   await failed('lease-expired', { projectId: 'dormant' });
   await failed('state-lost', { state: 'lost', leaseUntil: null, projectId: 'dormant' });
@@ -472,7 +472,7 @@ test('canAct follows the permissions the comment and clear routes check', async 
     issue: { id: 'legacy-question', issueKey: 'LEGACY-QUESTION', title: 'legacy-question',
       project: { id: 'project', slug: 'release', name: 'Release', color: null } },
     seat: { id: 'owned-seat', name: 'Developer' }, text: 'Read the result.', pullRequestUrl: null, runId: 'run-legacy-question', canAct: true,
-    question: 'Reply `yes`.', ask: 'here', replyOn: null, options: ['yes'], suggested: null,
+    runComments: ['Reply `yes`.'], question: 'Reply `yes`.', ask: 'here', replyOn: null, options: ['yes'], suggested: null,
   });
 });
 
@@ -519,4 +519,67 @@ test('a review whose repository cannot be resolved for the viewer has no pull re
     'bitbucket-dc': 'https://dc.example.test/scm/projects/team/repos/bitbucket-dc/pull-requests/1/overview',
     'foreign-repo': null, ambiguous: null, unsafe: null,
   });
+});
+
+test('isolate the asking run', async () => {
+  const run = await waiting('round', { askedUser: 'viewer' });
+  await waiting('empty', { askedUser: 'viewer' });
+  await waiting('hidden', { askedUser: 'viewer', statusId: 'foreign-status' });
+  await seatComment('hidden', 'Private question');
+  await seatComment('empty', 'Earlier question', { createdAt: date(-3) });
+  await seatComment('round', 'Earlier question', { createdAt: date(-3) });
+  await seatComment('round', 'First?', { id: 'z', createdAt: run.startedAt });
+  await seatComment('round', 'Another author', { authorId: 'other', createdAt: date(-2.3) });
+  await seatComment('round', 'Third? Reply `yes`.', { id: 'b', createdAt: run.endedAt });
+  await seatComment('round', 'Second?', { id: 'a', parentId: 'z', createdAt: run.endedAt });
+  await seatComment('round', 'After the finish', { createdAt: date(-1) });
+  const { items } = await read({ scope: 'mine' });
+  assert.deepEqual(Object.fromEntries(items.map(row => [row.issue.id, row.runComments])), {
+    round: ['First?', 'Second?', 'Third? Reply `yes`.'], empty: [],
+  });
+  assert.equal(items.find(row => row.issue.id === 'round').ask, 'issue');
+  assert.doesNotMatch(JSON.stringify(items), /Earlier question|After the finish|Private question/);
+});
+
+test('progress comments stay together without becoming the oldest question', async () => {
+  const run = await waiting('progress', { days: -4 });
+  await seatComment('progress', 'Checking the build.', { createdAt: run.startedAt });
+  await seatComment('progress', 'Build passed.', { createdAt: run.endedAt });
+  const waitingOnly = await read();
+  assert.deepEqual(waitingOnly.items[0].runComments, ['Checking the build.', 'Build passed.']);
+  assert.equal(waitingOnly.items[0].ask, 'none');
+  assert.equal(waitingOnly.oldestQuestion, null);
+
+  await waiting('decision');
+  await seatComment('decision', 'Proceed? Reply `yes`.', { createdAt: date(-2.3) });
+  await seatComment('decision', 'Checks finished.');
+  const { items, oldestQuestion } = await read();
+  assert.deepEqual(items.map(row => [row.issue.id, row.ask]), [['decision', 'issue'], ['progress', 'none']]);
+  assert.equal(oldestQuestion.since, date(-2).toISOString());
+});
+
+test('preserve declaration and answer rules', async () => {
+  await waiting('declared', { ask: { kind: 'decision', questions: [migration] } });
+  await waiting('comments');
+  for (const id of ['declared', 'comments']) {
+    await seatComment(id, 'First?', { createdAt: date(-2.4) });
+    await seatComment(id, 'Second?', { createdAt: date(-2.2) });
+  }
+  const { items } = await read();
+  const declared = items.find(item => item.issue.id === 'declared');
+  assert.equal(declared.question, migration.question);
+  assert.doesNotMatch(JSON.stringify(declared), /First|Second/);
+  assert.deepEqual(items.find(item => item.issue.id === 'comments').runComments, ['First?', 'Second?']);
+  await seatComment('comments', 'Answered early', { authorId: 'viewer', createdAt: date(-2.1) });
+  await seatComment('declared', 'Answered later', { authorId: 'viewer', createdAt: date(-1) });
+  assert.deepEqual((await read()).items, []);
+});
+
+test('unavailable reply destinations are redacted across the whole round', async () => {
+  await waiting('round');
+  await seatComment('round', 'Reply on REL-93 with `yes`.', { createdAt: date(-2.3) });
+  await seatComment('round', 'Also check REL-93.');
+  const [row] = (await read()).items;
+  assert.deepEqual(row.runComments, ['Reply on [issue unavailable] with `yes`.', 'Also check [issue unavailable].']);
+  assert.doesNotMatch(JSON.stringify(row), /REL-93/);
 });

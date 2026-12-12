@@ -104,6 +104,16 @@ test('content.manage and spend.view start at Admin; integrations.manage and runn
   assert.equal(may(actor('PRIMARY_OWNER'), 'content.anything'), false);
 });
 
+test('companyRunners.manage starts at Admin; a standard role gets no', () => {
+  const { may, levelOfRole } = pure();
+  const action = 'companyRunners.manage';
+  for (const level of ['ADMIN', 'OWNER', 'PRIMARY_OWNER']) assert.equal(may(actor(level), action), true, level);
+  assert.equal(may(actor('STANDARD'), action), false);
+  assert.equal(may(actor(levelOfRole('Release Captain')), action), false);
+  assert.equal(may({ role: 'Release Captain', level: null }, action), false);
+  assert.equal(may(null, action), false);
+});
+
 test('nobody may act on themselves, on their own level or on a level above', () => {
   const { mayActOn } = pure();
   for (const holdsChangeRoles of [false, true]) {
