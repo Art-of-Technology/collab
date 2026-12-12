@@ -100,10 +100,12 @@ function NeedsYouRow({ item, workspaceSlug, reference, open, onToggle, onComplet
   const actionable = item.canAct && run && (answer || item.kind === 'failed') && !submitted;
   // Continue is for any seat row, also one that names somebody else or asks nothing that can be answered here.
   const canContinue = item.canAct && run && seatRow && !submitted;
-  const showDetails = !actionable && seatRow && !!item.question && !submitted;
+  const round = item.runComments && item.runComments.length > 1 ? item.runComments : null;
+  const detail = item.runComments?.length === 0 && !item.text ? null : item.question;
+  const showDetails = !actionable && seatRow && !round && !!detail && !submitted;
   const options = item.suggested ? [item.suggested, ...item.options.filter(option => option !== item.suggested)] : item.options;
-  const question = item.question && <p className="whitespace-pre-wrap break-words text-sm text-collab-50">
-    {seat && <strong className="block">From {seat.name}</strong>}{item.question}
+  const question = detail && <p className="whitespace-pre-wrap break-words text-sm text-collab-50">
+    {seat && <strong className="block">From {seat.name}</strong>}{detail}
   </p>;
   useEffect(() => {
     if (open) input.current?.focus();
@@ -171,6 +173,9 @@ function NeedsYouRow({ item, workspaceSlug, reference, open, onToggle, onComplet
       {canContinue && <button type="button" className={actionStyle} disabled={pending}
         onClick={() => send(CONTINUE_ANSWER, setContinueError)}>Continue</button>}
     </div>
+    {round && <ol className="col-span-full list-decimal space-y-2 pl-5 text-sm text-collab-50 sm:col-start-2">
+      {round.map((content, index) => <li key={index} className="whitespace-pre-wrap break-words">{content}</li>)}
+    </ol>}
     {review && <a href={review} target="_blank" rel="noopener noreferrer" className={`col-start-2 text-xs text-blue-300 hover:underline ${focus}`}>
       Open pull request
     </a>}
