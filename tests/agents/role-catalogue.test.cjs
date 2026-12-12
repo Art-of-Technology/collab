@@ -70,16 +70,26 @@ test('the Documentation Manager takes docs requests and gets a short docs-only p
   assert.deepEqual(Array.from(role.issueKinds), ['docs']);
   assert.deepEqual({ ...ROLE_CATALOGUE.getRequest('docs') }, { id: 'docs', label: 'Docs request', seat: role.id });
 
-  const [platform] = ROLE_CATALOGUE.instructionLayers(role.id, { ownerId: null });
+  const [platform] = ROLE_CATALOGUE.instructionLayers(role.id, { ownerId: 'owner-1' });
   assert.equal(platform.layer, 'platform');
-  assert.equal(platform.text, role.platformPrompt);
+  assert.equal(platform.text, role.platformPrompt.replaceAll('{{ownerId}}', 'owner-1'));
   assert.ok(platform.text.slice(0, -sharedPart(platform.text).length).split(/\s+/).length <= 280);
   assert.match(platform.text, /update the docs pages .* change touches/i);
   assert.match(platform.text, /picture or table first.*short steps.*detail at the end/i);
   assert.match(platform.text, /open a pull request/i);
   assert.match(platform.text, /never change product code/i);
-  assert.match(platform.text, /finish as `done`/i);
   assert.match(platform.text, /finish as `blocked` with `blockedBy`.*`askedUser`/i);
+});
+
+// CLB-624: the trial run (CLB-1327) finished `done` with its pull request open and nobody asked to review it.
+test('the Documentation Manager asks for a review of its pull request and is done only once it is merged', () => {
+  const { ROLE_CATALOGUE } = load('src/lib/agent-role-catalogue.ts');
+  const [platform] = ROLE_CATALOGUE.instructionLayers('docs', { ownerId: 'owner-1' });
+  assert.match(platform.text, /open a pull request.*file a review request for it with `collab seat request`/i);
+  assert.match(platform.text, /finish as `in_review` naming that request/i);
+  assert.match(platform.text, /`no_default_seat`.*`in_review` with `askedUser` set to owner-1/i);
+  assert.match(platform.text, /when the pull request is merged, finish as `done`/i);
+  assert.doesNotMatch(platform.text, /open a pull request\. Finish as `done`/i);
 });
 
 test('the Changelog Manager takes changelog requests and gets a short draft-only platform prompt', () => {

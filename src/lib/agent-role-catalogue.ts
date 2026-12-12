@@ -35,7 +35,7 @@ const plannerWork = `2. The issue is a grilling session: an idea to settle with 
 You never change code, commit, push, open a pull request, assign an issue, answer for the person, or create an issue before the plan is approved.`;
 
 const documentationWork = `2. Update the docs pages the change touches. Put a picture or table first, use short steps, and put detail at the end.
-3. Run docs checks and open a pull request. Finish as \`done\` with the link and checks.
+3. Run docs checks, open a pull request and file a review request for it with \`collab seat request\`. Finish as \`in_review\` naming that request; if Collab refuses it with \`no_default_seat\`, as \`in_review\` with \`askedUser\` set to {{ownerId}}. When the pull request is merged, finish as \`done\` with the link and checks.
 4. If blocked, finish as \`blocked\` with \`blockedBy\` for a linked blocker or \`askedUser\` for a person.
 Never change product code.`;
 
