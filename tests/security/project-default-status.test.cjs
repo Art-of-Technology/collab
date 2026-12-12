@@ -1,4 +1,4 @@
-const { test, after } = require('node:test');
+const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { load } = require('./helpers.cjs');
 const { seatsDatabase } = require('../agents/seats-db.cjs');
@@ -6,14 +6,12 @@ const { seatsDatabase } = require('../agents/seats-db.cjs');
 // Token-facing routes accept only cuid-shaped ids.
 const owner = 'cowner00001', newcomer = 'cnewcomer001';
 const legacy = 'cprojectold1';
+const statuses = load('src/constants/project-statuses.ts');
 
 let db;
 after(() => db?.stop());
 
-test('a project has one default status, and a new issue starts in the first one by order (CLB-524)', async t => {
-  const statuses = load('src/constants/project-statuses.ts');
-  // The settings page saves this set, flags included, for a project that has no statuses.
-  assert.equal(statuses.DEFAULT_PROJECT_STATUSES.filter(status => status.isDefault).map(status => status.name).join(), 'backlog');
+before(async () => {
   // Stored last status first, so a read without an order returns "done" first.
   const standard = [...statuses.DEFAULT_PROJECT_STATUSES].reverse();
   db = await seatsDatabase(async prisma => {
@@ -25,6 +23,9 @@ test('a project has one default status, and a new issue starts in the first one 
     await prisma.project.create({ data: { id: legacy, workspaceId: 'w', name: 'old', slug: 'old', issuePrefix: 'OLD' } });
     for (const [order, name] of [[2, 'done'], [1, 'in_progress'], [0, 'todo']]) await prisma.projectStatus.create({ data: { id: `${legacy}-${name}`, projectId: legacy, name, displayName: name, order, isDefault: true } });
   });
+});
+
+test('a project has one default status, and a new issue starts in the first one by order (CLB-524)', async t => {
   const { prisma } = db;
   const defaults = async projectId => (await prisma.projectStatus.findMany({ where: { projectId, isDefault: true }, orderBy: { order: 'asc' } })).map(status => status.name);
   const finals = async projectId => (await prisma.projectStatus.findMany({ where: { projectId, isFinal: true } })).map(status => status.name);
@@ -76,4 +77,85 @@ test('a project has one default status, and a new issue starts in the first one 
       assert.equal((await prisma.issue.findFirstOrThrow({ where: { title: path } })).statusId, `${legacy}-todo`);
     });
   }
+});
+
+async function settingsProject(slug, withStatuses = true) {
+  const { prisma } = db;
+  const project = await prisma.project.create({ data: { workspaceId: 'w', name: slug, slug, issuePrefix: slug.toUpperCase() } });
+  const savedStatuses = withStatuses ? await Promise.all([
+    prisma.projectStatus.create({ data: { projectId: project.id, name: 'backlog', displayName: 'Backlog', order: 0, isDefault: true } }),
+    prisma.projectStatus.create({ data: { projectId: project.id, name: 'todo', displayName: 'To Do', order: 1 } }),
+  ]) : [];
+  const { PATCH } = load('src/app/api/workspaces/[workspaceId]/projects/[projectSlug]/route.ts', {
+    'next/server': { NextResponse: Response },
+    '@/lib/request-session': { getServerSession: async () => ({ user: { id: owner } }) },
+    '@/lib/auth': {},
+    '@/lib/prisma': { prisma, issueTrashPrisma: prisma },
+    '@/lib/issue-finder': load('src/lib/issue-finder.ts', { '@/lib/prisma': { prisma } }),
+    '@/lib/slug-resolvers': { resolveWorkspaceSlug: async value => value },
+    '@/constants/project-statuses': statuses,
+  }, { console });
+  return {
+    savedStatuses: savedStatuses.map(status => ({ id: status.id, name: status.displayName, color: status.color, isDefault: status.isDefault })),
+    async save(statuses) {
+      const request = new Request('https://example.test/api', { method: 'PATCH', body: JSON.stringify({ statuses }) });
+      const response = await PATCH(request, { params: Promise.resolve({ workspaceId: 'w', projectSlug: slug }) });
+      assert.equal(response.status, 200, JSON.stringify(await response.json()));
+    },
+    readStatuses: () => prisma.projectStatus.findMany({ where: { projectId: project.id }, orderBy: { order: 'asc' } }),
+  };
+}
+
+test('a status added through project settings is stored as not default, whatever the client sends', async () => {
+  const project = await settingsProject('add');
+  await project.save([
+    ...project.savedStatuses,
+    { id: 'review', name: 'Review', color: '#123456', isDefault: true },
+    { id: 'qa', name: 'QA', color: '#123456', isDefault: false },
+    { id: 'blocked', name: 'Blocked', color: '#123456' },
+  ]);
+  const added = (await project.readStatuses()).slice(project.savedStatuses.length);
+  assert.deepEqual(added.map(({ name, isDefault }) => [name, isDefault]), [
+    ['review', false], ['qa', false], ['blocked', false],
+  ]);
+});
+
+test("the project's default status is the same row before and after statuses are added, renamed and reordered", async () => {
+  const project = await settingsProject('edit');
+  const before = (await project.readStatuses()).filter(status => status.isDefault);
+  const [backlog, todo] = project.savedStatuses;
+  await project.save([
+    { ...todo, isDefault: true },
+    { id: 'review', name: 'Review', color: '#123456', isDefault: true },
+    { ...backlog, name: 'Coming Up', isDefault: false },
+  ]);
+  const after = await project.readStatuses();
+  assert.deepEqual(after.filter(status => status.isDefault).map(status => status.id), before.map(status => status.id));
+  assert.deepEqual(after.map(({ displayName, order }) => [displayName, order]), [
+    ['To Do', 0], ['Review', 1], ['Coming Up', 2],
+  ]);
+});
+
+test('settings initializes an empty project with Backlog as the sole default in the starter list', async () => {
+  const project = await settingsProject('starter', false);
+  await project.save(statuses.DEFAULT_PROJECT_STATUSES.map(status => ({
+    id: status.name,
+    name: status.displayName,
+    color: status.color,
+    isDefault: !status.isDefault,
+  })));
+  const saved = await project.readStatuses();
+  assert.deepEqual(saved.map(status => status.displayName), Array.from(statuses.DEFAULT_PROJECT_STATUSES, status => status.displayName));
+  assert.deepEqual(saved.filter(status => status.isDefault).map(status => status.name), ['backlog']);
+});
+
+test('settings additions to an empty project without the starter list remain ordinary statuses', async () => {
+  const project = await settingsProject('empty', false);
+  await project.save([
+    { id: 'backlog', name: 'Backlog', color: '#123456', isDefault: true },
+    { id: 'custom', name: 'Custom', color: '#123456', isDefault: true },
+  ]);
+  assert.deepEqual((await project.readStatuses()).map(({ name, isDefault }) => [name, isDefault]), [
+    ['backlog', false], ['custom', false],
+  ]);
 });

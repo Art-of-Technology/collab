@@ -4,7 +4,7 @@ import { authConfig } from '@/lib/auth';
 import { prisma, issueTrashPrisma } from '@/lib/prisma';
 import { issueAccessWhere, issueReadAccessWhere } from '@/lib/issue-finder';
 import { resolveWorkspaceSlug } from '@/lib/slug-resolvers';
-import { generateInternalStatusName, statusGroup } from '@/constants/project-statuses';
+import { DEFAULT_PROJECT_STATUSES, generateInternalStatusName, statusGroup } from '@/constants/project-statuses';
 
 export async function GET(
   request: NextRequest,
@@ -222,6 +222,11 @@ export async function PATCH(
       });
 
       if (statuses !== undefined) {
+        // Settings offers the standard starter list for projects with no status rows.
+        // Only that first save can select a default here, using the server's starter list.
+        const initializesStarterList = existingStatuses.length === 0 && DEFAULT_PROJECT_STATUSES.every(
+          status => internalNames.includes(generateInternalStatusName(status.displayName))
+        );
         if (removed.length) {
           await tx.projectStatus.deleteMany({
             where: { projectId: currentProject.id, id: { in: removed.map(status => status.id) } }
@@ -239,7 +244,7 @@ export async function PATCH(
             await tx.projectStatus.create({
               data: {
                 name: internalNames[i], displayName: status.name, color: status.color, order: i,
-                isDefault: status.isDefault || false, isFinal: internalNames[i] === 'done',
+                isDefault: initializesStarterList && internalNames[i] === 'backlog', isFinal: internalNames[i] === 'done',
                 category: statusGroup(internalNames[i]),
                 projectId: currentProject.id
               }
