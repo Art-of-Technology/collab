@@ -48,12 +48,14 @@ CLB-1408 provides the pure function `waitsOn(issue): { kind: 'person' | 'issue' 
 | Situation | Kind | Action |
 | --- | --- | --- |
 | Active run | `running` | Leave it alone |
-| Outstanding person ask | `person` | Needs you and eligible reminder |
-| Open blocker | `issue` | Wait for targeted inbox resolution |
+| Unanswered named person wait, with or without a declared ask | `person` | Needs you and eligible reminder |
+| Open ordinary blocker or lead waiting for a held open child | `issue` | Wait for targeted inbox resolution or child completion |
 | Open seat request | `seat` | Track its request issue, which is itself checked |
 | No active wait or run | `nobody` | Check seat ownership, inactivity and cap before waking |
 
-Every blocked stop names who acts next. Use `askedUser` for a person, `blockedBy` for an issue and the request issue for a seat. A lead may wait for children without naming an actor only if at least one open child is held by a person or seat. With zero open children or only unassigned children, refuse that unnamed finish with “name who acts next”.
+An active run takes precedence over a prior stop. Classify a request by its seat even when linked as a blocker. A valid wait for children stays an issue wait while a held child remains open. None of these active states qualifies for a quiet wake. Include each case in the classification table test.
+
+Every blocked stop names who acts next, with one exception for leads. Use `askedUser` for a person, `blockedBy` for an issue and the request issue for a seat. A lead may wait for children without naming an actor only if at least one open child is held by a person or seat. With zero open children or only unassigned children, refuse that unnamed finish with “name who acts next”.
 
 Register the job on Node server startup in `src/instrumentation.ts`. Only when enabled, claim each ten-minute interval in the database so one server sweeps open issues in projects using seats. Use no model. Leave completed dependencies to the normal inbox logic. The sweep's only work change is a pending `stalled` wake for an open seat-held issue with no active wait or run and at least one hour without progress. Wake once per quiet spell. Continued silence after consumption or reaching the cap goes to Home without another wake.
 
@@ -102,6 +104,6 @@ At most two developers work at once, one per context. Each change gets its own r
 ### Seven-day checks
 
 1. **Activation and first use.** Record a baseline on CLB-1411 before asking Collab Release for activation only (`COLLAB_HEARTBEAT=enabled`, reply word `released`). Record the request, confirmation, activation time, first sweep, first use by Cem and daily summary behaviour in UTC. Watch the first production day. If wakes repeat or visibility fails, request switch-off through Release and log the exception.
-2. **Seven-day comparison.** For seven full days from activation, compare blocker completion times with subsequent activity and the watching session's questions to Cem with Needs you. Record UTC observation dates, counts, links, exceptions and coverage gaps on CLB-1411. Passing requires **zero** issues idle for more than one hour after blocker completion and **zero** questions to Cem missing from Needs you.
+2. **Seven-day comparison.** For seven full days from activation, compare blocker completion times with subsequent activity and the watching session's questions to Cem with Needs you. For each waiter, start the clock when its last open blocker finishes. Compare that UTC timestamp to the first subsequent activity on the waiting issue or the lead's handling of its epic for an unassigned child. Count a still-idle waiter once it exceeds 60 minutes. For each question found by the watching session, record the corresponding Home row or a miss. Record UTC observation dates, counts, links, exceptions and coverage gaps on CLB-1411. Incomplete coverage must be reported as such, even with zero observed misses. Passing requires **zero** issues idle for more than one hour after blocker completion and **zero** questions to Cem missing from Needs you.
 
 T13 has no repository change, migration or epic deploy. Record first use and the observation results before the next slice. Later epics, each after its predecessor is live and used once, cover a product-owner stand-in using recorded decisions, routing to all developers in `lead.seats`, then the pull request approval rule or a documented human merge. Subscription limits, a separate dashboard, runner changes and GitHub permissions are outside this slice.
