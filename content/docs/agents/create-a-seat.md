@@ -39,6 +39,8 @@ A release seat cannot have the whole workspace as its scope: it deploys one proj
 | Lead | An epic, whose child issues it assigns to the other seats. See [Use a lead seat](/docs/agents/lead-seat) | One per project, and one for the whole workspace |
 | Planner | An idea to settle with a person, one question per comment thread | A project can have several |
 | Documentation Manager | Docs requests | A project can have several |
+| Changelog Manager | Changelog requests. It writes a draft, and a person publishes it | A project can have several |
+| Software Architect | Design requests. It writes a design note as a comment and leaves the code alone | A project can have several |
 
 The first seat of a role in a project is the default for that role: requests for that role go to it. The seats for the whole workspace have a default per role of their own. A project's requests for a role go to the workspace's seats of that role only when the project has no seat of it.
 
