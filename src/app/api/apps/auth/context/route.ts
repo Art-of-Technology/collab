@@ -261,7 +261,7 @@ export const POST = withAppAuth(
         );
       }
 
-      const create = (db: Prisma.TransactionClient) => db.note.create({
+      const args = {
         data: {
           title: noteData.title,
           content: noteData.content,
@@ -312,15 +312,15 @@ export const POST = withAppAuth(
             },
           },
         },
-      });
+      } satisfies Prisma.NoteCreateArgs;
 
       const projectId = noteData.projectId;
       const note = seat && projectId ? await prisma.$transaction(async tx => {
         await lockSeatWrite(tx, context, { project: { workspaceId: context.workspace.id, projectId } });
         const planner = await tx.agentSeat.findUnique({ where: { userId: context.user.id }, select: { role: true } });
         if (planner?.role !== 'planner') throw new HandoffError('seat_scope', 'A seat token may not make this change', 403);
-        return create(tx);
-      }) : await create(prisma);
+        return tx.note.create(args);
+      }) : await prisma.note.create(args);
 
       // Fire-and-forget: emit context event for Qdrant sync
       emitContextCreated(

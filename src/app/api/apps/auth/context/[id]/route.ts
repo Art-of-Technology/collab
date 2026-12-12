@@ -282,7 +282,7 @@ export const PUT = withAppAuth(
       }
 
       // Update the note
-      const update = (db: Prisma.TransactionClient) => db.note.update({
+      const args = {
         where: { id, ...(seat && { projectId: existingNote.projectId, scope: NoteScope.PROJECT,
           type: existingNote.type, isEncrypted: false, workspaceId: context.workspace.id }) },
         data: updatePayload,
@@ -322,15 +322,15 @@ export const PUT = withAppAuth(
             },
           },
         },
-      });
+      } satisfies Prisma.NoteUpdateArgs;
 
       const projectId = existingNote.projectId;
       const updatedNote = seat && projectId ? await prisma.$transaction(async tx => {
         await lockSeatWrite(tx, context, { project: { workspaceId: context.workspace.id, projectId } });
         const planner = await tx.agentSeat.findUnique({ where: { userId: context.user.id }, select: { role: true } });
         if (planner?.role !== 'planner') throw new HandoffError('seat_scope', 'A seat token may not make this change', 403);
-        return update(tx);
-      }) : await update(prisma);
+        return tx.note.update(args);
+      }) : await prisma.note.update(args);
 
       // Fire-and-forget: emit context event for Qdrant sync
       emitContextUpdated(
