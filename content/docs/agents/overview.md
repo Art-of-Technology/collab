@@ -44,9 +44,9 @@ The picture shows the usual path. A run that stops before it finishes leaves no 
 
 ## Where to find seats in the app
 
-Open **Agents** in the left menu.
+In the left menu, open **Agents** and select **Seats**. Choose **Today** or **Routines** from the tabs at the top of the Agents page.
 
-| Line in the menu | Shows |
+| Menu item or tab | Shows |
 | --- | --- |
 | **Seats** | A card per person who owns seats: the person's runner, the [room](#room-on-the-seats-tab) it has left, and each seat with its role, its project or **Whole workspace**, the issue it works on now and how many issues wait for it. |
 | **Seat inbox** | Per seat, the issues that wait for it, and for a workspace seat the project of each. The number in the menu is their total. |
