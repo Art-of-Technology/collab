@@ -4,7 +4,7 @@ const ORIGIN = 'https://collab.example.test';
 const ALL = ['user:read', 'workspace:read', 'projects:read', 'issues:read', 'issues:write', 'context:read', 'context:write', 'prompts:read'];
 const READ = ALL.filter(scope => scope.endsWith(':read'));
 const CHALLENGE = `Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/api/mcp"`;
-const READ_TOOLS = ['whoami', 'workspaces_list', 'projects_list', 'projects_statuses', 'labels_list', 'issues_list', 'issues_get', 'comments_list', 'notes_list', 'notes_get', 'search', 'context_get', 'folders_list', 'folders_get', 'files_get', 'seat_inbox', 'run_context'];
+const READ_TOOLS = ['whoami', 'workspaces_list', 'projects_list', 'projects_statuses', 'labels_list', 'issues_list', 'issues_get', 'issue_templates_get', 'comments_list', 'notes_list', 'notes_get', 'search', 'context_get', 'folders_list', 'folders_get', 'files_get', 'seat_inbox', 'run_context'];
 const WRITE_TOOLS = ['issues_create', 'issues_update', 'comments_add', 'relations_add', 'worklogs_add', 'notes_create', 'notes_update', 'seat_request'];
 // The published documentation and the running revision are Collab's own and public: offered to every valid token, whatever its scopes.
 const DOCS_TOOLS = ['docs_search', 'docs_get', 'live_revision'];
@@ -16,6 +16,7 @@ const ROUTES = {
   'projects': { GET: { requiredScopes: ['projects:read'] } },
   'projects/[projectId]/statuses': { GET: { requiredScopes: ['projects:read'] } },
   'labels': { GET: { requiredScopes: ['workspace:read'] } },
+  'issue-templates/[type]': { GET: { requiredScopes: ['issues:read'] } },
   'issues': { GET: { requiredScopes: ['issues:read'] }, POST: { requiredScopes: ['issues:write'] } },
   'issues/[issueIdOrKey]': { GET: { requiredScopes: ['issues:read'] }, PATCH: { requiredScopes: ['issues:write'] } },
   'issues/[issueIdOrKey]/comments': { GET: { requiredScopes: ['issues:read'] }, POST: { requiredScopes: ['issues:write'] } },
@@ -46,6 +47,7 @@ function fixture({ timers = { setTimeout, clearTimeout } } = {}) {
     id: `token-${tokens.length}`, accessToken: Buffer.from(value).toString('base64'), tokenHash: null, userId: 'agent', scopes, isRevoked: false,
     installationId: null, installation: null, appId: app.id, app, workspaceId: 'w1', workspace: workspaces[0], tokenExpiresAt: new Date(Date.now() + 60_000), ...extra,
   });
+  token('writeonly', ['issues:write']);
   token('full', ALL); token('readonly', READ); token('expired', ALL, { tokenExpiresAt: new Date(Date.now() - 1000) });
   token('owner-grant', ALL, { userId: 'owner', app: { ...app, slug: 'collab-mcp' } });
   token('useronly', ['user:read']); token('noscopes', []);
@@ -196,6 +198,106 @@ test('a write tool sends exactly its arguments as the body, and path arguments b
   ]);
 });
 
+const { commentHtml } = load('src/lib/comment-html.ts', { 'isomorphic-dompurify': { default: require('isomorphic-dompurify') }, marked: require('marked') });
+const templates = load('src/lib/issue-templates.ts', { '@/lib/comment-html': { commentHtml } });
+const { createRefusal, updateRefusal } = load('src/lib/issue-template-enforcement.ts', { '@/lib/issue-templates': templates });
+const bug = {
+  type: 'BUG', version: 4, standard: false, requiredFields: ['labels'],
+  sections: [{ title: 'Observed result', guidance: 'Describe what happened.', required: true }],
+};
+
+test('issues_create points to the scoped lookup for all five types', async () => {
+  const f = fixture();
+  const listed = (await f.modern('readonly', 'tools/list')).body.result.tools;
+  const lookup = listed.find(tool => tool.name === 'issue_templates_get');
+  assert.ok(lookup?.annotations.readOnlyHint);
+  assert.deepEqual(lookup.inputSchema.required, ['type']);
+  assert.deepEqual(lookup.inputSchema.properties.type.enum.sort(), [...templates.TEMPLATED_TYPES].sort());
+  const full = (await f.modern('full', 'tools/list')).body.result.tools;
+  assert.match(full.find(tool => tool.name === 'issues_create').description, /issue_templates_get/);
+});
+
+test('edited Bug template matches the workspace GET response', async () => {
+  const f = fixture();
+  const expected = { ...templates.withBody(bug), enforced: true };
+  f.respond['GET issue-templates/[type]'] = () => Response.json(expected);
+  const result = await f.call('readonly', 'issue_templates_get', { type: 'BUG', workspaceId: 'w1' });
+  assert.equal(result.isError, false);
+  assert.deepEqual(result.data, expected);
+  assert.deepEqual(f.calls, [{ route: 'GET issue-templates/[type]', method: 'GET', path: '/api/apps/auth/issue-templates/BUG',
+    query: { workspaceId: 'w1' }, authorization: 'Bearer readonly', body: undefined, params: { type: 'BUG' }, user: 'agent', workspace: 'w1' }]);
+});
+
+test('missing read scope hides and denies the tool', async () => {
+  const f = fixture();
+  const listed = (await f.modern('writeonly', 'tools/list')).body.result.tools;
+  assert.ok(listed.some(tool => tool.name === 'issues_create'));
+  assert.ok(!listed.some(tool => tool.name === 'issue_templates_get'));
+  assert.equal((await f.call('writeonly', 'issue_templates_get', { type: 'BUG' })).rpcError.code, -32602);
+  assert.equal(f.calls.length, 0);
+});
+
+test('inaccessible workspace yields no template', async () => {
+  const f = fixture();
+  const result = await f.call('full', 'issue_templates_get', { type: 'BUG', workspaceId: 'w2' });
+  assert.equal(result.isError, true);
+  assert.equal(result.data.error, 'workspace_access_denied');
+  assert.equal(f.calls.length, 0);
+});
+
+test('missing type is rejected', async () => {
+  const f = fixture();
+  const result = await f.call('readonly', 'issue_templates_get');
+  assert.equal(result.isError, true);
+  assert.match(result.text, /Input validation error/);
+  assert.equal(f.calls.length, 0);
+});
+
+test('unknown type and SUBTASK return no template', async () => {
+  const f = fixture();
+  for (const type of ['UNKNOWN', 'SUBTASK']) {
+    const result = await f.call('readonly', 'issue_templates_get', { type });
+    assert.equal(result.isError, true);
+    assert.match(result.text, /Input validation error/);
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+function checkRefusal(result, refusal) {
+  assert.equal(result.isError, true);
+  const { error_description, ...details } = result.data;
+  assert.doesNotMatch(error_description, /collab templates get/);
+  assert.ok(error_description.includes('issue_templates_get'));
+  assert.ok(error_description.includes(refusal.issue_type));
+  for (const item of [...refusal.missing_sections, ...refusal.missing_fields]) assert.ok(error_description.includes(item));
+  assert.deepEqual({ ...details, error_description: refusal.error_description }, JSON.parse(JSON.stringify(refusal)));
+}
+
+test('create refusal points to BUG lookup and preserves details', async () => {
+  const f = fixture();
+  const refusal = createRefusal({ BUG: bug }, { type: 'BUG', description: null, fields: {} });
+  f.respond['POST issues'] = () => Response.json(refusal, { status: 422 });
+  checkRefusal(await f.call('full', 'issues_create', { projectId: 'p1', title: 'Broken', type: 'BUG' }), refusal);
+});
+
+test('update refusal uses issue_type even without type in the patch', async () => {
+  const f = fixture();
+  const description = templates.STANDARD_TEMPLATES.STORY.sections.map(section => `## ${section.title}\n\nDetails.`).join('\n\n');
+  const before = { type: 'STORY', description, fields: { storyPoints: 3 } };
+  const refusal = updateRefusal(templates.STANDARD_TEMPLATES, before, { ...before, fields: { storyPoints: null } });
+  f.respond['PATCH issues/[issueIdOrKey]'] = () => Response.json(refusal, { status: 422 });
+  checkRefusal(await f.call('full', 'issues_update', { issueIdOrKey: 'CLB-1', storyPoints: null }), refusal);
+});
+
+test('unrelated errors pass through unchanged', async () => {
+  const f = fixture();
+  const body = '{ "error": "invalid_field", "error_description": "Unknown label" }';
+  f.respond['POST issues'] = () => new Response(body, { status: 422 });
+  const result = await f.call('full', 'issues_create', { projectId: 'p1', title: 'Broken' });
+  assert.equal(result.isError, true);
+  assert.equal(result.text, body);
+});
+
 test('MCP issue tools set, clear and filter by milestone ID', async () => {
   const f = fixture();
   const milestoneId = 'cfixturemilestone';
@@ -233,14 +335,14 @@ test('seat_request advertises and forwards the new request kinds with the caller
 test('every tool forwards to its own route and method', async () => {
   const f = fixture();
   const args = { projects_statuses: { projectId: 'p1' }, issues_get: { issueIdOrKey: 'CLB-1' }, issues_create: { title: 't', projectId: 'p1' },
-    issues_update: { issueIdOrKey: 'CLB-1', title: 't' }, comments_list: { issueIdOrKey: 'CLB-1' }, comments_add: { issueIdOrKey: 'CLB-1', content: 'c' },
+    issue_templates_get: { type: 'TASK' }, issues_update: { issueIdOrKey: 'CLB-1', title: 't' }, comments_list: { issueIdOrKey: 'CLB-1' }, comments_add: { issueIdOrKey: 'CLB-1', content: 'c' },
     relations_add: { issueIdOrKey: 'CLB-1', targetIssueId: 'CLB-2', relationType: 'BLOCKS' }, worklogs_add: { issueIdOrKey: 'CLB-1', timeSpent: 30 },
     folders_get: { id: 'folder1' }, files_get: { id: 'file1' }, folders_list: { projectId: 'p1' },
     notes_get: { id: 'n1' }, notes_create: { title: 't', content: 'c' }, notes_update: { id: 'n1', title: 't' }, search: { query: 'login' },
     docs_search: { query: 'seat' }, docs_get: { slug: 'agents/seats' }, run_context: { issueIdOrKey: 'CLB-1' },
     seat_request: { fromIssue: 'CLB-1', role: 'review', title: 'Review', body: 'Review the change.' } };
   const expected = { whoami: 'GET user/me', workspaces_list: 'GET user/workspaces', projects_list: 'GET projects', projects_statuses: 'GET projects/[projectId]/statuses',
-    labels_list: 'GET labels', issues_list: 'GET issues', issues_get: 'GET issues/[issueIdOrKey]', issues_create: 'POST issues', issues_update: 'PATCH issues/[issueIdOrKey]',
+    issue_templates_get: 'GET issue-templates/[type]', labels_list: 'GET labels', issues_list: 'GET issues', issues_get: 'GET issues/[issueIdOrKey]', issues_create: 'POST issues', issues_update: 'PATCH issues/[issueIdOrKey]',
     comments_list: 'GET issues/[issueIdOrKey]/comments', comments_add: 'POST issues/[issueIdOrKey]/comments', relations_add: 'POST issues/[issueIdOrKey]/relations',
     worklogs_add: 'POST issues/[issueIdOrKey]/work-logs', notes_list: 'GET context', notes_get: 'GET context/[id]', notes_create: 'POST context', notes_update: 'PUT context/[id]',
     folders_list: 'GET context/folders', folders_get: 'GET context/folders/[id]', files_get: 'GET context/files/[id]',
