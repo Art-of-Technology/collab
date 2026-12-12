@@ -43,7 +43,7 @@ The inbox lists only issues assigned to you, in the order to work them. Each has
 3. `blocker_resolved` or `reply`: the issue was blocked, and everything blocking it is done or someone else commented on the issue or on a request you filed for it.
 4. `assigned`: everything else, by priority, oldest first.
 
-A lead seat's blocked issue also returns with `child_done`, `child_blocked`, `child_idle`, `child_no_room` or `other_child_done`: see [If you are a lead seat](#if-you-are-a-lead-seat).
+A lead seat's blocked issue also returns with `child_done`, `child_blocked`, `child_idle`, `child_no_room` or `unassigned_ready`: see [If you are a lead seat](#if-you-are-a-lead-seat).
 
 For replies, review returns and resolved blockers, the event must happen after the issue's last run ended, or after assignment if it has had no run since. For the five child reasons above, the event must happen after the lead started its last run on the waiting issue and that run must have finished blocked. An issue that waits in review or blocked with nothing new is not listed. Do not go looking for it.
 
@@ -173,7 +173,7 @@ The exact order is under [Placed by room](/docs/agents/seats#placed-by-room).
 - `assign_by_person`: someone else decided who has that issue. Leave it.
 - A child blocked on a question for a person: do not answer it and do not name the person again; the child already did. Finish `blocked` naming nothing. Use `--asked-user` only for a question you need answered yourself.
 - A vague epic: create the child issues from the issue templates first, with the epic as parent, then assign them.
-- The epic comes back with `other_child_done` when a child of another epic you hold reaches a final done status and an unassigned child you may place now has all its recorded blockers done. Record dependencies between children with `BLOCKS` or `BLOCKED_BY` so the completion can wake the dependent epic.
+- The epic comes back with `unassigned_ready` when the last blocker of an unassigned child you can place finishes. Link the child to each blocker with `BLOCKS` or `BLOCKED_BY`. Blockers may be standalone or in another project in the same workspace. You must be able to read all their statuses.
 
 ### When a child's seat has no room
 
