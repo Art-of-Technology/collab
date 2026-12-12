@@ -40,6 +40,8 @@ Pass the runner ID from the token check in `src/lib/apps/auth-middleware.ts` to 
 
 ### Room (CLB-1396)
 
+The room helpers and `tests/agents/room.test.cjs` stay in `agent-seats`. CLB-1396 covers both alongside the runner changes. The lead assigns it only while no other open issue holds `agent-seats`.
+
 Store each report in `AgentSeatRoom`. Keep the seat's own `room` fields at the best recent value from Q5 so existing readers, including Home and assigner notifications, keep working. In `src/lib/agent-seats.ts`, open the no-room spell (`markNoRoom` / `saysNoRoom`) only when no eligible runner has room.
 
 ### Agents pages and docs (CLB-1398)
@@ -62,7 +64,9 @@ Connect a company runner using `POST /api/workspaces/[workspaceId]/agent-runners
 
 ### `agent-runs` to `issue-run-view` and to stech's runner
 
-Checkout accepts an optional `account` (text, at most 64 characters). A refused second run answers `409 seat_running`. `openRun` and `getRun` add `runner: { id, name, kind } | null` and `account`. See `tests/agents/runs-lease.test.cjs`.
+Checkout keeps the free-text `runner` input from older runners and stores it in `AgentRun.runner`. It also accepts an optional `account` (text, at most 64 characters). A refused second run answers `409 seat_running`.
+
+The read responses from `openRun` and `getRun` add `runner: { id, name, kind } | null` and `account`. The response builds `runner` from the token-linked `runnerId` and returns null when there is no link. Neither read exposes the stored free-text field. See `tests/agents/runs-lease.test.cjs`.
 
 ### Pairing
 
