@@ -83,9 +83,19 @@ Reads. Scope: `issues:read`.
 | --- | --- | --- |
 | `issueIdOrKey` | string | required · An issue ID or key, for example CLB-123 · minimum length: 1 · maximum length: 128 |
 
+## issue_templates_get
+
+Read the workspace template for one issue type. Returns type, version (number), standard and enforced (booleans), sections (each with a title and guidance string and a required boolean), requiredFields (an array of issue field names) and body (Markdown).
+
+Reads. Scope: `issues:read`.
+
+| Argument | Type | Details |
+| --- | --- | --- |
+| `type` | string | required · values: BUG, STORY, EPIC, MILESTONE, TASK |
+
 ## issues_create
 
-Create an issue. The token's identity is recorded as its creator.
+Create an issue. With issues:read, first use issue_templates_get for the same type and workspace to check required sections and fields. Otherwise, use the template returned on refusal. Subtasks are free-form. The token's identity is recorded as its creator.
 
 Writes. Scope: `issues:write`.
 
