@@ -39,8 +39,8 @@ test('seat setup: one command gives an existing project its seats and switches i
   const deps = { zod, '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-seats': seats, '@/lib/issue-assignee': assignee,
     '@/lib/agent-tokens': tokens, '@/lib/agent-runners': runners, 'next/server': { NextResponse: Response }, '@/lib/apps/auth-middleware': {},
     // Only the workspace's owner, `person` and the Admin may manage its agents here.
-    '@/lib/permissions': { Permission: { MANAGE_AGENTS: 'MANAGE_AGENTS' },
-      checkUserPermission: async userId => ({ hasPermission: [owner, person, admin].includes(userId) }) } };
+    '@/lib/permissions': { Permission: { MANAGE_AGENTS: 'MANAGE_AGENTS', MANAGE_WORKSPACE_PERMISSIONS: 'MANAGE_WORKSPACE_PERMISSIONS' },
+      checkUserPermission: async (userId, _workspace, permission) => ({ hasPermission: permission === 'MANAGE_WORKSPACE_PERMISSIONS' ? userId === owner : [owner, person, admin].includes(userId) }) } };
   deps['@/lib/agent-runs'] = load('src/lib/agent-runs.ts', deps, { Date });
   deps['@/lib/agent-mode'] = load('src/lib/agent-mode.ts', deps, { Date });
   const setup = load('src/lib/agent-seat-setup.ts', deps, { Date });
@@ -131,6 +131,12 @@ test('seat setup: one command gives an existing project its seats and switches i
     assert.equal(moved.assignee.name, developer.name);
   });
 
+  await t.test('a batch validates every project and role before creating any seats', async () => {
+    await assert.rejects(apply(asPerson(owner), 'EL', { projects: ['NO'], roles: ['lead'] }), e => e.code === 'setup_blocked');
+    await assert.rejects(apply(asPerson(owner), 'EL', { roles: ['lead', 'missing-role'] }), /missing-role/);
+    assert.deepEqual(await seatRows(E), []);
+  });
+
   await t.test('the runner fetches each seat, and the reply then says which it has', async () => {
     const fetched = plain(await runners.fetchSeats(credential, []));
     assert.deepEqual(fetched.seats.map(seat => seat.name).sort(), ['Seatlense Developer', 'Seatlense Release', 'Seatlense Reviewer', 'Seatlense Security']);
@@ -174,4 +180,20 @@ test('seat setup: one command gives an existing project its seats and switches i
       [['developer', 'Elsewhere Developer', true], ['release', 'Local release', false], ['reviewer', 'Elsewhere Reviewer', true], ['security', 'Elsewhere Security', true]]);
     assert.equal(done.seats.length, 3, 'the seat run by hand is not one the runner fetches');
   });
+  await t.test('requested catalogue roles create project leads and one shared Planner on repeat setup', async () => {
+    const input = { projects: ['EL'], roles: ['lead', 'planner'] };
+    await assert.rejects(apply(asPerson(person), 'SE', input), e => e.code === 'workspace_scope_forbidden' && e.status === 403);
+    const seen = plain(await setup.seatSetupState(asPerson(owner), 'SE', input));
+    assert.equal(seen.projects.length, 2);
+    assert.ok(seen.projects[0].catalogue.some(row => row.role === 'architect'));
+    assert.equal(seen.projects[0].seats.find(row => row.role === 'planner').scope, 'workspace');
+    const done = await apply(asPerson(owner), 'SE', input);
+    assert.deepEqual(done.projects.map(project => project.created.length), [2, 1]);
+    assert.equal(await prisma.agentSeat.count({ where: { projectId: null, role: 'planner' } }), 1);
+    const fetched = plain(await runners.fetchSeats(credential, [])).seats.find(seat => seat.role === 'planner');
+    assert.ok(fetched?.token);
+    assert.equal(fetched.project, null);
+    assert.deepEqual((await apply(asPerson(owner), 'SE', input)).projects.map(project => project.created.length), [0, 0]);
+  });
+
 });

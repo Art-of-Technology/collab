@@ -284,11 +284,9 @@ export async function fetchSeats(credential: string, have: string[],
   if (!runner.lastSeenAt || runner.lastSeenAt.getTime() < now.getTime() - 60_000) await prisma.agentRunner.updateMany({ where: { id: runner.id }, data: { lastSeenAt: now } });
 
   // The seats that are this runner's to run. A figure is stored under the same conditions, stated again on the seat's row.
-  const mine = { workspaceId, ownerId, byRunner: true, retiredAt: null, project: { OR: [{ isArchived: null }, { isArchived: false }] } };
-  // The filter on the project already leaves out a seat without one: no runner runs such a seat until CLB-615.
-  const seats = (await prisma.agentSeat.findMany({ where: mine, orderBy: { createdAt: 'asc' },
-    select: { id: true, userId: true, name: true, role: true, project: { select: { id: true, name: true, issuePrefix: true } } } }))
-    .flatMap(({ project, ...seat }) => project ? [{ ...seat, project }] : []);
+  const mine = { workspaceId, ownerId, byRunner: true, retiredAt: null, OR: [{ projectId: null }, { project: { OR: [{ isArchived: null }, { isArchived: false }] } }] };
+  const seats = await prisma.agentSeat.findMany({ where: mine, orderBy: { createdAt: 'asc' },
+    select: { id: true, userId: true, name: true, role: true, project: { select: { id: true, name: true, issuePrefix: true } } } });
   const notStored: string[] = [], runsNotStored: string[] = [];
   // The runner and its person are asked again on their rows, as for a token: a runner removed or replaced, or a
   // person switched off, since this ask began stores nothing.
@@ -341,10 +339,10 @@ export async function fetchSeats(credential: string, have: string[],
           await tx.$queryRaw`SELECT "id" FROM "WorkspaceMember" WHERE "userId" = ${ownerId} AND "workspaceId" = ${workspaceId} FOR SHARE`;
           if (!await tx.workspace.findFirst({ where: inWorkspace(workspaceId, ownerId), select: { id: true } })) throw refused();
           await tx.$queryRaw`SELECT "id" FROM "AgentSeat" WHERE "id" = ${seat.id} FOR SHARE`;
-          if (!await tx.agentSeat.count({ where: { id: seat.id, userId: account.id, workspaceId, ownerId, projectId: seat.project.id, name: seat.name, role: seat.role, byRunner: true, retiredAt: null } })) throw new HandoffError('seat_changed', 'The seat changed while its token was made');
+          if (!await tx.agentSeat.count({ where: { id: seat.id, userId: account.id, workspaceId, ownerId, projectId: seat.project?.id ?? null, name: seat.name, role: seat.role, byRunner: true, retiredAt: null } })) throw new HandoffError('seat_changed', 'The seat changed while its token was made');
           // The project's row, held like the seat's: archiving it revokes what a runner fetched, so a token made
           // while it is being archived would be the one token left behind. The archive waits for this one and revokes it.
-          if (!(await tx.$queryRaw<unknown[]>`SELECT 1 FROM "Project" WHERE "id" = ${seat.project.id} AND "isArchived" IS NOT TRUE FOR SHARE`).length) {
+          if (seat.project && !(await tx.$queryRaw<unknown[]>`SELECT 1 FROM "Project" WHERE "id" = ${seat.project.id} AND "isArchived" IS NOT TRUE FOR SHARE`).length) {
             throw new HandoffError('seat_changed', "The seat's project was archived while its token was made");
           }
           // The token the runner says it holds keeps working beside the new one, so a renewal never takes away the

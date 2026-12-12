@@ -2,6 +2,8 @@ interface RoleEntry {
   id: string;
   name: string;
   platformPrompt: string;
+  setupDefault?: boolean;
+  setupScope?: 'workspace';
   takesOrdinaryIssues: boolean;
   requests: readonly { readonly id: string; readonly label?: string }[];
   repository: 'yes' | 'read-only' | 'none';
@@ -78,17 +80,17 @@ export function layerText(layer: InstructionLayer, text: string) {
 }
 
 export const ROLE_ENTRIES = [
-  { id: 'developer', name: 'Developer', platformPrompt: branchWork, takesOrdinaryIssues: true,
+  { id: 'developer', setupDefault: true, name: 'Developer', platformPrompt: branchWork, takesOrdinaryIssues: true,
     requests: [{ id: 'developer' }], repository: 'yes', maxPerProject: null },
-  { id: 'reviewer', name: 'Reviewer', platformPrompt: branchWork, takesOrdinaryIssues: false,
+  { id: 'reviewer', setupDefault: true, name: 'Reviewer', platformPrompt: branchWork, takesOrdinaryIssues: false,
     requests: [{ id: 'review', label: 'Review request' }], repository: 'yes', maxPerProject: null },
-  { id: 'release', name: 'Release', platformPrompt: branchWork, takesOrdinaryIssues: false,
+  { id: 'release', setupDefault: true, name: 'Release', platformPrompt: branchWork, takesOrdinaryIssues: false,
     requests: [{ id: 'release', label: 'Release request' }], repository: 'yes', maxPerProject: 1 },
-  { id: 'security', name: 'Security', platformPrompt: securityWork, takesOrdinaryIssues: false,
+  { id: 'security', setupDefault: true, name: 'Security', platformPrompt: securityWork, takesOrdinaryIssues: false,
     requests: [{ id: 'security' }], repository: 'read-only', maxPerProject: null },
   { id: 'lead', name: 'Lead', platformPrompt: leadWork, takesOrdinaryIssues: true,
     requests: [], repository: 'none', maxPerProject: 1 },
-  { id: 'planner', name: 'Planner', platformPrompt: plannerWork, takesOrdinaryIssues: true,
+  { id: 'planner', setupScope: 'workspace', name: 'Planner', platformPrompt: plannerWork, takesOrdinaryIssues: true,
     requests: [], repository: 'read-only', maxPerProject: null },
   { id: 'docs', name: 'Documentation Manager', platformPrompt: documentationWork, takesOrdinaryIssues: false,
     requests: [{ id: 'docs', label: 'Docs request' }], repository: 'yes', maxPerProject: null },

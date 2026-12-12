@@ -2374,7 +2374,13 @@ test('seat setup reads the preview, creates nothing without --yes, and never pri
   assert.deepEqual(f.calls.at(-1), { ...f.calls.at(-1), method: 'POST', url, body: JSON.stringify({ carryOver: ['SE-1'] }) });
   // It names one project, as an ID or an issue prefix, and takes no --project.
   assert.equal((await f.run(['seat', 'setup', '--workspace', 'workspace-one', '--yes'])).error.error, 'invalid_identifier');
-  assert.equal((await f.run(['seat', 'setup', 'SE', 'EL', '--workspace', 'workspace-one'])).error.error, 'invalid_identifier');
+  const batch = await f.run(['seat', 'setup', 'SE', 'EL', '--workspace', 'workspace-one', '--roles', '["lead"]', '--yes']);
+  assert.equal(batch.code, 0, batch.stderr);
+  const [read, write] = f.calls.slice(-2);
+  const selection = new URL(read.url, 'http://test').searchParams;
+  assert.deepEqual(selection.getAll('project'), ['EL']);
+  assert.deepEqual(selection.getAll('role'), ['lead']);
+  assert.deepEqual(JSON.parse(write.body), { projects: ['EL'], roles: ['lead'] });
   assert.equal((await f.run(['seat', 'setup', 'SE', '--project', 'other'])).error.error, 'unknown_flag');
 });
 

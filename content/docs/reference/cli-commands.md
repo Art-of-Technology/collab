@@ -535,13 +535,14 @@ Writes.
 collab seat setup ID
 ```
 
-collab seat setup PROJECT [--yes]. Gives an existing project the four seats a run needs (developer, reviewer, release, security), each run by your runner, and switches the project to seats. PROJECT is its ID or issue prefix. Without --yes, and with --dry-run, it only prints the preview: which seats are missing and the names they would get ("<Project> <Role>"), the claims of the last seven days that would go to the developer seat, and what stops it. A seat of a role that exists is left alone, whoever made it. --carry-over takes a JSON array of issue keys to carry over instead of all of them. No token is printed: the runner fetches them on its next ask. A person only.
+collab seat setup PROJECT [PROJECT ...] [--roles JSON] [--yes]. Preview all catalogue roles, existing seats and proposed creations for each project ID or prefix. --roles takes a JSON array of role IDs. The default is developer, reviewer, release and security. Planner is shared across the workspace. All projects must pass preview before setup applies. --yes creates missing seats for the runner and switches projects to seats. --dry-run previews even with --yes. --carry-over selects issue keys to carry to a developer seat. Only a person can apply and no token is printed.
 
 ID is the resource ID.
 
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--carry-over` | array |  |
+| `--roles` | array |  |
 
 ### `collab seat run`
 
