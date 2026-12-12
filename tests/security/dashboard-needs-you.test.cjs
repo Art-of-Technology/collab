@@ -541,6 +541,23 @@ test('isolate the asking run', async () => {
   assert.doesNotMatch(JSON.stringify(items), /Earlier question|After the finish|Private question/);
 });
 
+test('progress comments stay together without becoming the oldest question', async () => {
+  const run = await waiting('progress', { days: -4 });
+  await seatComment('progress', 'Checking the build.', { createdAt: run.startedAt });
+  await seatComment('progress', 'Build passed.', { createdAt: run.endedAt });
+  const waitingOnly = await read();
+  assert.deepEqual(waitingOnly.items[0].runComments, ['Checking the build.', 'Build passed.']);
+  assert.equal(waitingOnly.items[0].ask, 'none');
+  assert.equal(waitingOnly.oldestQuestion, null);
+
+  await waiting('decision');
+  await seatComment('decision', 'Proceed? Reply `yes`.', { createdAt: date(-2.3) });
+  await seatComment('decision', 'Checks finished.');
+  const { items, oldestQuestion } = await read();
+  assert.deepEqual(items.map(row => [row.issue.id, row.ask]), [['decision', 'issue'], ['progress', 'none']]);
+  assert.equal(oldestQuestion.since, date(-2).toISOString());
+});
+
 test('preserve declaration and answer rules', async () => {
   await waiting('declared', { ask: { kind: 'decision', questions: [migration] } });
   await waiting('comments');
