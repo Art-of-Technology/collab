@@ -564,6 +564,7 @@ curl -X POST -H "Authorization: Bearer $RUNNER_CREDENTIAL" -H "Content-Type: app
 
 | Field | Meaning |
 | --- | --- |
+| `project` | The project ID, name and issue prefix for a project seat. A workspace seat has `project: null` and its checkout identifies the issue’s project. |
 | `tokenId`, `expiresAt` | The token to use for the seat: the newest one you said you hold, or the new one. |
 | `token` | Present only when the token is new. It is sent once and never again. |
 | `problem` | Present when no token could be made this time, beside whatever token you already hold. Ask again later. `paused` means the seat's agent is switched off or removed: asking never switches it on again, a person does. |

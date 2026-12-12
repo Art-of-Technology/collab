@@ -2350,6 +2350,18 @@ test('run finish sends the declaration in --ask-file as ask, as it is, and sends
   assert.equal(f.calls.length, before);
 });
 
+test('seat setup names the unknown role from the selection and sends no apply', async t => {
+  const f = await fixture(t, (_req, res) => {
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'invalid_role', roleIndex: 1, error_description: 'untrusted text' }));
+  });
+  const result = await f.run(['seat', 'setup', 'SE', '--roles', '["lead","missing-role"]', '--workspace', 'workspace-one', '--yes']);
+  assert.equal(result.error.error, 'invalid_role');
+  assert.match(result.error.message, /missing-role/);
+  assert.doesNotMatch(result.stderr, /untrusted text/);
+  assert.deepEqual(f.calls.map(call => call.method), ['GET']);
+});
+
 test('seat setup reads the preview, creates nothing without --yes, and never prints a token', async t => {
   const preview = { project: { id: 'project-one', name: 'Seatlense', issuePrefix: 'SE', mode: 'handoffs' },
     seats: [{ role: 'developer', name: 'Seatlense Developer', exists: false }], missing: ['developer'],
@@ -2374,7 +2386,13 @@ test('seat setup reads the preview, creates nothing without --yes, and never pri
   assert.deepEqual(f.calls.at(-1), { ...f.calls.at(-1), method: 'POST', url, body: JSON.stringify({ carryOver: ['SE-1'] }) });
   // It names one project, as an ID or an issue prefix, and takes no --project.
   assert.equal((await f.run(['seat', 'setup', '--workspace', 'workspace-one', '--yes'])).error.error, 'invalid_identifier');
-  assert.equal((await f.run(['seat', 'setup', 'SE', 'EL', '--workspace', 'workspace-one'])).error.error, 'invalid_identifier');
+  const batch = await f.run(['seat', 'setup', 'SE', 'EL', '--workspace', 'workspace-one', '--roles', '["lead"]', '--yes']);
+  assert.equal(batch.code, 0, batch.stderr);
+  const [read, write] = f.calls.slice(-2);
+  const selection = new URL(read.url, 'http://test').searchParams;
+  assert.deepEqual(selection.getAll('project'), ['EL']);
+  assert.deepEqual(selection.getAll('role'), ['lead']);
+  assert.deepEqual(JSON.parse(write.body), { projects: ['EL'], roles: ['lead'] });
   assert.equal((await f.run(['seat', 'setup', 'SE', '--project', 'other'])).error.error, 'unknown_flag');
 });
 

@@ -17,6 +17,8 @@ Setting the machine up — its image, enrolling it, signing your coding agent in
 
 ## Steps
 
+With CLI 0.17.4, preview several projects together with `collab seat setup MCN SEAT DF --roles '["lead","changelog"]'`. Add `--yes` to create those roles after every project passes preview. Without `--roles`, setup selects developer, reviewer, release and security. The preview lists every catalogue role. Selecting `planner` creates one seat shared by all projects and requires permission to manage workspace permissions.
+
 1. Install [Collab CLI](/docs/cli) 0.13.0 or newer on that machine and sign in as yourself: `collab auth login --url https://collab.example.com`. The setup command needs a person's login, and that person needs the **Manage agent seats and tokens** permission: an agent token or a seat token is refused with `person_required`, a member without that permission with `forbidden`. Ask a workspace Owner to grant it to your role.
 2. Start the pairing on the same machine. The runner shows a code such as `K7QF-M2XD`.
 3. In the left menu, open **Agents**, then the **Runners** tab. Type the code and choose **Connect**. Only type a code your own runner shows you: see [Connect a runner](/docs/agents/admit-a-runner).

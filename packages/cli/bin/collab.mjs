@@ -195,7 +195,10 @@ async function main() {
   if (!spec) throw new CliError('unknown_command', 'Unknown command. Run collab --help.');
   const args = words.slice(name.split(' ').length);
   const parameters = [...spec.path.matchAll(/:(\w+)/g)].map(m => m[1]);
-  if (args.length !== parameters.length || args.some(a => !/^[a-zA-Z0-9_-]+$/.test(a))) throw new CliError('invalid_identifier', `Expected ${parameters.length} ID/key argument(s); only letters, digits, underscores and hyphens allowed.`);
+  const wrongCount = spec.setupPreview ? args.length < 1 || args.length > 50 : args.length !== parameters.length;
+  if (wrongCount || args.some(a => !/^[a-zA-Z0-9_-]+$/.test(a))) {
+    throw new CliError('invalid_identifier', `Expected ${spec.setupPreview ? '1 to 50' : parameters.length} ID/key argument(s); only letters, digits, underscores and hyphens allowed.`);
+  }
   const textFiles = ['content', 'description', 'body', 'note', 'ask'].filter(key => Object.hasOwn(spec.fields, key));
   // --project is declared only by a command that reads a project; elsewhere it used to be dropped without a word.
   allowed(options, [...globals.filter(key => key !== 'project' || spec.query.projectId || spec.defaultProject), ...Object.keys(spec.fields).map(flagName), ...Object.keys(spec.query).map(flagName), ...(spec.wait ? ['wait-seconds'] : []), ...Object.keys(spec.localOptions || {}).map(flagName), ...(Object.keys(spec.fields).length && name !== 'issues attach' ? ['input'] : []), ...textFiles.map(key => `${key}-file`), ...(spec.method === 'DELETE' || spec.setupPreview ? ['yes'] : []), ...(spec.seatRun ? [] : ['dry-run']), ...(spec.pagination ? ['all'] : [])]);
@@ -309,6 +312,13 @@ async function main() {
   }
   if (spec.action) body.action = spec.action;
   if (spec.event) body.event = spec.event;
+  if (spec.setupPreview) {
+    if (args.length > 1) body.projects = args.slice(1);
+    for (const project of body.projects ?? []) query.append('project', project);
+    if ('roles' in body && !body.roles?.length) throw new CliError('invalid_input', 'Choose at least one role.');
+    for (const role of body.roles ?? []) query.append('role', role);
+    if (body.carryOver !== undefined) query.set('carryOver', JSON.stringify(body.carryOver));
+  }
   const payload = Object.keys(spec.fields).length ? body : undefined;
   const apiPath = () => `/api/apps/auth/${endpoint}${query.size ? `?${query}` : ''}`;
   if (spec.watch) {
@@ -379,6 +389,7 @@ async function main() {
     // The preview is the server's own, read before anything is sent: without --yes it is the whole command.
     const preview = await request(selected.base, apiPath(), { token: selected.token, timeout });
     if (options['dry-run'] || !options.yes) return { dryRun: Boolean(options['dry-run']), applied: false, preview };
+    for (const key of ['project', 'role', 'carryOver']) query.delete(key);
     await new Promise((resolve, reject) => process.stderr.write(JSON.stringify({ setupPreview: preview }) + '\n', error => error ? reject(error) : resolve()));
   }
   // A preview says how much would be sent, never the file itself: a screenshot does not belong in a transcript.
