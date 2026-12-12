@@ -115,6 +115,11 @@ test('runs: checkout, the lease, lost runs and who may clear them', async t => {
   const lapse = id => raw.agentRun.update({ where: { id }, data: { leaseUntil: ago(1) } });
   const activities = (target, action) => raw.issueActivity.findMany({ where: { itemId: target.id, action } });
 
+  // A refusal can leave the seat busy. Give each case a free seat.
+  t.afterEach(async () => {
+    await raw.agentRun.updateMany({ where: { endedAt: null, state: { in: ['running', 'waiting'] } }, data: { state: 'stopped', endedAt: new Date() } });
+  });
+
   await t.test('rule 4: two checkouts at the same moment give one run and one already_running, and the issue starts', async () => {
     const target = await issue(devA);
     const replies = await Promise.all([checkout(devA.token, target, 'g1'), checkout(devA.token, target, 'g2')]);

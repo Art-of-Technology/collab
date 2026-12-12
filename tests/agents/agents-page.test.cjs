@@ -128,14 +128,17 @@ test('the Agents page reads the seats a person may see, what each works on and w
   await t.test('looking marks no run lost and gives no sign of life; a lapsed lease is shown as lost', async () => {
     await raw.agentSeat.update({ where: { id: dev.id }, data: { lastSeenAt: null } });
     await raw.agentRun.update({ where: { id: open.id }, data: { leaseUntil: ago(5) } });
-    // The seat's runner went on to the next issue: the lost run stays open beside the new one, and both are shown.
-    const next = await run(await issue(dev.userId), { state: 'running', leaseUntil: ago(-1), startedAt: ago(2) });
     const view = await page.readSeats(member, 'team');
-    assert.deepEqual(view.seats[0].working.map(row => [row.id, row.lost]), [[next.id, false], [open.id, true]]);
+    assert.deepEqual(view.seats[0].working.map(row => [row.id, row.lost]), [[open.id, true]]);
     assert.equal(view.seats[0].waiting.length, 2);
     assert.equal((await raw.agentSeat.findUnique({ where: { id: dev.id } })).lastSeenAt, null);
     assert.equal((await raw.agentRun.findUnique({ where: { id: open.id } })).state, 'running');
     assert.equal(await raw.issueActivity.count({ where: { action: 'AGENT_RUN_LOST' } }), 0);
+    // The seat's runner went on to the next issue: the lost run stays open beside the new one, and both are shown.
+    await raw.agentRun.update({ where: { id: open.id }, data: { state: 'lost' } });
+    const next = await run(await issue(dev.userId), { state: 'running', leaseUntil: ago(-1), startedAt: ago(2) });
+    const updated = await page.readSeats(member, 'team');
+    assert.deepEqual(updated.seats[0].working.map(row => [row.id, row.lost]), [[next.id, false], [open.id, true]]);
   });
 
   await t.test('the number in the menu is the sum of what waits, for who may see it', async () => {

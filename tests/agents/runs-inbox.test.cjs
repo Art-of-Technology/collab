@@ -122,17 +122,18 @@ test('seat inbox: only what was assigned, in a fixed order, each with its reason
 
   await t.test('an issue with an open run is never offered; once a lost run is confirmed stopped it comes first, to resume', async () => {
     const todo = await issue(devA, { priority: 'urgent' });
-    for (const state of ['running', 'waiting', 'lost']) {
-      const busy = await issue(devA);
-      const open = await run(busy, devA, { state, ended: null });
+    const busy = await issue(devA);
+    const open = await run(busy, devA, { state: 'running', ended: null });
+    assert.equal(await offered(devA.token, busy), undefined, 'running');
+    for (const state of ['waiting', 'lost']) {
+      await raw.agentRun.update({ where: { id: open.id }, data: { state } });
       assert.equal(await offered(devA.token, busy), undefined, state);
-      if (state !== 'lost') continue;
-      const endedAt = ago(1);
-      await raw.agentRun.update({ where: { id: open.id }, data: { state: 'stopped', endedAt } });
-      const items = await inbox(devA.token);
-      assert.deepEqual(items.map(item => [item.issueId, item.reason]), [[busy.id, 'resume'], [todo.id, 'assigned']]);
-      assert.equal(items[0].lastRunAt, endedAt.toISOString());
     }
+    const endedAt = ago(1);
+    await raw.agentRun.update({ where: { id: open.id }, data: { state: 'stopped', endedAt } });
+    const items = await inbox(devA.token);
+    assert.deepEqual(items.map(item => [item.issueId, item.reason]), [[busy.id, 'resume'], [todo.id, 'assigned']]);
+    assert.equal(items[0].lastRunAt, endedAt.toISOString());
     await clear();
   });
 

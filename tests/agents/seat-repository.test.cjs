@@ -102,6 +102,7 @@ test('where a seat\'s repository comes from: the project, the seat\'s own pick, 
     const checkout = await runs.POST(new Request('https://collab.test/api', { method: 'POST', headers,
       body: JSON.stringify({ issue: made.issueKey, generation: 'g1', runner: 'test' }) }), { params: Promise.resolve({}) });
     const context = await contextRoute.GET(new Request('https://collab.test/api', { headers }), { params: Promise.resolve({ issueIdOrKey: made.issueKey }) });
+    if (checkout.ok) await raw.agentRun.updateMany({ where: { issueId: made.id }, data: { state: 'stopped', endedAt: new Date() } });
     return { status: checkout.status, checkout: await checkout.json(), context: await context.json() };
   };
   /** The repository both answers name, which must be one answer. */
