@@ -10,7 +10,7 @@ import { getCurrentUser } from '@/lib/session';
 import { checkUserPermission, Permission, WorkspaceRole } from '@/lib/permissions';
 import { postWorkspaceAccessWhere } from '@/lib/post-access';
 import { generateWorkspaceSlug } from '@/lib/utils';
-import { checkMemberStatusChange, lockWorkspaceMembers } from '@/lib/workspace-membership';
+import { checkMemberStatusChange, lockWorkspaceMembers, memberTransaction } from '@/lib/workspace-membership';
 import { getWorkspaceAuthority, levelOfRole, may, mayActOn, rolesMayGrant } from '@/lib/workspace-authority';
 
 async function resolveWorkspaceReadId(slugOrId: string) {
@@ -453,8 +453,8 @@ export async function removeWorkspaceMember(data: {
     throw new Error('User not found');
   }
   
-  return prisma.$transaction(async tx => {
-    await lockWorkspaceMembers(tx, workspaceId, currentUser.id, { userId });
+  return memberTransaction(async tx => {
+    const { actor, requireLocked } = await lockWorkspaceMembers(tx, workspaceId, currentUser.id, { userId });
     // Get the workspace
     const workspace = await tx.workspace.findUnique({
       where: {
@@ -471,7 +471,6 @@ export async function removeWorkspaceMember(data: {
     if (leaving && workspace.ownerId === userId) {
       throw new Error('The primary owner cannot leave the workspace');
     }
-    const actor = leaving ? null : await getWorkspaceAuthority(currentUser.id, workspaceId, tx);
     if (!leaving && !may(actor, 'members.manage')) {
       throw new Error('Only Owners and Admins can remove other members');
     }
@@ -491,6 +490,7 @@ export async function removeWorkspaceMember(data: {
     }
 
     // An account with no email is an agent token's service account: the Agent tokens page has its own rules for those.
+    requireLocked(userId);
     if (!leaving && !member.user.email) {
       throw new Error('Agents are managed on the Agent tokens page');
     }
@@ -843,7 +843,7 @@ export async function updateWorkspaceMemberStatus(data: {
     throw new Error('User not found');
   }
   
-  return prisma.$transaction(async tx => {
+  return memberTransaction(async tx => {
     const refusal = await checkMemberStatusChange(tx, workspaceId, currentUser.id, memberId);
     if (refusal) throw new Error(refusal.error);
 

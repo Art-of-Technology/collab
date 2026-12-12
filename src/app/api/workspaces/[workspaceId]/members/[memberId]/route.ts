@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { prisma } from '@/lib/prisma';
 import { getCurrentUser } from "@/lib/session";
 import { resolveWorkspaceSlug } from '@/lib/slug-resolvers';
-import { checkMemberStatusChange } from '@/lib/workspace-membership';
+import { checkMemberStatusChange, memberTransaction } from '@/lib/workspace-membership';
 
 // PATCH /api/workspaces/[workspaceId]/members/[memberId] - Update member status
 export async function PATCH(
@@ -31,7 +30,7 @@ export async function PATCH(
       return NextResponse.json({ error: "Workspace not found" }, { status: 404 });
     }
 
-    return await prisma.$transaction(async tx => {
+    return await memberTransaction(async tx => {
       const refusal = await checkMemberStatusChange(tx, workspaceId, user.id, memberId);
       if (refusal) return NextResponse.json({ error: refusal.error }, { status: refusal.status });
 

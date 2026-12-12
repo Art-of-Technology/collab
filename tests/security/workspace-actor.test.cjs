@@ -13,7 +13,7 @@ function fixture(sessionUser = { id: 'alice', email: 'bob@example.test' }) {
   const project = (row, spec) => !row ? null : { ...row, members: row.members.filter(member =>
     !spec.include?.members?.where || matches(member, spec.include.members.where)) };
   const db = {
-    $queryRaw: async () => [],
+    $queryRaw: async (_, workspaceId) => spaces.find(row => row.id === workspaceId)?.members ?? [],
     $transaction: async callback => callback(db),
     issue: { count: async ({ where }) => retainedIssues.filter(issue => matches(issue, where)).length },
     user: { findUnique: async ({ where, select }) => {

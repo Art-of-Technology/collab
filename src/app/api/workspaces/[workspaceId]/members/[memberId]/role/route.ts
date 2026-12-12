@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession } from '@/lib/request-session';
 import { authOptions } from '@/lib/auth-options';
-import { lockWorkspaceMembers } from '@/lib/workspace-membership';
+import { lockWorkspaceMembers, memberTransaction } from '@/lib/workspace-membership';
 import { prisma } from '@/lib/prisma';
 import { Permission, WorkspaceRole, checkUserPermission } from '@/lib/permissions';
 import { ensureRolePermissionsForWorkspaceRole } from '@/lib/role-permission-defaults';
-import { getWorkspaceAuthority, levelOfRole, mayActOn, rolesMayGrant } from '@/lib/workspace-authority';
+import { levelOfRole, mayActOn, rolesMayGrant } from '@/lib/workspace-authority';
 
 // PUT /api/workspaces/[workspaceId]/members/[memberId]/role - Update member role
 export async function PUT(
@@ -51,8 +51,8 @@ export async function PUT(
     }
 
     const actorId = session.user.id;
-    return await prisma.$transaction(async tx => {
-      await lockWorkspaceMembers(tx, workspaceId, actorId, { memberId });
+    return await memberTransaction(async tx => {
+      const { actor, requireLocked } = await lockWorkspaceMembers(tx, workspaceId, actorId, { memberId });
       // Check if user has permission to manage member roles
       const hasPermission = await checkUserPermission(
         actorId,
@@ -93,6 +93,7 @@ export async function PUT(
         );
       }
 
+      requireLocked(member.userId);
       const workspace = await tx.workspace.findUnique({ where: { id: workspaceId }, select: { ownerId: true } });
       if (member.userId === workspace?.ownerId) {
         return NextResponse.json({ error: "The primary owner's role cannot be changed" }, { status: 403 });
@@ -108,7 +109,6 @@ export async function PUT(
       }
 
       // The rank rule. A platform admin, member or not, keeps the answer this route gave before it.
-      const actor = await getWorkspaceAuthority(actorId, workspaceId, tx);
       if (!actor?.platformAdmin) {
         const target = { userId: member.userId, level: levelOfRole(member.role) };
         const holdsChangeRoles = { holdsChangeRoles: true }; // checked above

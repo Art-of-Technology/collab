@@ -160,6 +160,27 @@ test('workspace member writes', async t => {
       assert.equal(await prisma.appAuditLog.count(), 0);
     });
   });
+  await t.test('a replacement membership is locked before the switch writes', async () => {
+    await reset();
+    actorId = 'admin';
+    // Try to take the replacement row from a separate connection just before the write.
+    let unlocked;
+    const observed = prisma.$extends({ query: { workspaceMember: {
+      async update({ args, query }) {
+        unlocked = await prisma.$queryRaw`SELECT id FROM "WorkspaceMember" WHERE id = 'replacement' FOR UPDATE SKIP LOCKED`;
+        return query(args);
+      },
+    } } });
+    const service = load('src/lib/workspace-membership.ts', { ...deps, '@/lib/prisma': { prisma: observed } });
+    const replace = async tx => {
+      await tx.workspaceMember.delete({ where: { id: 'm-sam' } });
+      await tx.workspaceMember.create({ data: { id: 'replacement', workspaceId, userId: 'sam' } });
+    };
+    const result = await pending(replace, () => service.setWorkspaceMembership({ workspaceId, actorId, userId: 'sam', active: false }));
+    assert.equal(result, 'changed');
+    assert.deepEqual(unlocked, []);
+    assert.equal(await prisma.appAuditLog.count(), 1);
+  });
   await t.test('nonshared and missing accounts match', async () => {
     await reset();
     actorId = 'admin';
