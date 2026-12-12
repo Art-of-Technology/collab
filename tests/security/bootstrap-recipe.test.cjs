@@ -81,6 +81,7 @@ test('actual bootstrap CLI emits one guarded schema transaction then ordered nat
     '20261116000100_agent_seats', '20261116000200_app_token_hash', '20261116000300_repair_status_flags', '20261116000400_agent_runners', '20261117000100_context_folders', '20261117000200_agent_default_repository', '20261119000100_seat_room_and_repository', '20261120000100_project_milestones', '20261124000100_agent_role_instructions', '20261124000200_agent_platform_prompts', '20261124000300_workspace_role_normalise', '20261125000100_agent_custom_roles', '20261125000200_manage_agents_permission', '20261125000300_manage_agents_rows',
     '20261125000400_agent_routines', '20261126000100_seat_without_project', '20261126000200_workspace_seat_rule', '20261127000100_issue_notification_settings',
     '20261203000100_owned_seat_notifications',
+    '20261212000100_project_default_status',
   ];
   assert.deepEqual(contract.migrations.slice(-expectedMigrations.length).map(row => row.name), expectedMigrations);
   // The seat rules Prisma cannot model reach a fresh database as the migration's own statements.
@@ -89,6 +90,7 @@ test('actual bootstrap CLI emits one guarded schema transaction then ordered nat
     const statement = seats.split('\n').find(line => line.startsWith(`CREATE UNIQUE INDEX "${name}"`));
     assert.ok(statement?.includes(' WHERE ') && apply.input.includes(statement), `${name} is created at bootstrap`);
   }
+  assert.ok(apply.input.includes('CREATE UNIQUE INDEX "ProjectStatus_one_default" ON "ProjectStatus" ("projectId") WHERE "isDefault";'));
   const workspaceSeats = fs.readFileSync(path.join(root, 'prisma/migrations/20261126000100_seat_without_project/migration.sql'), 'utf8');
   const workspaceDefault = workspaceSeats.split('\n').find(line => line.startsWith('CREATE UNIQUE INDEX "AgentSeat_one_workspace_default"'));
   assert.ok(workspaceDefault?.includes(' WHERE ') && apply.input.includes(workspaceDefault), 'AgentSeat_one_workspace_default is created at bootstrap');
