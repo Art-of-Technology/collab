@@ -9,7 +9,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { withAppAuth, AppAuthContext } from '@/lib/apps/auth-middleware';
 import { tokenIssueReadWhere } from '@/lib/issue-finder';
-import { HandoffError, seatWriteGuard } from '@/lib/agent-seats';
+import { HandoffError, lockSeatWrite, seatWriteGuard } from '@/lib/agent-seats';
+import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 
 const CreateRelationSchema = z.object({
@@ -227,6 +228,15 @@ export const POST = withAppAuth(
       await seatWriteGuard(prisma, context, sourceIssue.projectId);
       await seatWriteGuard(prisma, context, targetIssue.projectId);
       await assertLegacyIssueWriteAllowed(sourceIssue.id, targetIssue.id);
+      // Both ends again, decided with the write on the issues as they are now (CLB-961): an end moved out of the seat's
+      // project since the checks above is refused here. Locked in id order, so two links between the same issues never deadlock.
+      const ends = [sourceIssue.id, targetIssue.id].sort();
+      function linkWrite<T>(write: (tx: Prisma.TransactionClient) => Promise<T>) {
+        return prisma.$transaction(async tx => {
+          for (const id of ends) await lockSeatWrite(tx, context, { issueId: id });
+          return write(tx);
+        });
+      }
 
       // Prevent self-relation
       if (sourceIssue.id === targetIssue.id) {
@@ -255,14 +265,14 @@ export const POST = withAppAuth(
           );
         }
 
-        const relation = await prisma.issueRelation.create({
+        const relation = await linkWrite(tx => tx.issueRelation.create({
           data: {
             sourceIssueId: sourceIssue.id,
             targetIssueId: targetIssue.id,
             relationType: 'PARENT',
             createdBy: context.user.id,
           },
-        });
+        }));
 
         // Log activity
         await prisma.issueActivity.create({
@@ -316,14 +326,14 @@ export const POST = withAppAuth(
         }
 
         // Create PARENT relation from child (target) to parent (source)
-        const relation = await prisma.issueRelation.create({
+        const relation = await linkWrite(tx => tx.issueRelation.create({
           data: {
             sourceIssueId: targetIssue.id,
             targetIssueId: sourceIssue.id,
             relationType: 'PARENT',
             createdBy: context.user.id,
           },
-        });
+        }));
 
         // Log activity
         await prisma.issueActivity.create({
@@ -373,7 +383,7 @@ export const POST = withAppAuth(
       }
 
       // Create the relation
-      const relation = await prisma.issueRelation.create({
+      const relation = await linkWrite(tx => tx.issueRelation.create({
         data: {
           sourceIssueId: sourceIssue.id,
           targetIssueId: targetIssue.id,
@@ -396,7 +406,7 @@ export const POST = withAppAuth(
             },
           },
         },
-      });
+      }));
 
       // Log activity
       await prisma.issueActivity.create({

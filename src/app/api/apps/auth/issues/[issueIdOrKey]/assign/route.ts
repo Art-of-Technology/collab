@@ -13,7 +13,7 @@ import { Prisma } from '@prisma/client';
 import { getWorkspaceTemplates } from '@/lib/issue-template-store';
 import { ISSUE_SHAPE_SELECT, TemplateRefused, issueShape, updateRefusal } from '@/lib/issue-template-enforcement';
 import { assertAssignable, HandoffError } from '@/lib/issue-assignee';
-import { assertTokenMayAssign } from '@/lib/agent-seats';
+import { assertTokenMayAssign, lockSeatWrite } from '@/lib/agent-seats';
 import { tellIssueEvent } from '@/lib/notification-issue-events';
 
 const AssignIssueSchema = z.object({
@@ -125,6 +125,8 @@ export const POST = withAppAuth(
 
       // Update issue assignee
       const updatedIssue = await prisma.$transaction(async tx => {
+        // Decided again with the write (CLB-957): a seat retired since the checks above, or an issue moved out of its project, is refused here.
+        await lockSeatWrite(tx, context, { issueId: issue.id, assigneeId });
         const updated = await tx.issue.update({
           where: { id: issue.id },
           data: { assigneeId },

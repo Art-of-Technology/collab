@@ -9,7 +9,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { withAppAuth, AppAuthContext } from '@/lib/apps/auth-middleware';
 import { tokenIssueReadWhere } from '@/lib/issue-finder';
-import { HandoffError, seatWriteGuard } from '@/lib/agent-seats';
+import { HandoffError, lockSeatWrite, seatWriteGuard } from '@/lib/agent-seats';
 import { z } from 'zod';
 
 const CreateWorkLogSchema = z.object({
@@ -147,6 +147,9 @@ export const POST = withAppAuth(
       await assertLegacyIssueWriteAllowed(issue.id);
 
       const result = await prisma.$transaction(async (tx) => {
+        // The seat rule again, decided with the write on the issue as it is now (CLB-961): moved out of the seat's
+        // project since the check above, it is refused here; a move under way waits for this write, or lands first and is seen.
+        await lockSeatWrite(tx, context, { issueId: issue.id });
         // Create the work log
         const workLog = await tx.workLog.create({
           data: {

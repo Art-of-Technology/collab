@@ -407,7 +407,7 @@ export function byRoom<T extends { room: SeatRoom; openRuns: number; isDefault: 
  * project is assigned to it and not done, or it has a run open on one. Only where its account may read, so it gains no
  * access its account does not have. Retired seats cannot write, even as reporters. Accounts without a seat pass this guard.
  */
-export async function seatWriteGuard(db: DB, context: Pick<AppAuthContext, 'user'>, projectId: string,
+export async function seatWriteGuard(db: DB, context: { user: Pick<AppAuthContext['user'], 'id'> }, projectId: string,
   commentOn?: { agentRequestRole: string | null; reporterId: string | null }): Promise<void> {
   const me = context.user.id;
   const seat = await db.agentSeat.findUnique({ where: { userId: me }, select: { workspaceId: true, projectId: true, retiredAt: true } });
@@ -418,6 +418,36 @@ export async function seatWriteGuard(db: DB, context: Pick<AppAuthContext, 'user
     { OR: [{ assigneeId: me, ...NOT_DONE }, { agentRuns: { some: { userId: me, endedAt: null } } }] }] } })) return;
   throw new HandoffError('wrong_project', seat.projectId === null ? 'A seat of the whole workspace writes only in the projects where it works'
     : "A seat writes only to its own project's issues", 403);
+}
+
+/**
+ * What `lockSeatWrite` decides on: an existing issue, or the project an issue is being created in. With `commentOn`, a
+ * comment or an attachment, the seat may also write to a request it filed (Rule 8 of `seatWriteGuard`), read on the issue as locked.
+ * With `movingTo`, the write also moves the issue to that project, and the assignee is checked for it there.
+ */
+export type SeatWriteTarget = ({ issueId: string; commentOn?: boolean; movingTo?: string } | { project: { workspaceId: string; projectId: string } }) & { assigneeId?: string | null };
+
+/**
+ * The seat rules and the write they allow, in one transaction (CLB-957). Call it first inside the transaction that writes.
+ * It holds the caller's seat row and the assignee's for share, so retiring either waits for this transaction, and one
+ * retired first is read as retired. Then it locks the issue's row as an update does and reads it again, so a person's move
+ * to another project either landed first and is seen here, or waits for this write. On those rows it runs `seatWriteGuard`
+ * for the project the issue is in now (or is created in) and, with `assigneeId`, `assertAssignable`. Seat rows before the
+ * issue, the order `retireSeat` takes them in. Returns the issue as locked, or null for a new issue.
+ */
+export async function lockSeatWrite(tx: Prisma.TransactionClient, context: { user: Pick<AppAuthContext['user'], 'id'> }, target: SeatWriteTarget) {
+  const accounts = [context.user.id, ...(target.assigneeId ? [target.assigneeId] : [])];
+  await tx.$queryRaw`SELECT "id" FROM "AgentSeat" WHERE "userId" = ANY(${accounts}) ORDER BY "id" FOR SHARE`;
+  let issue: { id: string; workspaceId: string; projectId: string; agentRequestRole: string | null; assigneeId: string | null; reporterId: string | null } | null = null;
+  if ('issueId' in target) {
+    [issue] = await tx.$queryRaw<NonNullable<typeof issue>[]>`SELECT "id", "workspaceId", "projectId", "agentRequestRole", "assigneeId", "reporterId" FROM "Issue"
+      WHERE "id" = ${target.issueId} FOR NO KEY UPDATE`;
+    if (!issue) throw new HandoffError('not_found', 'Issue not found', 404);
+  }
+  const at = issue ?? { ...(target as { project: { workspaceId: string; projectId: string } }).project, agentRequestRole: null };
+  await seatWriteGuard(tx, context, at.projectId, issue && 'commentOn' in target && target.commentOn ? issue : undefined);
+  if (target.assigneeId) await assertAssignable(tx, 'movingTo' in target && target.movingTo ? { ...at, projectId: target.movingTo } : at, target.assigneeId);
+  return issue;
 }
 
 const isSeatAccount = async (db: DB, userId: string) => !!await db.agentSeat.findUnique({ where: { userId }, select: { id: true } });

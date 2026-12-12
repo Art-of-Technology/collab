@@ -12,7 +12,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { withAppAuth, AppAuthContext } from '@/lib/apps/auth-middleware';
 import { tokenIssueReadWhere } from '@/lib/issue-finder';
-import { HandoffError, seatWriteGuard } from '@/lib/agent-seats';
+import { HandoffError, lockSeatWrite, seatWriteGuard } from '@/lib/agent-seats';
 import { ForgeProjectWriteError, assertLegacyIssueWriteAllowed } from '@/lib/forge/legacy-write-guard';
 import { agentContextFailure } from '@/lib/agent-context-folders';
 import { attachToIssue } from '@/lib/issue-attachments';
@@ -37,7 +37,12 @@ export const POST = withRateLimit(withAppAuth(
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         return NextResponse.json({ error: 'invalid_request', error_description: 'Expected a JSON object with name and contentBase64' }, { status: 400 });
       }
-      const attached = await attachToIssue(context.user.id, issue, body as { name?: unknown; contentBase64?: unknown });
+      // The seat rule again, decided with the write (CLB-961). The file's bytes are stored first, with nothing locked; then
+      // one short transaction locks the issue, checks the seat against it as it is now, and writes the folder and the file
+      // in the project the issue is in as locked. A person's move either landed first and is refused there, or waits for
+      // that transaction; a refusal leaves no row and the bytes are taken back out.
+      const attached = await attachToIssue(context.user.id, issue, body as { name?: unknown; contentBase64?: unknown },
+        async tx => (await lockSeatWrite(tx, context, { issueId: issue.id, commentOn: true }))!);
       return NextResponse.json(attached, { status: 201, headers: { 'Cache-Control': 'private, no-store' } });
     } catch (error) {
       if (error instanceof HandoffError) {

@@ -37,6 +37,11 @@ test('who may be assigned an issue is one rule on every path that sets an assign
     '@/utils/mentions': { extractMentionUserIds: () => [] },
     '@/lib/notification-service': { NotificationService: { notifyUsers: async () => {} }, NotificationType: {} }, '@/utils/issueRelations': {},
   };
+  // The real seat lock: the web and assistant paths check the assignee through it, in their transaction (CLB-965).
+  const crypto = { encryptToken: async value => Buffer.from(value), decryptToken: async data => Buffer.from(data).toString(), getEncryptionKey: () => {} };
+  const tokens = load('src/lib/agent-tokens.ts', { crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/apps/crypto': crypto }, { Buffer, Date });
+  deps['@/lib/agent-seats'] = load('src/lib/agent-seats.ts', { '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens,
+    '@/lib/issue-assignee': deps['@/lib/issue-assignee'], '@/lib/issue-finder': finder }, { Date });
   deps['@/lib/issue-mutation'] = load('src/lib/issue-mutation.ts', deps);
   const globals = { console, URL, Date };
   const web = load('src/app/api/issues/route.ts', deps, globals);
@@ -45,7 +50,7 @@ test('who may be assigned an issue is one rule on every path that sets an assign
   const assignment = load('src/app/api/apps/auth/issues/[issueIdOrKey]/assign/route.ts', deps, globals);
   const assistant = load('src/app/api/ai/action/route.ts', deps, globals);
 
-  const token = { user: { id: owner }, workspace: { id: 'w' }, token: { scopes: ['issues:read', 'issues:write'] } };
+  const token = { user: { id: owner }, workspace: { id: 'w' }, app: { slug: 'collab-cli' }, token: { scopes: ['issues:read', 'issues:write'] } };
   const request = (method, body) => new Request('https://example.test/api', { method, body: JSON.stringify(body) });
   let count = 0;
   const existing = async () => (await prisma.issue.create({ data: { workspaceId: 'w', projectId: project, title: 'Existing', issueKey: `w-${++count}`, assigneeId: owner } })).id;
@@ -103,6 +108,24 @@ test('who may be assigned an issue is one rule on every path that sets an assign
     assert.equal((await stored({ id })).assigneeId, owner);
     const row = await prisma.issueAssignee.findUnique({ where: { issueId_userId: { issueId: id, userId: owner } } });
     assert.ok(row?.approvedAt >= started);
+  });
+
+  await t.test('web update stamps a reassignment after its initial read', async () => {
+    const id = await existing();
+    // Another update lands right after the initial read, in the same millisecond, so the issue's updatedAt reads as before.
+    const staleFinder = { ...finder, findIssueByIdOrKey: async (...args) => {
+      const found = await finder.findIssueByIdOrKey(...args);
+      await prisma.issue.update({ where: { id }, data: { assigneeId: active, updatedAt: found.updatedAt } });
+      return found;
+    } };
+    const staleMutation = load('src/lib/issue-mutation.ts', { ...deps, '@/lib/issue-finder': staleFinder });
+    const started = new Date();
+    const result = await staleMutation.updateIssue(owner, id, { assigneeId: owner }, 'w');
+    assert.equal(result.error, undefined, result.error);
+    assert.equal(result.assigneeChanged, true);
+    assert.equal((await stored({ id })).assigneeId, owner);
+    const row = await prisma.issueAssignee.findUnique({ where: { issueId_userId: { issueId: id, userId: owner } } });
+    assert.ok(row?.approvedAt >= started, 'the reassignment back to the owner was not stamped');
   });
 
   await t.test('token assign rolls back the issue when the assignment stamp fails', async () => {

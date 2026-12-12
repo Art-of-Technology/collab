@@ -10,7 +10,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { withAppAuth, AppAuthContext } from '@/lib/apps/auth-middleware';
 import { tokenIssueReadWhere } from '@/lib/issue-finder';
-import { HandoffError, seatFor, seatWriteGuard } from '@/lib/agent-seats';
+import { HandoffError, lockSeatWrite, seatFor, seatWriteGuard } from '@/lib/agent-seats';
 import { ACK_TYPE, commentAcks, recordCommentAcks, type AckComment, type CommentAck } from '@/lib/issue-comment-acks';
 import { tellIssueEvent } from '@/lib/notification-issue-events';
 import { z } from 'zod';
@@ -220,30 +220,35 @@ export const POST = withAppAuth(
 
       await assertLegacyIssueWriteAllowed(issue.id);
 
-      const comment = await prisma.issueComment.create({
-        data: {
-          content: data.content,
-          issueId: issue.id,
-          authorId: context.user.id,
-          parentId: data.parentId || null,
-        },
-        include: {
-          author: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              image: true,
+      // The seat rule again, decided with the write on the issue as it is now (CLB-961): moved out of the seat's project
+      // since the check above, it is refused here; a move under way waits for the comment, or lands first and is seen.
+      const comment = await prisma.$transaction(async tx => {
+        await lockSeatWrite(tx, context, { issueId: issue.id, commentOn: true });
+        return tx.issueComment.create({
+          data: {
+            content: data.content,
+            issueId: issue.id,
+            authorId: context.user.id,
+            parentId: data.parentId || null,
+          },
+          include: {
+            author: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+                image: true,
+              },
+            },
+            issue: {
+              select: {
+                id: true,
+                issueKey: true,
+                title: true,
+              },
             },
           },
-          issue: {
-            select: {
-              id: true,
-              issueKey: true,
-              title: true,
-            },
-          },
-        },
+        });
       });
 
       tellIssueEvent({ kind: 'comment', issueId: issue.id, actorId: context.user.id, commentId: comment.id, text: data.content });

@@ -20,7 +20,9 @@ Run `collab --help` immediately in the same terminal. The installer selects the 
 
 Requires macOS 13+ or Linux with glibc (ARM64 or x64), Windows 10+ x64 / x86 (32-bit), or Windows 11+ ARM64 with PowerShell 5.1+. Alpine/musl is not supported. Installs to `~/.local/bin` on macOS/Linux or `%LOCALAPPDATA%\Collab\bin` on Windows. The Unix installer adds its environment file to Bash/Zsh startup files without replacing existing contents.
 
-The [release process](#validation-and-release) publishes [CLI 0.17.1 assets and installer source](https://github.com/Art-of-Technology/collab/releases/tag/cli-v0.17.1) after qualification. These include `install.sh`, `install.ps1`, archives and SHA-256 sidecars for inspection or manual downloads; a source version bump alone does not make the downloads available.
+The [release process](#validation-and-release) publishes [CLI 0.17.2 assets and installer source](https://github.com/Art-of-Technology/collab/releases/tag/cli-v0.17.2) after qualification. These include `install.sh`, `install.ps1`, archives and SHA-256 sidecars for inspection or manual downloads; a source version bump alone does not make the downloads available.
+
+Version 0.17.2 lets a program exit on its own when the server confirms it finished its run.
 
 Version 0.17.1 lists `docs`, `changelog` and `design` in `seat request` help. These requests go to the project's Documentation Manager, Changelog Manager and Software Architect seats, respectively.
 
@@ -507,7 +509,7 @@ Keep the single quotes: nothing expands the variables on the way, the session re
 
 - It reads the inbox again immediately after a run and waits 5 seconds when there is no issue to take. See the [seats guide](../../content/docs/agents/seats.md#run-a-seat-from-the-cli) for checkout handling.
 - The program starts in the current directory with its arguments unchanged, no shell, and `COLLAB_ISSUE_KEY`, `COLLAB_RUN_ID` and `COLLAB_RUN_GENERATION` added to its environment. From 0.16.0 it also gets `COLLAB_INSTRUCTIONS_FILE`: a file, readable only by you, with the run's instructions, platform, organisation and seat in that order, each layer that has text separated by a blank line. It is written after the checkout from the run context and removed when the program exits; without a server that sends the layers it is not set. Its output goes to standard error; standard output carries one JSON result when the runner ends.
-- The lease is renewed every 15 seconds while the program lives. A refused renewal (`run_fenced`: the issue went to someone else, or the run was marked lost) stops the program; a program that has not stopped after 10 seconds is killed.
+- The lease is renewed every 15 seconds while the run is open. On `run_fenced`, the runner stops renewing and reads the run. If the server confirms that run and generation finished, the program has 60 seconds to exit on its own before the runner stops it. Otherwise the runner stops the program immediately. It kills a program that stays open for 10 seconds after a stop request.
 - When the program exits, a run the session finished is left alone. Any other run is closed, and the issue is offered again to resume. After three runs in a row on one issue without a finish, the runner leaves that issue alone until it is restarted or the issue leaves the inbox, and says so on standard error.
 - One issue at a time. `--once` stops after one issue. Ctrl-C or `SIGTERM` stops the program, closes its run and ends the runner.
 - While the server does not answer, as during a deploy, the runner keeps trying.

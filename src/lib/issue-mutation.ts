@@ -8,7 +8,8 @@ import { prisma } from '@/lib/prisma';
 import { checkUserPermissions, canActOnOwnContent, Permission } from '@/lib/permissions';
 import { findIssueByIdOrKey, getStandardIssueInclude, issueReadAccessWhere, userHasWorkspaceAccess } from '@/lib/issue-finder';
 import { normalizeDescriptionHTML } from '@/utils/html-normalizer';
-import { assertAssignable, HandoffError } from '@/lib/issue-assignee';
+import { HandoffError } from '@/lib/issue-assignee';
+import { lockSeatWrite } from '@/lib/agent-seats';
 
 const UpdateIssueSchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
@@ -86,7 +87,6 @@ export async function updateIssue(userId: string, issueId: string, input: unknow
     await assertLegacyProjectWriteAllowed(existingIssue.projectId, body.projectId ?? existingIssue.projectId);
 
     const oldIssue = existingIssue;
-    const assigneeChanged = body.assigneeId !== undefined && body.assigneeId !== oldIssue.assigneeId;
     const { labels, ...fields } = body;
     const labelIds = labels?.map(label => typeof label === 'string' ? label : label.id);
     const updateData: Prisma.IssueUncheckedUpdateInput = {
@@ -104,9 +104,11 @@ export async function updateIssue(userId: string, issueId: string, input: unknow
           projectId: existingIssue.projectId, updatedAt: existingIssue.updatedAt,
           ...issueReadAccessWhere(userId)
         },
-        select: { id: true, labels: { select: { id: true } } }
+        select: { id: true, assigneeId: true, labels: { select: { id: true } } }
       });
       if (!current) return { error: 'Issue changed; reload and retry', status: 409 };
+      // Compared with the assignee as this transaction reads it: a change since the read above still stamps the assignment.
+      const assigneeChanged = body.assigneeId !== undefined && body.assigneeId !== current.assigneeId;
 
       const projectId = body.projectId ?? existingIssue.projectId;
       const moving = projectId !== existingIssue.projectId;
@@ -116,9 +118,8 @@ export async function updateIssue(userId: string, issueId: string, input: unknow
       })) {
         return { error: 'Invalid destination project', status: 400 };
       }
-      if (body.assigneeId) {
-        await assertAssignable(prisma, { workspaceId: existingIssue.workspaceId, projectId, agentRequestRole: existingIssue.agentRequestRole }, body.assigneeId);
-      }
+      // Decided with the write (CLB-965): the assignee's seat is held for share, so retiring it waits for this transaction.
+      if (body.assigneeId) await lockSeatWrite(tx, { user: { id: userId } }, { issueId: existingIssue.id, assigneeId: body.assigneeId, movingTo: projectId });
       // A move clears a seat assignment outside the destination. SQL inequality skips null project IDs.
       const unseated = moving && existingIssue.assigneeId
         ? await tx.agentSeat.findFirst({ where: { userId: existingIssue.assigneeId, OR: [{ projectId: { not: projectId } }, { projectId: null }] }, select: { userId: true } })
@@ -230,11 +231,11 @@ export async function updateIssue(userId: string, issueId: string, input: unknow
           update: { role: "ASSIGNEE", status: "APPROVED", approvedAt: new Date(), approvedBy: userId }
         });
       }
-      return { issue };
+      return { issue, assigneeChanged };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     if ('error' in result) return { error: result.error, status: result.status };
     labelEvents.forEach(tellIssueEvent);
-    return { issue: result.issue, oldIssue, assigneeChanged, updateData };
+    return { issue: result.issue, oldIssue, assigneeChanged: result.assigneeChanged, updateData };
 
   } catch (error) {
     if (error instanceof InvalidMilestone) return { error: error.message, status: 400 };
