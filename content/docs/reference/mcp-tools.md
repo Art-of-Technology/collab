@@ -95,7 +95,7 @@ Reads. Scope: `issues:read`.
 
 ## issues_create
 
-Create an issue. First use issue_templates_get with the issue type to check required sections and fields. Subtasks are free-form. The token's identity is recorded as its creator.
+Create an issue. With issues:read, first use issue_templates_get for the same type and workspace to check required sections and fields. Otherwise, use the template returned on refusal. Subtasks are free-form. The token's identity is recorded as its creator.
 
 Writes. Scope: `issues:write`.
 

@@ -231,7 +231,7 @@ test('edited Bug template matches the workspace GET response', async () => {
 test('missing read scope hides and denies the tool', async () => {
   const f = fixture();
   const listed = (await f.modern('writeonly', 'tools/list')).body.result.tools;
-  assert.ok(listed.some(tool => tool.name === 'issues_create'));
+  assert.match(listed.find(tool => tool.name === 'issues_create').description, /issues:read.*issue_templates_get/);
   assert.ok(!listed.some(tool => tool.name === 'issue_templates_get'));
   assert.equal((await f.call('writeonly', 'issue_templates_get', { type: 'BUG' })).rpcError.code, -32602);
   assert.equal(f.calls.length, 0);
@@ -287,6 +287,34 @@ test('update refusal uses issue_type even without type in the patch', async () =
   const refusal = updateRefusal(templates.STANDARD_TEMPLATES, before, { ...before, fields: { storyPoints: null } });
   f.respond['PATCH issues/[issueIdOrKey]'] = () => Response.json(refusal, { status: 422 });
   checkRefusal(await f.call('full', 'issues_update', { issueIdOrKey: 'CLB-1', storyPoints: null }), refusal);
+});
+
+test('write-only callers can recover from the returned template without a lookup', async () => {
+  const f = fixture();
+  const refusal = createRefusal({ BUG: bug }, { type: 'BUG', description: null, fields: {} });
+  f.respond['POST issues'] = () => Response.json(refusal, { status: 422 });
+  const result = await f.call('writeonly', 'issues_create', { projectId: 'p1', title: 'Broken', type: 'BUG' });
+  checkRefusal(result, refusal);
+  assert.match(result.data.error_description, /issues:read.*issue_templates_get/);
+  assert.match(result.data.error_description, /use the returned template/i);
+});
+
+test('recovery lookup follows a workspace override on create and update', async () => {
+  const f = fixture();
+  f.workspaces[1].members.push({ userId: 'agent', status: true });
+  const refusal = createRefusal({ BUG: bug }, { type: 'BUG', description: null, fields: {} });
+  for (const [name, route, args] of [
+    ['issues_create', 'POST issues', { projectId: 'p2', title: 'Broken', type: 'BUG' }],
+    ['issues_update', 'PATCH issues/[issueIdOrKey]', { issueIdOrKey: 'TWO-1', description: null, labels: [] }],
+  ]) {
+    f.respond[route] = () => Response.json(refusal, { status: 422 });
+    const result = await f.call('full', name, { ...args, workspaceId: 'w2' });
+    checkRefusal(result, refusal);
+    const lookup = JSON.parse(result.data.error_description.match(/issue_templates_get with (\{[^}]+\})/)[1]);
+    assert.deepEqual(lookup, { type: 'BUG', workspaceId: 'w2' });
+    assert.equal((await f.call('full', 'issue_templates_get', lookup)).isError, false);
+    assert.equal(f.calls.at(-1).workspace, 'w2');
+  }
 });
 
 test('unrelated errors pass through unchanged', async () => {

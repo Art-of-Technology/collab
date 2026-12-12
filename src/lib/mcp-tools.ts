@@ -107,7 +107,7 @@ export const tools: McpTool[] = [
   tool('issues_get', 'One issue with its details.', ['issues:read'], 'GET', 'issues/:issueIdOrKey', issue.GET, { issueIdOrKey }, ['issueIdOrKey']),
   tool('issue_templates_get', 'Read the workspace template for one issue type. Returns type, version (number), standard and enforced (booleans), sections (each with a title and guidance string and a required boolean), requiredFields (an array of issue field names) and body (Markdown).',
     ['issues:read'], 'GET', 'issue-templates/:type', issueTemplate.GET, { type: oneOf('BUG', 'STORY', 'EPIC', 'MILESTONE', 'TASK') }, ['type']),
-  tool('issues_create', 'Create an issue. First use issue_templates_get with the issue type to check required sections and fields. Subtasks are free-form. The token\'s identity is recorded as its creator.', ['issues:write'], 'POST', 'issues', issues.POST, {
+  tool('issues_create', 'Create an issue. With issues:read, first use issue_templates_get for the same type and workspace to check required sections and fields. Otherwise, use the template returned on refusal. Subtasks are free-form. The token\'s identity is recorded as its creator.', ['issues:write'], 'POST', 'issues', issues.POST, {
     title: { type: 'string', minLength: 1, maxLength: 200 }, projectId: id, ...issueFields,
   }, ['title', 'projectId']),
   tool('issues_update', 'Change fields of an issue. Send null to clear a field; labels replaces the whole set.', ['issues:write'], 'PATCH', 'issues/:issueIdOrKey', issue.PATCH, {
@@ -186,13 +186,13 @@ export type ToolResult = { content: Array<{ type: 'text'; text: string }>; isErr
 const failure = (error: string, error_description: string): ToolResult => ({ content: [{ type: 'text', text: JSON.stringify({ error, error_description }) }], isError: true });
 
 // Replace only the API's final CLI hint, leaving workspace-defined names and the structured refusal intact.
-function issueError(body: string): string {
+function issueError(body: string, workspaceId?: string): string {
   let refusal: TemplateRefusal;
   try { refusal = JSON.parse(body); } catch { return body; }
   if (refusal?.error !== 'template_required' || typeof refusal.error_description !== 'string') return body;
   const hint = `Get the template with "collab templates get ${refusal.issue_type}".`;
   if (!refusal.error_description.endsWith(hint)) return body;
-  const lookup = `Call issue_templates_get with ${JSON.stringify({ type: refusal.issue_type })}.`;
+  const lookup = `With issues:read, call issue_templates_get with ${JSON.stringify({ type: refusal.issue_type, workspaceId })}. Otherwise, use the returned template.`;
   return JSON.stringify({ ...refusal, error_description: refusal.error_description.slice(0, -hint.length) + lookup });
 }
 
@@ -211,7 +211,8 @@ export async function callTool(tool: McpTool, input: Args, authorization: string
   if ((tool.method === 'PATCH' || tool.method === 'PUT') && !Object.keys(args).length) return failure('empty_update', 'Supply at least one field to update.');
 
   const url = new URL(`/api/apps/auth/${path}`, base);
-  if (workspace) url.searchParams.set('workspaceId', String(workspace));
+  const workspaceId = workspace ? String(workspace) : undefined;
+  if (workspaceId) url.searchParams.set('workspaceId', workspaceId);
   if (read) for (const [key, value] of Object.entries(args)) url.searchParams.set(key, String(value));
   const request = new NextRequest(url, { method: tool.method, headers: { authorization, 'content-type': 'application/json' }, ...(read ? {} : { body: JSON.stringify(args) }) });
 
@@ -228,7 +229,7 @@ export async function callTool(tool: McpTool, input: Args, authorization: string
     const body = await response.text();
     if (!response.ok) {
       const issueWrite = tool.name === 'issues_create' || tool.name === 'issues_update';
-      const text = issueWrite && response.status === 422 ? issueError(body) : body;
+      const text = issueWrite && response.status === 422 ? issueError(body, workspaceId) : body;
       return { content: [{ type: 'text', text }], isError: true };
     }
     const withheld = tool.refuse?.(JSON.parse(body));
