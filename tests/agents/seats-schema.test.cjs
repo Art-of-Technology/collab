@@ -76,14 +76,14 @@ test('company runners', async t => {
     await client.issue.createMany({ data: [1, 2, 3, 4, 5].map(n => ({
       id: 'i' + n, workspaceId: 'w', projectId: 'p', title: 'Old', issueKey: 'P-' + n,
     })) });
-  }, async client => {
-    await client.agentSeat.createMany({ data: [{ id: 'seat', workspaceId: 'w', projectId: 'p', userId: 'owner', role: 'developer', name: 'Dev', room: 42 }] });
-    await client.agentRunner.createMany({ data: [
-      { id: 'personal', name: 'Personal', credentialHash: 'a', workspaceId: 'w', ownerId: 'owner' },
-      { id: 'pending', name: 'Pending', credentialHash: 'b' },
-    ] });
-    await client.agentRun.createMany({ data: [run('i1', 'running')] });
-  });
+  }, psql => psql(`
+    INSERT INTO "AgentSeat" ("id", "workspaceId", "projectId", "userId", "role", "name", "room", "updatedAt")
+      VALUES ('seat', 'w', 'p', 'owner', 'developer', 'Dev', 42, now());
+    INSERT INTO "AgentRunner" ("id", "name", "credentialHash", "workspaceId", "ownerId", "updatedAt")
+      VALUES ('personal', 'Personal', 'a', 'w', 'owner', now()), ('pending', 'Pending', 'b', NULL, NULL, now());
+    INSERT INTO "AgentRun" ("id", "workspaceId", "issueId", "userId", "runner", "generation", "seatId")
+      VALUES ('old', 'w', 'i1', 'owner', 'legacy', 'g', 'seat');
+  `));
   t.after(stop);
 
   await t.test('the company runner migration over a database that already has rows', async () => {
