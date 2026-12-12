@@ -435,7 +435,7 @@ test('lead seat: assigns its project\'s issues to seats, within a limit, and is 
     const counts = epics.map(epic => repeatRuns.get(epic.issueKey).length);
     t.diagnostic(`Lead runs after 10 completions in 20 minutes: ${counts.reduce((sum, count) => sum + count, 0)} (owning, dependent, unrelated, still blocked: ${counts.join(', ')})`);
     assert.deepEqual(counts, [10, 2, 0, 0]);
-    assert.deepEqual(repeatRuns.get(dependent.issueKey), [[3, 'other_child_done'], [8, 'other_child_done']]);
+    assert.deepEqual(repeatRuns.get(dependent.issueKey), [[3, 'unassigned_ready'], [8, 'unassigned_ready']]);
   });
   await t.test('a dependency whose status the lead cannot read does not count as cleared', async () => {
     const [source, completed] = await epicOf(B, leadB, 1);
@@ -487,8 +487,7 @@ test('lead seat: assigns its project\'s issues to seats, within a limit, and is 
     await raw.issue.update({ where: { id: foreignChild.id }, data: { statusId: `${B}-done` } });
     assert.deepEqual(await inbox(leadB), []);
 
-    // Work that is not under an epic this lead holds in its project brings nothing back: an epic nobody holds, another
-    // project's lead's epic, and an epic of another project that carries this lead's account as assignee.
+    // The blocker need not belong to an epic this lead holds, or even to the same project.
     const [, u1] = await epicOf(B, null, 1), [stray, s1] = await epicOf(A, leadB, 1);
     const s2 = await issue(B, { parentId: stray.id });
     for (const [child, projectId] of [[u1, B], [s1, A], [s2, B]]) {
@@ -496,18 +495,19 @@ test('lead seat: assigns its project\'s issues to seats, within a limit, and is 
       await raw.issue.update({ where: { id: child.id }, data: { statusId: `${projectId}-done` } });
     }
     await work(farDev, x1, 'done');
-    assert.deepEqual(await inbox(leadB), []);
+    assert.deepEqual(await inbox(leadB), [[epicB.issueKey, 'unassigned_ready']]);
+    await waits(leadB, epicB, devB);
     assert.deepEqual(await waiting(lead), [[far.issueKey, 'child_done']]);
     await waits(lead, far, farDev);
 
-    // A's child is done. A comes back as it always did; B comes back too, under its own name. The two others do not,
-    // and neither does the other project's epic.
+    // A's child frees work in B and in the other project's epic.
     await work(devB, a1, 'done');
-    assert.deepEqual(await inbox(leadB), [[epicA.issueKey, 'child_done'], [epicB.issueKey, 'other_child_done']]);
-    assert.deepEqual(await waiting(lead), []);
+    assert.deepEqual(await inbox(leadB), [[epicA.issueKey, 'child_done'], [epicB.issueKey, 'unassigned_ready']]);
+    assert.deepEqual(await waiting(lead), [[far.issueKey, 'unassigned_ready']]);
+    await waits(lead, far, farDev);
     // It does not hang on A staying open.
     await work(leadB, epicA, 'done');
-    assert.deepEqual(await inbox(leadB), [[epicB.issueKey, 'other_child_done']]);
+    assert.deepEqual(await inbox(leadB), [[epicB.issueKey, 'unassigned_ready']]);
     // Once: the lead looked and still holds the child back. The same done child is not news a second time.
     await waits(leadB, epicB, devB);
     assert.deepEqual(await inbox(leadB), []);
@@ -542,9 +542,9 @@ test('lead seat: assigns its project\'s issues to seats, within a limit, and is 
     const back = async () => (await inbox(leadB)).filter(([key]) => [one, two].some(epic => epic.issueKey === key));
     await work(devB, c1, 'done');
     assert.deepEqual(await finish(leadB, run, 'blocked'), [200, undefined]);
-    assert.deepEqual(await back(), [[one.issueKey, 'child_done'], [two.issueKey, 'other_child_done']]);
+    assert.deepEqual(await back(), [[one.issueKey, 'child_done'], [two.issueKey, 'unassigned_ready']]);
     await waits(leadB, one, devB);
-    assert.deepEqual(await back(), [[two.issueKey, 'other_child_done']]);
+    assert.deepEqual(await back(), [[two.issueKey, 'unassigned_ready']]);
     // Both still have a child to place. The lead's own runs are no news to the other epic, however often it looks.
     for (const epic of [two, one, two]) {
       await waits(leadB, epic, devB);
@@ -555,7 +555,7 @@ test('lead seat: assigns its project\'s issues to seats, within a limit, and is 
     // A different blocker reaches done through the API and frees a different child.
     const closed = await send(item.PATCH, personToken, 'PATCH', { body: { status: 'done' }, params: { issueIdOrKey: c2.issueKey } });
     assert.equal(closed.status, 200, JSON.stringify(closed.body));
-    assert.deepEqual(await back(), [[one.issueKey, 'child_done'], [two.issueKey, 'other_child_done']]);
+    assert.deepEqual(await back(), [[one.issueKey, 'child_done'], [two.issueKey, 'unassigned_ready']]);
   });
 
   await t.test('a child in a done status that is not final wakes no other epic until its status is final (CLB-1179)', async () => {
@@ -570,7 +570,7 @@ test('lead seat: assigns its project\'s issues to seats, within a limit, and is 
     assert.equal((await raw.issue.findUniqueOrThrow({ where: { id: c1.id } })).finishedAt, null);
     assert.deepEqual(await back(), []);
     await raw.issue.update({ where: { id: c1.id }, data: { statusId: `${B}-done` } });
-    assert.deepEqual(await back(), [[two.issueKey, 'other_child_done']]);
+    assert.deepEqual(await back(), [[two.issueKey, 'unassigned_ready']]);
   });
 
   await t.test('a sibling completion outranks a reply and yields to a child the lead can move (CLB-1179)', async () => {
@@ -589,7 +589,7 @@ test('lead seat: assigns its project\'s issues to seats, within a limit, and is 
     assert.equal((await waitingItem()).reason, 'reply');
     await raw.issue.update({ where: { id: sibling.id }, data: { statusId: `${B}-done` } });
     const completed = await waitingItem();
-    assert.equal(completed.reason, 'other_child_done');
+    assert.equal(completed.reason, 'unassigned_ready');
     assert.equal('noRoom' in completed, false);
 
     await raw.agentSeat.update({ where: { id: full.id }, data: { byRunner: true, ownerId: owner, createdAt: ago(10) } });

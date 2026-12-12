@@ -43,10 +43,10 @@ The epic returns to the lead's inbox with a reason:
 | `child_blocked` | A run on a child issue finished blocked. |
 | `child_idle` | A seat has held a child issue for 2 hours and no run started on it. Told once per assignment. |
 | `child_no_room` | A child issue the lead placed sits on a seat without room, and another developer seat has room: 10 minutes for a child no run has started on, 30 minutes for started work between runs whose last run pushed. The lead moves it and writes one comment. Told once each time the seat is without room. |
-| `other_child_done` | A child of another epic the lead holds in the project reached a final done status, clearing a recorded blocker for an unassigned child the lead may place. All blockers on that child are done. |
+| `unassigned_ready` | The last blocker of an unassigned child the lead can place reached a final done status. The blocker may be standalone or in another project. |
 | `reply` | Someone commented on the epic. |
 
-When a child must wait for work under another epic, record the dependency between the children with `BLOCKS` or `BLOCKED_BY`. The inbox checks for completions since the lead last started a run on the dependent epic. Each blocker must be in the lead's workspace and have a done status the lead can read.
+Link each child to its blockers with `BLOCKS` or `BLOCKED_BY`. The inbox checks for completions since the lead last started a run on the dependent epic. Each blocker must be in the lead's workspace and have a done status the lead can read.
 
 ## A workspace Lead
 
@@ -64,7 +64,7 @@ It does not lead a project when:
 - The project has an active lead seat. Assigning one of its issues to the workspace Lead is refused with `project_has_lead`, and the refusal names the project's lead. A project never has two leads that assign.
 - The project gets a lead of its own later. From then on the workspace Lead places nothing there (`project_has_lead`). Assign the project's open epics to its new lead yourself.
 
-Unlike a project's lead, the workspace Lead is not woken with `child_no_room` or `other_child_done`, and Collab does not move its children off a seat with no room.
+The workspace Lead gets `unassigned_ready` only for projects without their own lead. It never gets `child_no_room`, and Collab does not move its children off a seat with no room.
 
 ## Overrule the lead
 
