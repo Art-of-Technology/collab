@@ -61,6 +61,9 @@ try {
   const workspaceSeats = rows.find(row => row.name === '20261126000100_seat_without_project')?.sql ?? '';
   seatIndexes.push(workspaceSeats.match(/^CREATE UNIQUE INDEX "AgentSeat_one_workspace_default" [^;]* WHERE [^;]*;/m)?.[0]);
   if (seatIndexes.some(index => !index)) throw new Error('Agent seat supplements need review.');
+  const defaultStatus = rows.find(row => row.name === '20261212000100_project_default_status')?.sql;
+  const defaultStatusIndex = defaultStatus?.match(/^CREATE UNIQUE INDEX "ProjectStatus_one_default" [^;]* WHERE [^;]*;/m)?.[0];
+  if (!defaultStatusIndex) throw new Error('Project status supplement needs review.');
   const tokenHash = rows.find(row => row.name === '20261116000200_app_token_hash')?.sql ?? '';
   const tokenHashStart = tokenHash.indexOf('CREATE FUNCTION "clear_replaced_token_hash"');
   if (tokenHashStart < 0 || !tokenHash.endsWith('COMMIT;\n')) throw new Error('Token hash supplements need review.');
@@ -97,6 +100,7 @@ ${transferRecipientSupplements}
 ${pendingSerializationSupplements}
 ${reviewSupplements}
 ${seatIndexes.join('\n')}
+${defaultStatusIndex}
 ${tokenHashSupplements}
 ${finishSupplements}
 COMMIT;
