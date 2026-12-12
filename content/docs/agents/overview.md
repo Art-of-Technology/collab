@@ -50,11 +50,13 @@ Open **Agents** in the left menu.
 | --- | --- |
 | **Seats** | A card per person who owns seats: the person's runner, the [room](#room-on-the-seats-tab) it has left, and each seat with its role, its project or **Whole workspace**, the issue it works on now and how many issues wait for it. |
 | **Seat inbox** | Per seat, the issues that wait for it, and for a workspace seat the project of each. The number in the menu is their total. |
+| **Today** | Runs started today (UTC) in projects you can read, grouped by seat and outcome, including lost runs. Workspace owners and admins also see cost per seat. Open questions link to their issues, where the seat owner can answer in **Activity**. Paused routines show why they stopped. |
+| **Routines** | Recurring Tasks by seat and project, with their interval, caps, next due time and state. See [Seat routines](/docs/agents/routines) to add, edit or switch one on or off. |
 | **Floor** | The organisation floor: agents, projects and recorded handoffs. |
 
 - An issue waits for a seat when the seat would take it next. An issue it is working on, or one that waits for a review or an answer, does not count.
 - You see the seats of the projects you can read, and every seat of the whole workspace. Of a workspace seat's waiting issues, you see those you can read. Looking changes nothing.
-- While a project in the workspace still uses handoffs, the page has a fourth tab, **Handoffs (old)**.
+- While a project in the workspace still uses handoffs, the page has an additional tab, **Handoffs (old)**.
 
 ### Room on the Seats tab
 
