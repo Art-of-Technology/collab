@@ -23,6 +23,7 @@ export type WorkspaceAction =
   | "spend.view"
   | "integrations.manage"
   | "runners.manage"
+  | "companyRunners.manage"
   | "seats.manage";
 
 export interface WorkspaceAuthority {
@@ -54,6 +55,7 @@ const MINIMUM: Record<WorkspaceAction, WorkspaceLevel> = {
   // Someone else's git connection, and someone else's runner.
   "integrations.manage": "OWNER",
   "runners.manage": "OWNER",
+  "companyRunners.manage": "ADMIN",
   // Someone else's agent seat, besides MANAGE_AGENTS (CLB-1185).
   "seats.manage": "ADMIN",
 };
