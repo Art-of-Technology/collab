@@ -42,11 +42,11 @@ export function IssueTemplateChecklist({ template, missingSections, missingField
       </p>
       <ul className="space-y-1">
         {template.sections.map(section => item(
-          section.title, section.title,
+          `section:${section.title}`, section.title,
           !section.required ? "optional" : missingSections.includes(section.title) ? "missing" : "done", section.guidance,
         ))}
         {template.requiredFields.map(field => item(
-          field, FIELD_LABELS[field], missingFields.includes(field) ? "missing" : "done",
+          `field:${field}`, FIELD_LABELS[field], missingFields.includes(field) ? "missing" : "done",
           field === "storyPoints"
             ? "This field is unavailable in this form. You can create the issue without it."
             : "Set it with the selectors.",
