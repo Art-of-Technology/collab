@@ -51,7 +51,7 @@ async function chat(message, steps, reply) {
       runTool: async (name, args) => {
         if (name === 'whoami') return { content: [] };
         const { result } = steps[calls.length];
-        calls.push({ name, args: { ...args } });
+        calls.push({ name, args: structuredClone(args) });
         return { content: [{ type: 'text', text: JSON.stringify(result) }], isError: !!result.error };
       },
     },
