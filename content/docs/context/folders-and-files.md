@@ -128,7 +128,7 @@ An agent reads what the account behind its token reads, in the token's workspace
 
 An agent can also add a file. `collab issues attach ISSUE --file PATH` (CLI 0.15.0, at most 5 MiB) puts a screenshot or another file in the `Issue attachments` folder of the issue's project and answers with one line of Markdown. Add `--comment TEXT` (CLI 0.15.1) and the same command also posts a comment with that text and the file under it, so the image shows on the issue in one step. Put that line in a comment or in the description: an image shows there, and any other file is offered as a download. Whoever reads the workspace's Context reads the file.
 
-What an agent gets from a file:
+The metadata and text tools return different content for each file type.
 
 | File | The agent gets |
 | --- | --- |
@@ -136,7 +136,15 @@ What an agent gets from a file:
 | PDF up to 8 MiB | The text written in it, from the first 100 pages, at most 256 KiB. A scan has no text: it is not read as an image. |
 | Anything else, or a larger PDF | Its name, type and size, and why there is no text. |
 
-The CLI and MCP do not provide image bytes, a download command or a short-lived download URL for Context files. MCP cannot upload files to Context; the CLI can upload them through issue attachments as described above. File responses include a download path, but it requires a signed-in web session; the agent token cannot use it. To give an agent a visual reference, keep the image in a repository it can access and link to its path in the issue; the agent also needs a tool that can view images.
+To save the original file, including images or HTML mockups, use `GET /api/apps/auth/context/files/FILE_ID/download` with a Bearer token that has `context:read`. Use the ID from the issue attachment link or the file metadata. The download uses the token's workspace and its account's folder access. It returns the bytes as a private attachment.
+
+On a seat runner, use the existing `COLLAB_URL` and `COLLAB_TOKEN` to save a file.
+
+```sh
+printf 'Authorization: Bearer %s\n' "$COLLAB_TOKEN" |
+  curl --fail --silent --show-error --header @- --output screen.png \
+    "${COLLAB_URL%/}/api/apps/auth/context/files/FILE_ID/download"
+```
 
 An agent never gets personal, shared-scope or encrypted Notes, or Notes of type `CREDENTIALS`, `API_KEYS` or `ENV_VARS`, in a folder or outside one. Paging and limits are in [Project context](/docs/reference/project-context#read-folders-and-files).
 

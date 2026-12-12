@@ -24,7 +24,7 @@ function pdf(lines, { compress = false } = {}) {
   return Buffer.concat(parts);
 }
 
-function fixture({ userId = 'alice', scopes = SCOPES } = {}) {
+function fixture({ userId = 'alice', scopes = SCOPES, systemToken = false } = {}) {
   const client = require('@prisma/client');
   const workspace = { id: 'joined', name: 'Joined', slug: 'joined', ownerId: 'bob',
     members: [{ userId: 'alice', status: true, role: 'MEMBER' }] };
@@ -89,15 +89,18 @@ function fixture({ userId = 'alice', scopes = SCOPES } = {}) {
     })
     .slice(skip, take === undefined ? undefined : skip + take)
     .map(row => project_(row, select));
+  const app = { id: 'app', name: 'App', slug: 'app', status: 'PUBLISHED', isSystemApp: systemToken,
+    scopes: scopes.map(scope => ({ scope })) };
   const db = {
     workspace: { findFirst: async ({ where, select }) => {
       const found = workspaces.find(item => matches(item, where));
       return found ? project_(found, select) ?? found : null;
     } },
     user: { findUnique: async () => ({ id: userId, email: null, name: 'Reader' }) },
-    appToken: { findMany: async () => [{ accessToken: 'Y2lwaGVy', userId, scopes, tokenExpiresAt: null,
-      installation: { id: 'installation', appId: 'app', status: 'ACTIVE', workspaceId: 'joined', installedById: 'bob',
-        scopes, workspace, app: { id: 'app', name: 'App', slug: 'app', status: 'PUBLISHED', scopes: scopes.map(scope => ({ scope })) } } }] },
+    app: { findUnique: async () => app },
+    appToken: { findMany: async () => [{ id: 'token', accessToken: 'Y2lwaGVy', userId, scopes, tokenExpiresAt: null,
+      ...(systemToken ? { app, workspace } : { installation: { id: 'installation', appId: 'app', status: 'ACTIVE',
+        workspaceId: 'joined', installedById: 'bob', scopes, workspace, app } }) }] },
     project: { findFirst: async ({ where }) => (matches(project, where) ? project : null) },
     contextFolder: { findFirst: async ({ where, select }) => {
       const found = folders.find(item => matches(item, where));
@@ -133,6 +136,7 @@ function fixture({ userId = 'alice', scopes = SCOPES } = {}) {
     '@/lib/html-sanitizer': load('src/lib/html-sanitizer.ts'),
     '@/lib/pdf-text': load('src/lib/pdf-text.ts', { unpdf: require('unpdf') }, { Buffer, Error, Uint8Array, TextDecoder, console }),
   };
+  dependencies['@/lib/context-folders'] = load('src/lib/context-folders.ts', dependencies, globals);
   dependencies['@/lib/agent-context-folders'] = load('src/lib/agent-context-folders.ts', dependencies, globals);
   const routes = new Map();
   async function call(file, { id, query = '', token = true } = {}) {
@@ -141,7 +145,9 @@ function fixture({ userId = 'alice', scopes = SCOPES } = {}) {
       headers: token ? { authorization: 'Bearer test-token' } : {},
     });
     const response = await routes.get(file).GET(request, { params: Promise.resolve({ id }) });
-    return { status: response.status, body: await response.json(), headers: response.headers };
+    const body = response.headers.get('content-type') === 'application/octet-stream'
+      ? Buffer.from(await response.arrayBuffer()) : await response.json();
+    return { status: response.status, body, headers: response.headers };
   }
   return { addFolder, addNote, addFile, call, state, folders, notes, files, workspace, workspaces, project };
 }
@@ -149,6 +155,66 @@ function fixture({ userId = 'alice', scopes = SCOPES } = {}) {
 const FOLDERS = 'context/folders';
 const FOLDER = 'context/folders/[id]';
 const FILE = 'context/files/[id]';
+const DOWNLOAD = 'context/files/[id]/download';
+
+test('a scoped agent token downloads the original image and HTML bytes as private attachments', async () => {
+  const f = fixture({ systemToken: true, scopes: ['context:read'] });
+  f.addFolder('ideation', { projectId: 'project' });
+  for (const [id, mimeType, bytes] of [
+    ['screen.png', 'image/png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0xff])],
+    ['mockup.html', 'application/octet-stream', Buffer.from('<script>example()</script>')],
+  ]) {
+    f.addFile(id, { mimeType, bytes });
+    const download = await f.call(DOWNLOAD, { id });
+    assert.equal(download.status, 200);
+    assert.deepEqual(download.body, bytes);
+    assert.equal(download.headers.get('content-type'), 'application/octet-stream');
+    assert.ok(download.headers.get('content-disposition').startsWith(`attachment; filename="${id}"`));
+    assert.equal(download.headers.get('cache-control'), 'private, no-store');
+    assert.equal(download.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(download.headers.get('content-security-policy'), /sandbox; frame-ancestors 'none'/);
+  }
+  assert.equal(f.state.fetched.length, 2);
+});
+
+test('file downloads require a token with context:read and active workspace access', async () => {
+  const f = fixture({ systemToken: true, scopes: ['issues:read'] });
+  f.addFolder('ideation');
+  f.addFile('screen.png');
+  assert.equal((await f.call(DOWNLOAD, { id: 'screen.png', token: false })).status, 401);
+  const unscoped = await f.call(DOWNLOAD, { id: 'screen.png' });
+  assert.equal(unscoped.status, 403);
+  assert.equal(unscoped.body.error, 'insufficient_scope');
+  assert.equal(f.state.fetched.length, 0);
+
+  const revoked = fixture({ systemToken: true });
+  revoked.addFolder('ideation');
+  revoked.addFile('screen.png');
+  revoked.workspace.members[0].status = false;
+  assert.equal((await revoked.call(DOWNLOAD, { id: 'screen.png' })).status, 403);
+  assert.equal(revoked.state.fetched.length, 0);
+});
+
+test('file downloads exclude Trash and cannot switch outside the token workspace', async () => {
+  const f = fixture({ systemToken: true });
+  f.workspaces[1].members.push({ userId: 'alice', status: true, role: 'MEMBER' });
+  f.addFolder('ideation');
+  f.addFolder('trashed', { deletedAt: new Date() });
+  f.addFolder('elsewhere', { workspaceId: 'other' });
+  f.addFile('deleted.png', { deletedAt: new Date() });
+  f.addFile('in-trash.png', { folderId: 'trashed' });
+  f.addFile('outside.png', { folderId: 'elsewhere' });
+
+  for (const [id, query] of [
+    ['deleted.png', ''], ['in-trash.png', ''], ['missing.png', ''], ['outside.png', ''],
+    ['outside.png', '?workspace=other'], ['outside.png', '?workspaceId=other'],
+  ]) {
+    const refused = await f.call(DOWNLOAD, { id, query });
+    assert.equal(refused.status, 404, `${id}${query}`);
+    assert.equal(refused.body.error, 'not_found');
+  }
+  assert.equal(f.state.fetched.length, 0);
+});
 
 test('an agent lists the folders of its workspace and its project, and reads what is in one', async () => {
   const f = fixture();
