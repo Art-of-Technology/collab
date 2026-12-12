@@ -196,7 +196,7 @@ async function main() {
   const args = words.slice(name.split(' ').length);
   const parameters = [...spec.path.matchAll(/:(\w+)/g)].map(m => m[1]);
   if (args.length !== parameters.length || args.some(a => !/^[a-zA-Z0-9_-]+$/.test(a))) throw new CliError('invalid_identifier', `Expected ${parameters.length} ID/key argument(s); only letters, digits, underscores and hyphens allowed.`);
-  const textFiles = ['content', 'description', 'body', 'note'].filter(key => Object.hasOwn(spec.fields, key));
+  const textFiles = ['content', 'description', 'body', 'note', 'ask'].filter(key => Object.hasOwn(spec.fields, key));
   // --project is declared only by a command that reads a project; elsewhere it used to be dropped without a word.
   allowed(options, [...globals.filter(key => key !== 'project' || spec.query.projectId || spec.defaultProject), ...Object.keys(spec.fields).map(flagName), ...Object.keys(spec.query).map(flagName), ...(spec.wait ? ['wait-seconds'] : []), ...Object.keys(spec.localOptions || {}).map(flagName), ...(Object.keys(spec.fields).length && name !== 'issues attach' ? ['input'] : []), ...textFiles.map(key => `${key}-file`), ...(spec.method === 'DELETE' || spec.setupPreview ? ['yes'] : []), ...(spec.seatRun ? [] : ['dry-run']), ...(spec.pagination ? ['all'] : [])]);
   if (spec.method === 'DELETE' && !options.yes && !(spec.deletePreview && options['dry-run'])) throw new CliError('confirmation_required', 'Deletion requires --yes.');
@@ -239,7 +239,7 @@ async function main() {
     if (value !== null && !(type === 'array' ? Array.isArray(value) && value.every(v => typeof v === 'string') : type === 'integer' ? Number.isSafeInteger(value) : typeof value === type)) throw new CliError('invalid_input', 'A JSON field has the wrong type.');
   }
   if (attachmentBytes) body.contentBase64 = attachmentBytes.toString('base64');
-  if (options['ask-file'] !== undefined) {
+  if (name === 'run finish' && options['ask-file'] !== undefined) {
     // The CLI checks only for a readable JSON object; the server judges the shape and names what is wrong in it.
     let ask; try { ask = JSON.parse(await boundedInput(options['ask-file'])); } catch (error) { if (error instanceof CliError) throw error; }
     if (!ask || typeof ask !== 'object' || Array.isArray(ask)) throw new CliError('invalid_input', 'The file given with --ask-file could not be read or is not a JSON object.');
