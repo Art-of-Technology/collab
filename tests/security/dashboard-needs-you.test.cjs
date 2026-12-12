@@ -338,7 +338,7 @@ test('a row of an issue the viewer may not read is never returned', async () => 
   await waiting('trashed', { deletedAt: date(-1) });
   await waiting('wrong-workspace', { workspaceId: 'foreign' });
   await failed('archived-failed', { projectId: 'archived' });
-  await failed('unreadable-failed', { statusId: 'foreign-status' });
+  await failed('unreadable-failed', { state: 'lost', leaseUntil: null, statusId: 'foreign-status' });
   await issue('unreadable-due', { assigneeId: 'viewer', dueDate: date(-1), projectId: 'foreign-project' });
   const result = await read();
   assert.deepEqual(result.counts, { question: 0, review: 0, failed: 0, due: 0 });
@@ -354,7 +354,7 @@ test("My work keeps rows that name the viewer, the viewer's seats or the viewer'
   await waiting('asked-viewer', { askedUser: 'viewer', projectId: 'dormant', assigneeId: 'other-seat-user' });
   await waiting('outside-scope', { projectId: 'dormant', assigneeId: 'other-seat-user' });
   await failed('assigned-to-viewer', { assigneeId: 'viewer', projectId: 'dormant' });
-  await failed('outside-scope-failed', { assigneeId: 'other', projectId: 'dormant' });
+  await failed('outside-scope-failed', { state: 'lost', leaseUntil: null, assigneeId: 'other', projectId: 'dormant' });
   await issue('viewer-due', { assigneeId: 'viewer', dueDate: date(1) });
   await issue('somebody-elses-due', { assigneeId: 'other', dueDate: date(1) });
 
