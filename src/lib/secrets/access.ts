@@ -257,6 +257,25 @@ export function noteAccessWhere(userId: string): Prisma.NoteWhereInput {
   };
 }
 
+/** Conditions for editing a PROJECT note with a direct workspace, evaluated by the mutation. */
+export function projectNoteEditWhere(userId: string): Prisma.NoteWhereInput {
+  return {
+    scope: NoteScope.PROJECT,
+    workspaceId: { not: null },
+    AND: [
+      noteAccessWhere(userId),
+      { OR: [
+        { authorId: userId },
+        { sharedWith: { some: { userId, permission: NoteSharePermission.EDIT } } },
+        { isRestricted: false, workspace: { OR: [
+          { ownerId: userId },
+          { members: { some: { userId, status: true, role: { in: ['ADMIN', 'OWNER'], mode: 'insensitive' } } } },
+        ] } },
+      ] },
+    ],
+  };
+}
+
 /**
  * Quick check if a user can access a note by ID
  * @param userId - ID of the user trying to access

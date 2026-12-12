@@ -9,7 +9,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { userHasWorkspaceAccess } from '@/lib/issue-finder';
-import { noteAccessWhere, noteWorkspaceWhere, canAccessNote, canWriteNoteDestination } from '@/lib/secrets/access';
+import { noteAccessWhere, projectNoteEditWhere, noteWorkspaceWhere, canAccessNote, canWriteNoteDestination } from '@/lib/secrets/access';
 import { noteTagAccessWhere, noteTagConnections } from '@/lib/note-tag-access';
 import { HandoffError, lockSeatWrite, seatWriteGuard } from '@/lib/agent-seats';
 import type { Prisma } from '@prisma/client';
@@ -329,7 +329,14 @@ export const PUT = withAppAuth(
         await lockSeatWrite(tx, context, { project: { workspaceId: context.workspace.id, projectId } });
         const planner = await tx.agentSeat.findUnique({ where: { userId: context.user.id }, select: { role: true } });
         if (planner?.role !== 'planner') throw new HandoffError('seat_scope', 'A seat token may not make this change', 403);
-        return tx.note.update(args);
+        return tx.note.update({
+          ...args,
+          where: {
+            ...args.where,
+            AND: [projectNoteEditWhere(context.user.id)],
+            ...(access.isOwner && { authorId: context.user.id }),
+          },
+        });
       }) : await prisma.note.update(args);
 
       // Fire-and-forget: emit context event for Qdrant sync

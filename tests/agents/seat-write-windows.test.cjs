@@ -110,6 +110,27 @@ test('seat write windows', async t => {
     return false;
   };
 
+  await t.test('project note edit filter follows committed sharing decisions', async () => {
+    const { projectNoteEditWhere } = load('src/lib/secrets/access.ts', deps, globals);
+    const note = await prisma.note.create({ data: {
+      title: 'Plan', content: '', scope: 'PROJECT', projectId: A, workspaceId: 'w', authorId: owner, isRestricted: true,
+    } });
+    const share = await prisma.noteShare.create({ data: {
+      noteId: note.id, userId: person, sharedBy: owner, permission: 'EDIT',
+    } });
+    const editable = tx => tx.note.count({ where: { id: note.id, AND: [projectNoteEditWhere(person)] } });
+    await prisma.$transaction(async tx => {
+      assert.equal(await editable(tx), 1);
+      await prisma.noteShare.update({ where: { id: share.id }, data: { permission: 'READ' } });
+      const changed = await tx.note.updateMany({
+        where: { id: note.id, AND: [projectNoteEditWhere(person)] },
+        data: { content: 'edited' },
+      });
+      assert.equal(changed.count, 0);
+      assert.equal((await tx.note.findUniqueOrThrow({ where: { id: note.id } })).content, '');
+    });
+  });
+
   const devA = await seat('dev-a', A, 'developer');
 
   await t.test("a seat's edit waits for a person's move of the issue to another project and is then refused", async () => {

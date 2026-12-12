@@ -49,7 +49,13 @@ function appNotesHarness() {
         state.reads += page.length; return page;
       },
       count: async ({ where }) => { state.counts++; return rows.filter(row => matches(row, where)).length; },
-      update: async ({ where, data }) => { state.writes++; const row = rows.find(row => row.id === where.id); Object.assign(row, data); return row; },
+      update: async ({ where, data }) => {
+        const row = rows.find(row => matches(row, where));
+        if (!row) throw Object.assign(new Error('Note not found'), { code: 'P2025' });
+        state.writes++;
+        Object.assign(row, data);
+        return row;
+      },
       create: async ({ data }) => { state.writes++; return add('created', data); },
     },
     noteActivityLog: { create: async () => { state.audits++; } },
@@ -328,12 +334,15 @@ test('a planner seat cannot create a workspace or public note', async () => {
   for (const fields of [{}, { scope: 'PROJECT' }, ...['WORKSPACE', 'PUBLIC', 'PERSONAL'].map(scope => ({ scope, projectId: h.project.id }))]) {
     await denied(h, await h.create(fields));
   }
+  assert.equal((await h.create({ projectId: h.project.id })).status, 201);
 });
 
 test('a seat of another role still cannot create a note', async () => {
   const h = seatNotes('developer');
   await denied(h, await h.create({ scope: 'PROJECT', projectId: h.project.id }));
   await denied(h, await h.update({ content: 'new' }));
+  h.state.seat.role = 'planner';
+  assert.equal((await h.create({ projectId: h.project.id })).status, 201);
 });
 
 test('a planner seat updates a note in its own project', async () => {
@@ -359,12 +368,15 @@ test('a retired planner seat cannot write notes', async () => {
   h.state.seat.retiredAt = new Date();
   await denied(h, await h.create({ scope: 'PROJECT', projectId: h.project.id }));
   await denied(h, await h.update({ content: 'new' }));
+  h.state.seat.retiredAt = null;
+  assert.equal((await h.create({ projectId: h.project.id })).status, 201);
 });
 
 test('a seat still cannot delete a note', async () => {
   const h = seatNotes();
   await denied(h, await h.call('context/[id]', 'DELETE', h.note.id));
   assert.ok(h.rows.includes(h.note));
+  assert.equal((await h.update({ content: 'retained' })).status, 200);
 });
 
 
