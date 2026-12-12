@@ -16,6 +16,9 @@ function appNotesHarness() {
     rows.push(row); return row;
   }
   const db = {
+    $transaction: work => work(db),
+    issue: { count: async ({ where }) => (state.issues ?? []).filter(issue => matches(issue, where)).length },
+    $queryRaw: async () => [],
     agentSeat: { findUnique: async ({ where }) => state.seat?.userId === where.userId ? state.seat : null },
     workspace: { findFirst: async ({ where, select }) => {
       if (!matches(workspace, where)) return null;
@@ -362,4 +365,17 @@ test('a seat still cannot delete a note', async () => {
   const h = seatNotes();
   await denied(h, await h.call('context/[id]', 'DELETE', h.note.id));
   assert.ok(h.rows.includes(h.note));
+});
+
+
+test('a whole-workspace planner writes where it has open work', async () => {
+  const h = seatNotes();
+  h.state.seat.projectId = null;
+  const fields = { projectId: h.project.id, scope: 'PROJECT' };
+  await denied(h, await h.create(fields), 'wrong_project');
+  await denied(h, await h.update({ content: 'new' }), 'wrong_project');
+  h.state.issues = [{ assigneeId: 'alice', statusId: null, workspaceId: h.workspace.id,
+    workspace: h.workspace, projectId: h.project.id, project: h.project }];
+  assert.equal((await h.create(fields)).status, 201);
+  assert.equal((await h.update({ content: 'new' })).status, 200);
 });

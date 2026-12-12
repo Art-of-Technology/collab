@@ -11,6 +11,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { userHasWorkspaceAccess } from '@/lib/issue-finder';
 import { noteAccessWhere, noteWorkspaceWhere, canAccessNote, canWriteNoteDestination } from '@/lib/secrets/access';
 import { noteTagAccessWhere, noteTagConnections } from '@/lib/note-tag-access';
+import { HandoffError, lockSeatWrite, seatWriteGuard } from '@/lib/agent-seats';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import { withAppAuth, AppAuthContext } from '@/lib/apps/auth-middleware';
 import { NoteType, NoteScope } from '@prisma/client';
@@ -159,6 +161,10 @@ export const PUT = withAppAuth(
           { status: 403 }
         );
       }
+      const seat = await prisma.agentSeat.findUnique({ where: { userId: context.user.id }, select: { role: true } });
+      if (seat && seat.role !== 'planner') {
+        throw new HandoffError('seat_scope', 'A seat token may not make this change', 403);
+      }
       const { id } = await routeParams.params;
       const access = await canAccessNote(context.user.id, id);
       if (!access.canEdit) {
@@ -206,6 +212,15 @@ export const PUT = withAppAuth(
           { error: 'context_not_found', error_description: 'Context document not found or access denied' },
           { status: 404 }
         );
+      }
+
+      if (seat) {
+        if (existingNote.scope !== NoteScope.PROJECT || !existingNote.projectId ||
+            (updateData.scope !== undefined && updateData.scope !== existingNote.scope) ||
+            (updateData.projectId !== undefined && updateData.projectId !== existingNote.projectId)) {
+          throw new HandoffError('seat_scope', 'A planner may only update notes in their current project', 403);
+        }
+        await seatWriteGuard(prisma, context, existingNote.projectId);
       }
 
       if (!access.isOwner && ['type', 'scope', 'projectId', 'isAiContext', 'aiContextPriority'].some(field => field in updateData)) {
@@ -267,8 +282,9 @@ export const PUT = withAppAuth(
       }
 
       // Update the note
-      const updatedNote = await prisma.note.update({
-        where: { id },
+      const update = (db: Prisma.TransactionClient) => db.note.update({
+        where: { id, ...(seat && { projectId: existingNote.projectId, scope: NoteScope.PROJECT,
+          type: existingNote.type, isEncrypted: false, workspaceId: context.workspace.id }) },
         data: updatePayload,
         select: {
           id: true,
@@ -307,6 +323,14 @@ export const PUT = withAppAuth(
           },
         },
       });
+
+      const projectId = existingNote.projectId;
+      const updatedNote = seat && projectId ? await prisma.$transaction(async tx => {
+        await lockSeatWrite(tx, context, { project: { workspaceId: context.workspace.id, projectId } });
+        const planner = await tx.agentSeat.findUnique({ where: { userId: context.user.id }, select: { role: true } });
+        if (planner?.role !== 'planner') throw new HandoffError('seat_scope', 'A seat token may not make this change', 403);
+        return update(tx);
+      }) : await update(prisma);
 
       // Fire-and-forget: emit context event for Qdrant sync
       emitContextUpdated(
@@ -349,6 +373,15 @@ export const PUT = withAppAuth(
         updatedAt: updatedNote.updatedAt,
       });
     } catch (error) {
+      if (error instanceof HandoffError) {
+        return NextResponse.json({ error: error.code, error_description: error.message }, { status: error.status });
+      }
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'P2025') {
+        return NextResponse.json(
+          { error: 'context_not_found', error_description: 'Context document not found or edit denied' },
+          { status: 404 }
+        );
+      }
       console.error('Error updating context document:', error);
       return NextResponse.json(
         { error: 'server_error', error_description: 'Internal server error' },
@@ -356,7 +389,7 @@ export const PUT = withAppAuth(
       );
     }
   },
-  { requiredScopes: ['context:write'] }
+  { requiredScopes: ['context:write'], seatWrites: true }
 );
 
 /**
