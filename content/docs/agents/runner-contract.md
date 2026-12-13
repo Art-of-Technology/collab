@@ -222,7 +222,8 @@ The session that did the work finishes the run. Needs `issues:write`. A `waiting
 | `usage` | no | What the run cost. See below. |
 
 - `in_review` must carry `reviewRequest` (a review request this seat filed for the issue) or `askedUser` (the id of a person in the workspace).
-- `blocked` must carry `blockedBy` (an issue linked as blocking this one) or `askedUser`. A lead seat may carry neither while its issue has a child issue that is not done: it waits for the children.
+- For `blocked`, name who acts next. Use `askedUser` for a person's user ID (`ask` is optional by default) or `blockedBy` for an open issue linked as blocking this one. For a seat, use its blocking request issue in `blockedBy`.
+- A lead may omit both fields only if at least one open child in the same project is assigned to a person or seat at finish. With no open children or only unassigned ones, an unnamed `blocked` finish returns `422 exit_state_required`. Assign a child or name who acts next and retry.
 - `done` carries none of the three.
 - A review or security request that finishes `done` carries `verdict`, `pullRequest` and `headCommit`; no other finish takes `verdict` or `reviewed`. Collab stores the verdict, the pull request and the commit as fields, on the request's timeline and on that of the issue it was filed for. See [Security review](/docs/agents/seats#security-review).
 - A release seat may add `alsoFinish`: 1 to 20 other release requests to finish with the same note. See [Finish a run](/docs/agents/seats#finish-a-run).

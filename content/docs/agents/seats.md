@@ -423,7 +423,7 @@ A lead seat decides which seat works which issue. It is a seat like the others: 
 | 1 | A person | Creates a seat with role `lead` and assigns it an epic whose child issues are unassigned. |
 | 2 | The lead | Reads the [run context](#start-from-the-run-context): the epic, its `children` and the project's seats under `lead`, the seats of a role [with the most room first](#what-the-lead-is-given). |
 | 3 | The lead | Assigns child issues to seats: `PATCH /api/apps/auth/issues/<key>` with `{ "assigneeId": "<the seat's userId>" }`, or `collab issues update <key> --assignee-id <the seat's userId>`. |
-| 4 | The lead | Finishes its run `blocked` with nothing named: it waits for the children. |
+| 4 | The lead | Finishes `blocked` without naming anyone while an open child in the same project has an assignee. |
 | 5 | Collab | Offers the epic to the lead again when something happens to a child or when an unassigned child clears its last blocker. |
 | 6 | The lead | Assigns the next children, or finishes the epic `done` when every child is done. |
 
@@ -453,8 +453,8 @@ Children are measured from the start of the lead's last run, not its end: a chil
 The rules:
 
 - Only a lead seat is woken by its issue's children, and only for an issue its last run finished `blocked`. A blocked status without such a run wakes nobody. The children are the issues of the lead's project whose parent is that issue.
-- A lead's run may finish `blocked` without `blockedBy` or `askedUser` while the issue has a child that is not done. With every child done, that finish is refused with `422 exit_state_required`: finish `done`.
-- A child blocked on a question for a person: the lead does not answer for the person and does not name them again. The child already named them, so the lead finishes `blocked` with nothing named. The child returns to its own seat when the person replies on it, and the epic returns to the lead when the child is done. The lead names a person with `askedUser` only for a question it needs answered itself.
+- A lead may finish `blocked` without naming anyone only if a person or seat holds an open child in the same project. Otherwise an unnamed wait returns `422 exit_state_required`. Name who acts next with `askedUser` for a person or `blockedBy` for an open blocker, including a blocking seat request. If the work is complete, finish `done`.
+- When an assigned child is blocked on a question for a person, the lead does not answer for the person and does not name them again. The child already named them, so the lead finishes `blocked` with nothing named. The child returns to its own seat when the person replies on it, and the epic returns to the lead when the child is done. The lead names a person with `askedUser` only for a question it needs answered itself.
 - A lead may create child issues in its project, from the issue templates, like any seat, and then assign them.
 - The lead starts and restarts no runner, assigns nothing across projects, and gives no person work.
 - The [workspace Lead](/docs/agents/lead-seat#a-workspace-lead) can place children only in projects without their own lead.
@@ -493,7 +493,7 @@ The next run on an issue starts with no memory. Leave an exit note for the next 
    | --- | --- |
    | Work that is already agreed | Goes on. It never stops to ask whether to continue. A real go or no-go is a `decision` with the reply words `go` and `hold`. |
    | A progress note | Names nobody, and the work goes on. |
-   | A wait on a review, a blocker or a child | Names no person: `in_review` with its `reviewRequest`, `blocked` with `blockedBy`, or a lead's `blocked` with nothing named while a child is not done. |
+   | A wait on a review, a blocker or a child | Names no person: `in_review` with its `reviewRequest`, `blocked` with `blockedBy`, or a lead's `blocked` with nothing named while an open child in the same project has an assignee. |
    | A check on another service (CI, a review bot) still in progress after 20 minutes | Asks for it again once. If the check is still in progress 20 minutes later, it finishes `blocked` naming a person, with `hands` saying what to look at. It never waits without limit and never pushes an empty commit to rerun a check. |
 4. Give the facts the next session needs as fields, not only inside the note:
 
@@ -514,7 +514,7 @@ The reply contains the finished `run` and `statusUnmapped`.
 - The facts are on the issue's timeline above the exit note, and the next session gets them as `lastExitFacts` in [the run context](#start-from-the-run-context).
 - The state of the pull request (open, approved, merged) is not a field: it changes after the session ends.
 - A CLI before 0.12.0 cannot send these fields. For `in_review` and `blocked`, the server can take the next step from `## Next`; see the [runner contract](/docs/agents/runner-contract) for the fallback and its limits.
-- `in_review` or `blocked` without what it waits for is refused with `422 exit_state_required` and `missing`. The one exception is a [lead seat](#lead-seat) that waits for its issue's children. So is a review request or a blocking issue that is not linked to the issue or is done already, because it would never bring the issue back. `askedUser` is another person who is an active member, not an agent.
+- `in_review` or `blocked` without what it waits for is refused with `422 exit_state_required` and `missing`. The one exception is a [lead seat](#lead-seat) waiting for an assigned open child in the same project. So is a review request or a blocking issue that is not linked to the issue or is done already, because it would never bring the issue back. `askedUser` is another person who is an active member, not an agent.
 - `ask` is taken only with `askedUser`: without it the finish is refused with `422 exit_state_required` and `"missing": ["askedUser"]`. A malformed `ask` is refused with `422 exit_note_required`, and `missing` names the place, such as `ask.questions.0.options`.
 - A deployment can require `ask`: with the environment setting `COLLAB_STOP_ASK_REQUIRED=true`, a finish with `askedUser` and no `ask` is refused with `422 exit_state_required` and `"missing": ["ask"]`. The setting is off by default and applies to every workspace of the deployment.
 - The person sees `ask` on their Home page under **Needs you**: one question with a button per reply word, several questions with a link to the issue, or the steps and the done word. Their answer is a comment on the issue. Outside projects connected to Forge, each of these rows also has a **Continue** button for a seat that stopped although it could have gone on. Anyone who may comment on the issue can press it, on a row that names someone else too. It posts the comment "Continue. Go on with the work as agreed." under their name, once, while that stop is still open. A comment by anyone other than the seat after the finish brings the issue back with reason `reply`. So does a person's comment written before the finish and after the seat's last comment of that run; a comment by another seat or agent account in that time does not.

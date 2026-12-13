@@ -208,7 +208,8 @@ test('the shared part keeps its asking rules and says how a seat declares a stop
   assert.match(shared, /Work that is already agreed goes on without asking\. Never stop to ask a person whether to continue\./);
   assert.match(shared, /go or no-go is a Decision with the reply words `go` and `hold`/);
   // 4. A progress note names nobody and the work goes on; only a real wait finishes, with a wait the server takes.
-  assert.match(shared, /A progress note names nobody, and the work goes on\. Only when you actually wait for something, finish with the wait you have: `in_review` naming your review request, or `blocked` naming the blocking issue in `blockedBy`; a lead names nothing while a child is not done\./);
+  assert.match(shared, /A progress note names nobody, and the work goes on\. .*`in_review`.*review request.*`blocked`.*`blockedBy`.*`askedUser`/);
+  assert.match(shared, /Only a lead may name nobody.*only while an open child in the same project is assigned to a person or seat/i);
   // 5. A check that stays in progress: one more ask, then a person, with no endless wait and no empty commit.
   assert.match(shared, /still shows "in progress" after 20 minutes: ask for it again once\. If it still does 20 minutes later, finish as `blocked` naming the person in `askedUser`, as Your hands/);
   assert.match(shared, /Never wait without limit, and never push an empty commit/);
@@ -216,9 +217,11 @@ test('the shared part keeps its asking rules and says how a seat declares a stop
 
 test('a lead names a person only for a question it needs answered itself, never for one a child asked (CLB-1227)', () => {
   const { ROLE_CATALOGUE } = load('src/lib/agent-role-catalogue.ts');
-  const lead = ROLE_CATALOGUE.getRole('lead').platformPrompt;
-  assert.match(lead, /While a child is not done, finish as `blocked` and name nothing\./);
-  assert.match(lead, /For a question only a person can answer and that you yourself need answered, finish as `blocked` with `askedUser` set to \{\{ownerId\}\}; a question a child asked is the child's, so name nobody for it\./);
+  const prompt = ROLE_CATALOGUE.getRole('lead').platformPrompt;
+  const lead = prompt.slice(0, -sharedPart(prompt).length);
+  assert.match(lead, /finish as `blocked` and name nobody only while an open child in the same project is assigned to a person or seat/i);
+  assert.match(lead, /no open child in the same project is assigned.*`askedUser`.*person.*`blockedBy`.*linked blocker.*seat request/i);
+  assert.match(lead, /For a question only a person can answer and that you yourself need answered, finish as `blocked` with `askedUser` set to \{\{ownerId\}\}\. Do not repeat a child's question\./);
 });
 
 test('every built-in role\'s complete text that names --ask-file says what a seat with an older CLI does, and none sends a seat to the command schema (CLB-1227)', () => {
