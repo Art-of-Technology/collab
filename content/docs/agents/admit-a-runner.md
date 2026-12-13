@@ -36,6 +36,8 @@ Choose the scope before you enter a code. For a first test, use **One-seat trial
 6. **Trial used** means the first run started. That run can finish. If no run was saved, Collab keeps its allowance. A run that stops early, loses its lease or has its issue deleted still counts.
 7. To stop the test, choose **Remove**, then **Remove runner**. This disconnects the machine and revokes the tokens it fetched. Other runners stay connected.
 
+If the selected seat is retired, stop the trial. A replacement seat cannot use the old machine's allowance, even if it has the same name or ID. Check both products before arranging another test.
+
 ### First Stech pool test
 
 Collab can run a trial on its own. When using Stech, the two products enforce separate limits. Wait for release approval in both products. Keep everyone signed out of the pool during setup.
