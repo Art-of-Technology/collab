@@ -416,6 +416,14 @@ test('room: a runner reports room for its seats, and a read gives a number, no r
     assert.deepEqual(await seats.noRoomDue(prisma, lone), due);
   });
 
+  await t.test("room per runner: a tokenless company's report does not interrupt personal renewal", async () => {
+    await report(personal, 45);
+    await report(company, 90);
+    await runners.renewRunnerTokens({ workspaceId: 'w', actorId: owner, runnerId: pool.id });
+    await runners.renewRunnerTokens({ workspaceId: 'w', actorId: owner, runnerId: laptop.id });
+    assert.deepEqual([(await listed()).room.room, (await row(lone.id)).room, await seats.noRoomDue(prisma, lone)], [45, 45, null]);
+  });
+
   await t.test("room per runner: the spell opens when no runner has room, and a removed, stale or tokenless runner's figure is not counted", async () => {
     await report(company, 0);
     await report(personal, 0);
@@ -437,5 +445,26 @@ test('room: a runner reports room for its seats, and a read gives a number, no r
     await runners.removeRunner({ workspaceId: 'w', actorId: owner, runnerId: pool.id });
     assert.equal((await listed()).room.room, 25);
     assert.equal((await row(lone.id)).room, 25);
+  });
+
+  await t.test("room per runner: a removed company's report does not interrupt personal renewal", async () => {
+    await report(personal, 45);
+    await runners.renewRunnerTokens({ workspaceId: 'w', actorId: owner, runnerId: laptop.id });
+    assert.deepEqual([(await listed()).room.room, (await row(lone.id)).room, await seats.noRoomDue(prisma, lone)], [45, 45, null]);
+  });
+
+  await t.test("room per runner: replacing the owner's laptop preserves the new reading through renewal", async () => {
+    const fresh = await seat('replacement', 'developer', owner, { byRunner: true });
+    const submit = (credential, room) => runners.fetchSeats(credential, [], {
+      state: 'working', rooms: [{ seat: fresh.id, room, program: 'local' }],
+    });
+    await submit(personal, 90);
+    const replacement = await runner('new-laptop', owner);
+    const current = await runnerOf(owner);
+    await submit(replacement, 45);
+    await runners.renewRunnerTokens({ workspaceId: 'w', actorId: owner, runnerId: current.id });
+    const reading = (await seats.seatsWithRoom(prisma, A)).find(s => s.id === fresh.id).room;
+    assert.deepEqual([reading.room, reading.runner?.id, (await row(fresh.id)).room, await seats.noRoomDue(prisma, fresh)],
+      [45, current.id, 45, null]);
   });
 });
