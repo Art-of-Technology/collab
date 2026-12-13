@@ -42,6 +42,7 @@ export interface AppAuthContext {
   };
   token: {
     type: 'access_token';
+    runnerId: string | null;
     scopes: string[];
     expiresAt: Date | null;
   };
@@ -226,6 +227,7 @@ export async function authenticateAppRequest(
       },
       token: {
         type: 'access_token',
+        runnerId: installation.runnerId,
         scopes: installation.scopes,
         expiresAt: installation.tokenExpiresAt
       }
@@ -430,6 +432,7 @@ async function matchAccessToken(token: string, fingerprint: string, verified?: V
             email: null,
             name: 'System'
           },
+          runnerId: appToken.runnerId ?? null,
           isSystemAppToken: true
         };
       }
@@ -460,6 +463,7 @@ async function matchAccessToken(token: string, fingerprint: string, verified?: V
           scopes: effectiveAppScopes(appToken.scopes, installation.app.scopes, installation.scopes),
           tokenExpiresAt: appToken.tokenExpiresAt,
           installedBy: tokenUser, // Now returns the token's user, not the installer
+          runnerId: null,
           isSystemAppToken: false
         };
       }
