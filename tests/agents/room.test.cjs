@@ -310,4 +310,87 @@ test('room: a runner reports room for its seats, and a read gives a number, no r
     await seat('hand', 'developer', person);
     assert.equal((await row(hand.id)).room, 20);
   });
+
+  const personal = await runner('laptop', owner);
+  const laptop = await runnerOf(owner);
+  const listed = async () => (await seats.seatsWithRoom(prisma, A)).find(s => s.id === lone.id);
+  const report = async (credential, room, state = 'working') => {
+    const runnerId = credential === personal ? laptop.id : pool.id;
+    const have = (await prisma.appToken.findMany({ where: { runnerId, isRevoked: false } })).map(token => token.id);
+    return runners.fetchSeats(credential, have, { state, rooms: [{ seat: lone.id, room, program: credential === personal ? 'local' : 'shared' }] });
+  };
+  await t.test("room per runner: a seat with only its owner's runner reads exactly as before", async () => {
+    await report(personal, 45);
+    assert.deepEqual(await read(lone.id), ['room', 45]);
+    assert.equal((await listed()).room.runner?.id, laptop.id);
+  });
+
+  const pairing = await runners.startPairing('pool');
+  const { runner: pool } = await runners.admitRunner({ workspaceId: 'w', actorId: owner, code: pairing.code, kind: 'company' });
+  const company = pairing.credential;
+  const where = { seatId: lone.id, runnerId: pool.id };
+  const spell = async () => (await prisma.appAuditLog.findFirst({ where: { actorId: lone.userId,
+    action: { in: ['agent_seat.no_room', 'agent_seat.room_back'] } }, orderBy: { createdAt: 'desc' } }))?.action;
+  await t.test("room per runner: each runner's figure is kept, and the seat's room is the largest fresh one from a working runner that holds its token", async () => {
+    await report(personal, 0);
+    await report(company, 90);
+    const stored = await row(lone.id);
+    assert.deepEqual([stored.room, stored.roomProgram], [90, 'shared']);
+    const best = (await listed()).room;
+    assert.deepEqual([best.room, best.at, best.runner.id, best.runner.kind, best.runner.name], [90, stored.roomAt, pool.id, 'company', 'pool']);
+    await report(personal, 40);
+    await report(company, 10);
+    assert.equal((await row(lone.id)).room, 40);
+    assert.equal((await listed()).room.runner.id, laptop.id);
+    const figures = await prisma.agentSeatRoom.findMany({ where: { seatId: lone.id }, orderBy: { room: 'asc' } });
+    assert.deepEqual(figures.map(r => [r.runnerId, r.room]), [[pool.id, 10], [laptop.id, 40]]);
+  });
+
+  await t.test("room per runner: the owner's runner at 0 or paused does not open a no-room spell while the company runner has room", async () => {
+    await report(company, 90);
+    await prisma.agentSeatRoom.updateMany({ where, data: { at: new Date(Date.now() - 5 * MINUTE) } });
+    for (const state of ['working', 'paused']) {
+      await report(personal, 0, state);
+      assert.notEqual(await spell(), 'agent_seat.no_room');
+      assert.equal(await seats.noRoomDue(prisma, lone), null);
+      const found = await listed();
+      assert.equal(found.room.room, 90);
+      assert.equal(seats.byRoom([{ ...found, id: 'another', room: { kind: 'room', room: 80 } }, found])[0].id, lone.id);
+    }
+    await prisma.agentRunner.update({ where: { id: laptop.id }, data: { lastSeenAt: null } });
+    assert.equal(await seats.noRoomDue(prisma, lone), null);
+  });
+
+  await t.test('room per runner: each seat lists token states and figures separately', async () => {
+    await report(personal, 20);
+    await runners.fetchSeats(company, []);
+    await prisma.appToken.updateMany({ where: { runnerId: pool.id, userId: dev.userId }, data: { tokenExpiresAt: new Date(0) } });
+    const map = await runners.seatRunners(prisma, [lone.id, dev.id]);
+    const states = id => Array.from(map.get(id), r => [r.name, r.tokenState, r.room.room]).sort();
+    assert.deepEqual(states(lone.id), [['laptop', 'held', 20], ['pool', 'renewing', 90]]);
+    assert.deepEqual(states(dev.id), [['pool', 'expired', undefined]]);
+  });
+
+  await t.test("room per runner: the spell opens when no runner has room, and a removed, stale or tokenless runner's figure is not counted", async () => {
+    await report(company, 0);
+    await report(personal, 0);
+    assert.equal(await spell(), 'agent_seat.no_room');
+    await report(company, 30);
+    assert.equal(await spell(), 'agent_seat.room_back');
+    await report(personal, 25);
+    await report(company, 90);
+    await prisma.agentSeatRoom.updateMany({ where, data: { at: new Date(Date.now() - 16 * MINUTE) } });
+    assert.equal((await listed()).room.room, 25);
+    await report(company, 90);
+    const tokens = { runnerId: pool.id, userId: lone.userId };
+    for (const data of [{ tokenExpiresAt: new Date(0) }, { isRevoked: true }]) {
+      await prisma.appToken.updateMany({ where: tokens, data });
+      assert.equal((await listed()).room.room, 25);
+      await report(company, 90);
+      assert.equal((await listed()).room.room, 90);
+    }
+    await runners.removeRunner({ workspaceId: 'w', actorId: owner, runnerId: pool.id });
+    assert.equal((await listed()).room.room, 25);
+    assert.equal((await row(lone.id)).room, 25);
+  });
 });
