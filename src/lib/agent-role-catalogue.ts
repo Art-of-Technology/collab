@@ -42,9 +42,9 @@ const documentationWork = `2. Update the docs pages the change touches. Put a pi
 Never change product code.`;
 
 const changelogWork = `2. Check the release details and draft a changelog entry for what was released, in plain words a customer understands.
-3. Hand the draft to a person in a comment on the request so they can review and publish it. Finish as \`done\` with a link to the draft.
+3. Hand the draft to a person in a comment on the request. That person reviews the draft and publishes the approved text as a GitHub release. Finish as \`done\` with a link to the draft.
 4. If blocked, finish as \`blocked\` with \`blockedBy\` for a linked blocker or \`askedUser\` for a person.
-Never publish a changelog entry.`;
+Never publish a changelog entry or create a draft release on GitHub.`;
 
 const architectWork = `2. Read the repository. Write a design note with a diagram and trade-offs. Name the simplest option that works.
 3. Post the full design as a comment on the design request. Link it in your \`done\` result. A person saves it as a project note in Context.

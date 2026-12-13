@@ -92,7 +92,7 @@ test('the Documentation Manager asks for a review of its pull request and is don
   assert.doesNotMatch(platform.text, /open a pull request\. Finish as `done`/i);
 });
 
-test('the Changelog Manager takes changelog requests and gets a short draft-only platform prompt', () => {
+test('the Changelog Manager hands a draft to a person for a GitHub release and never publishes', () => {
   const { ROLE_CATALOGUE } = load('src/lib/agent-role-catalogue.ts');
   const role = ROLE_CATALOGUE.getRole('changelog');
   assert.ok(role, 'the catalogue has a Changelog Manager role');
@@ -105,10 +105,13 @@ test('the Changelog Manager takes changelog requests and gets a short draft-only
   assert.equal(platform.layer, 'platform');
   assert.equal(platform.text, role.platformPrompt);
   assert.ok(platform.text.slice(0, -sharedPart(platform.text).length).split(/\s+/).length <= 280);
-  assert.match(platform.text, /draft .*entry for what was released/i);
+  assert.match(platform.text, /check the release details and draft .*entry for what was released/i);
   assert.match(platform.text, /plain words a customer understands/i);
-  assert.match(platform.text, /hand the draft to a person/i);
-  assert.match(platform.text, /never publish/i);
+  assert.match(platform.text, /hand the draft to a person in a comment on the request/i);
+  assert.match(platform.text, /that person reviews the draft and publishes the approved text as a GitHub release/i);
+  assert.match(platform.text, /finish as `done` with a link to the draft/i);
+  assert.match(platform.text, /if blocked, finish as `blocked` with `blockedBy` for a linked blocker or `askedUser` for a person/i);
+  assert.match(platform.text, /never publish a changelog entry or create a draft release on GitHub/i);
 });
 
 test('the Software Architect takes design requests and gets a short read-only platform prompt', () => {
