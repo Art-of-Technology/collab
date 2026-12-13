@@ -302,13 +302,13 @@ export const saysNoRoom = (seat: { room: number | null; roomAt: Date | null }, s
   (!!state && state !== 'working') || (seat.room !== null && seat.room <= 0 && !!seat.roomAt && seat.roomAt.getTime() > now.getTime() - ROOM_FRESH_MS);
 
 type RoomSource = RunnerIdentity & RunnerStatus & Figure & {
-  seatId: string; admittedAt: Date; tokens: number; usable: number; legacy: boolean; shared: boolean;
+  seatId: string; admittedAt: Date; tokens: number; usable: number; legacy: boolean;
 };
 
 /** Read all candidates together. Renewals count once, and a revoked token cannot bring back a cached winner.
  * Before a seat's first per-runner report its old figure belongs to the personal runner alone. */
 export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported?: Set<string>) {
-  type SourceRow = RoomSource & { cached: number | null; cachedProgram: string | null; cachedAt: Date | null };
+  type SourceRow = RoomSource & { shared: boolean; cached: number | null; cachedProgram: string | null; cachedAt: Date | null };
   const sources = seatIds.length ? await db.$queryRaw<SourceRow[]>`
     SELECT s.id AS "seatId", r.id, r.name, r.kind, r.state, r."lastSeenAt", r."admittedAt",
       s.room AS cached, s."roomProgram" AS "cachedProgram", s."roomAt" AS "cachedAt",
@@ -326,12 +326,12 @@ export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported
       AND (r.kind = 'person' OR t.tokens > 0)
     ORDER BY f.at DESC NULLS LAST, r."admittedAt" DESC, r.id` : [];
   const rows = new Map(seatIds.map(id => [id, [] as RoomSource[]]));
-  for (const { cached, cachedAt, cachedProgram, ...row } of sources) {
+  for (const { shared, cached, cachedAt, cachedProgram, ...row } of sources) {
     if (row.kind === 'person' && row.legacy) {
       row.room = cached;
       row.roomAt = cachedAt;
       row.roomProgram = cachedProgram;
-    } else if (row.kind === 'person' && !row.shared && !reported?.has(row.seatId)
+    } else if (row.kind === 'person' && !shared && !reported?.has(row.seatId)
       && cached === row.room && cachedProgram === row.roomProgram && cachedAt && row.roomAt && cachedAt < row.roomAt) {
       // When both columns describe the same personal reading, respect the earlier freshness
       // deadline. A newly submitted figure always has its own clock.
@@ -342,11 +342,11 @@ export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported
   return rows;
 }
 
-/** With only the owner's runner the seat columns retain their original meaning, even on a
- * state-only ask or while revoked tokens await replacement. Never substitute them once another runner has supplied a figure. */
+/** Keep the lone owner's own reading during token renewal. Historical reports from
+ * removed runners or companies without tokens don't make this seat shared. */
 function personalRoom(rows: RoomSource[]) {
   const row = rows[0];
-  return rows.length === 1 && row.kind === 'person' && !row.shared && (row.usable || !row.tokens) ? row : null;
+  return rows.length === 1 && row.kind === 'person' && (row.usable || !row.tokens) ? row : null;
 }
 
 export function runnerRoom(source: RoomSource, now: Date): SeatRoom {
