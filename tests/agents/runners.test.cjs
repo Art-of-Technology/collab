@@ -713,6 +713,13 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     const box = await company('pool');
     const [, result] = await ask(box.credential);
     assert.deepEqual(result.seats.map(row => row.name).sort(), ['ada', 'ben']);
+    assert.deepEqual([result.runner.kind, result.runner.ownerId, result.runner.trial], ['company', null, undefined]);
+    const owners = seats => seats.map(row => [row.name, row.ownerId]).sort();
+    const expectedOwners = [['ada', lvMember], ['ben', lvAdmin]];
+    assert.deepEqual(owners(result.seats), expectedOwners);
+    const [, held] = await ask(box.credential, result.seats.map(row => row.tokenId));
+    assert.deepEqual(owners(held.seats), expectedOwners);
+    assert.ok(held.seats.every(row => row.token === undefined));
     for (const row of result.seats) assert.equal(await me(row.token), 200);
     const count = async () => (await list(lvMember))[1].company.find(row => row.id === box.id).seats;
     assert.equal(await count(), 2);
