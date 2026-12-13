@@ -306,6 +306,7 @@ type RoomSource = RunnerIdentity & RunnerStatus & Figure & {
 };
 
 /** Read all candidates together. Renewals count once, and a revoked token cannot bring back a cached winner.
+ * A spent trial or one bound to another seat supplies no room, but `seatRunners` still needs its token state.
  * Before a seat's first per-runner report its old figure belongs to the personal runner alone. */
 export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported?: Set<string>) {
   type SourceRow = RoomSource & { shared: boolean; cached: number | null; cachedProgram: string | null; cachedAt: Date | null };
@@ -359,7 +360,7 @@ export function runnerRoom(source: RoomSource, now: Date): SeatRoom {
   return result.kind === 'room' ? { ...result, runner: { id, name, kind } } : result;
 }
 
-/** Fresh figures (including zero) take precedence over missing readings. If there are none,
+/** Among eligible runners, fresh figures (including zero) take precedence over missing readings. If there are none,
  * a working runner makes the seat unknown even when a second runner is paused. */
 export function bestRoom(sources: RoomSource[], now: Date) {
   const personal = personalRoom(sources);
@@ -408,12 +409,13 @@ export async function markNoRoom(tx: Prisma.TransactionClient, workspaceId: stri
 }
 
 /**
- * For a seat that has no room now (`seatRoom`): the moment it had had none for `wait`, from which its work leaves it:
- * `NO_ROOM_MOVE_MS` for work no run has started on, `STARTED_MOVE_MS` for started work. Null when Collab cannot tell
- * since when. A runner that is offline has had none since its last call: the `IDLE_MS` of silence that made it offline
- * count toward the wait and are not waited for a second time. With no runner it is counted from when the last one was
- * removed, or from the seat's first day. Otherwise the runner said so, and the seat's open spell says since when
- * (`markNoRoom`); a seat with no open spell is not moved from.
+ * Earliest time work can move from a seat with no room. Allow `NO_ROOM_MOVE_MS` for unstarted work and
+ * `STARTED_MOVE_MS` for started work. Return null if Collab cannot establish a period without room.
+ * With no eligible runner, count from seat creation or the last runner removal affecting this seat, whichever
+ * came later. If all eligible runners are offline, the silence since the last call counts toward both `IDLE_MS` and
+ * the wait. Otherwise use the open spell from `markNoRoom`, or return null if there is none.
+ * A trial may have supplied room in the meantime. Allow the full wait after this seat's latest trial checkout
+ * even if the runner's token has since been revoked.
  */
 export async function noRoomDue(db: DB, seat: { id: string; userId: string; workspaceId: string; ownerId: string | null; createdAt: Date }, now = new Date(),
   wait = NO_ROOM_MOVE_MS): Promise<Date | null> {
