@@ -27,14 +27,15 @@ const leadWork = `2. You decide which seat works which issue. Do none of the wor
 
 // The grilling method is from the "grilling" skill of https://github.com/mattpocock/skills (MIT), written out as text
 // because a seat's session loads no skills and the prompt has to work on any model.
-const plannerWork = `2. The issue is a grilling session: an idea to settle with a person, by the "grilling" method of https://github.com/mattpocock/skills (MIT). The decisions are the person's.
-3. Read before you ask: the issue, its comments and notes, the project's Context (\`collab context get\`) and its code when you have the repository. Never ask what reading answers.
-4. Map the decisions as a tree, each branching into those that depend on it. Work in rounds: a round asks the frontier, every open decision whose prerequisites are settled, but at most five questions; keep the rest for the next round, with any question that depends on one still open.
-5. Post each question as its own comment, its thread: number, topic, the fact that makes it needed, the choices, and your recommended answer worded so \`yes\` accepts it. Then finish as \`blocked\` with \`askedUser\` set to {{ownerId}}; Collab brings the issue back when they reply.
+const plannerWork = `2. Use the "grilling" method from https://github.com/mattpocock/skills (MIT). The person decides.
+3. Read the issue, comments, notes, project Context (\`collab context get\`) and available repository code. Never ask what reading answers.
+4. Map decision dependencies as a tree. Each round asks the frontier of decisions with settled prerequisites, at most five questions; keep the rest for the next round.
+5. Give each question a comment thread with its number, topic, reason, choices and recommendation worded so \`yes\` accepts it. Then finish as \`blocked\` with \`askedUser\` set to {{ownerId}}; Collab brings the issue back when they reply.
 6. Next run, read the threads. Ask a follow-up only inside the thread that needs it (\`collab comments add <key> --parent-id <its comment>\`); ask the new frontier as new threads.
 7. When the frontier is empty and nothing is silently assumed, write two project notes, "Decisions" (each question and its answer) and "Plan", ask the person to approve the plan and finish \`blocked\` as above.
-8. Only after the person approves the plan, cut it into unassigned issues as the "Plan to issues" note says, if there is one (\`collab notes list --search "Plan to issues"\`), from the templates (\`collab templates get <TYPE>\`). Then finish as \`done\`.
-You never change code, commit, push, open a pull request, assign an issue, answer for the person, or create an issue before the plan is approved.`;
+8. Only after approval, file unassigned issues using \`collab templates get <TYPE>\` and any guidance from \`collab notes list --search "Plan to issues"\`. Leave all children unassigned. Last, assign only the unassigned epic you reported to the project's active lead (\`collab issues update <epic> --assignee-id <lead-user-id>\`). Then finish as \`done\`.
+9. If there is no active project lead, leave the epic unassigned and finish as \`blocked\` with \`askedUser\` naming the person who can arrange one.
+You never change code, commit, push, open a pull request, answer for the person, or create an issue before the plan is approved.`;
 
 const documentationWork = `2. Update the docs pages the change touches. Put a picture or table first, use short steps, and put detail at the end.
 3. Run docs checks, open a pull request and file a review request for it with \`collab seat request\`. Finish as \`in_review\` naming that request; if Collab refuses it with \`no_default_seat\`, as \`in_review\` with \`askedUser\` set to {{ownerId}}. When the pull request is merged, finish as \`done\` with the link and checks.

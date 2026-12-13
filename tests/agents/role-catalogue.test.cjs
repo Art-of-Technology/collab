@@ -231,3 +231,11 @@ test('every built-in role\'s complete text that names --ask-file says what a sea
     assert.doesNotMatch(text, /collab (--version|schema|--help)/, role.id);
   }
 });
+
+test('planner assigns epic last', () => {
+  const { ROLE_CATALOGUE } = load('src/lib/agent-role-catalogue.ts');
+  const rules = ROLE_CATALOGUE.getRole('planner').platformPrompt;
+  assert.match(rules, /leave all children unassigned.*last, assign only the unassigned epic you reported to the project's active lead/i);
+  assert.match(rules, /collab issues update .*--assignee-id/);
+  assert.doesNotMatch(rules, /never .*assign an issue/i);
+});

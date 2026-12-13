@@ -44,6 +44,12 @@ test("a system admin edits a role's platform prompt, with a history", async t =>
     select: { id: true, role: true, version: true, text: true, reason: true, createdById: true, createdAt: true } });
   const developer = async () => (await readPlatformPrompts()).roles.find(role => role.id === 'developer');
 
+  await t.test('missing lead names a person', async () => {
+    const view = await readRoleInstructions(member, 'w');
+    const rules = view.roles.find(role => role.id === 'planner').platform;
+    assert.match(rules, /no active project lead.*blocked.*askedUser.*person who can arrange one/i);
+  });
+
   await t.test('with no edit, every role is in force as the repository ships it', async () => {
     const view = await readPlatformPrompts();
     assert.deepEqual(plain(view.roles.map(role => role.id)), plain(ROLE_CATALOGUE.roles.map(role => role.id)));
