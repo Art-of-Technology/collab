@@ -100,6 +100,21 @@ test("a refused send logs Resend's error name and message and nothing of the req
   assert.doesNotMatch(JSON.stringify(f.logs), /recipient@example\.test|Private subject|Private body|Private text|test-resend-key/);
 });
 
+test('a refusal that repeats what was sent is logged with that removed', async () => {
+  // Resend may answer with the key, the recipient, the subject or a body it refused. Each is cut out; the rest stays.
+  const f = fixture({ response: new Response(JSON.stringify({
+    statusCode: 422, name: 'validation_error for test-resend-key',
+    message: 'Rejected recipient@example.test, "Private subject", <p>Private body</p> and Private text',
+  }), { status: 422 }) });
+  const result = await f.sendEmail({ to: 'recipient@example.test', subject: 'Private subject', html: '<p>Private body</p>', text: 'Private text' });
+  assert.equal(result.success, false);
+  assert.equal(result.error, 'The email service did not accept the message. Please retry from workspace invitations.');
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.logs.map(([line, fields]) => [line, { ...fields }]), [[
+    'Resend email request failed', { status: 422, name: 'validation_error for [removed]', message: 'Rejected [removed], "[removed]", [removed] and [removed]' },
+  ]]);
+});
+
 test('unsuccessful headers report rejection without leaking provider details or retrying', async () => {
   for (const options of [
     { response: new Response(JSON.stringify({ message: 'private provider detail' }), { status: 403 }) },
