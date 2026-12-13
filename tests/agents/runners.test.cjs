@@ -33,7 +33,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
   const tokens = load('src/lib/agent-tokens.ts', { crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/apps/crypto': crypto }, { Buffer, Date });
   const assignee = load('src/lib/issue-assignee.ts', { './agent-handoffs': handoffs });
   const seats = load('src/lib/agent-seats.ts', { '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens, '@/lib/issue-assignee': assignee }, { Date });
-  const runners = load('src/lib/agent-runners.ts', { crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens }, { Date });
+  const runners = load('src/lib/agent-runners.ts', { '@/lib/agent-seats': seats, crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens }, { Date });
   const middleware = load('src/lib/apps/auth-middleware.ts', { crypto: require('node:crypto'), 'next/server': response,
     '@/lib/apps/crypto': crypto, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'), '@/lib/post-access': load('src/lib/post-access.ts'),
     '@/lib/auth-error-diagnostics': load('src/lib/auth-error-diagnostics.ts'), '@/lib/prisma': { prisma } }, globals);
@@ -646,6 +646,130 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     assert.equal(status, 200);
     assert.ok(!view.runners.some(row => row.ownerId === peer));
     await setBothRoles('OWNER');
+  });
+
+  const company = async (name, as = lvAdmin) => {
+    const pairing = await pair(name);
+    const [status, body] = await admit(as, { code: pairing.code, kind: 'company' }, 'lv');
+    assert.equal(status, 201, JSON.stringify(body));
+    assert.deepEqual([body.runner.kind, body.runner.ownerId, body.replaced], ['company', null, []]);
+    return { ...body.runner, credential: pairing.credential };
+  };
+
+  await t.test('company runner: an Admin admits one by its code, a member is refused, and no other runner is ended', async () => {
+    const member = await pair('member');
+    assert.equal((await admit(lvMember, { code: member.code, kind: 'company' }, 'lv'))[0], 403);
+    assert.equal((await admit(lvMember, { code: member.code }, 'lv'))[0], 201);
+    const personal = await pair('admin');
+    assert.equal((await admit(lvAdmin, { code: personal.code }, 'lv'))[0], 201);
+    const first = await company('first');
+    const second = await company('second');
+    for (const box of [personal, first, second]) assert.equal((await ask(box.credential))[0], 200);
+    const row = await prisma.agentRunner.findUniqueOrThrow({ where: { id: first.id } });
+    assert.deepEqual([row.admittedById, row.kind, row.ownerId], [lvAdmin, 'company', null]);
+    const audit = await prisma.appAuditLog.findMany({ where: { workspaceId: 'lv', action: 'agent_runner.admitted', actorId: lvAdmin } });
+    assert.ok(audit.some(log => log.details.runnerId === first.id && log.details.kind === 'company'));
+    for (const as of [lvMember, lvAdmin, lvOwner, primary]) {
+      const [, view] = await list(as);
+      assert.equal(view.mayManageCompany, as !== lvMember);
+      assert.deepEqual(view.company.map(row => row.name).sort(), ['first', 'second']);
+      assert.ok(view.runners.every(row => row.ownerId));
+    }
+    assert.equal((await post(goodbyeRoute.POST, first.credential, {}))[0], 200);
+    assert.equal((await ask(first.credential))[0], 401);
+    assert.equal(await remove(primary, second.id), 200);
+  });
+
+  const project = 'cpoolproject1', another = 'cpoolproject2', archived = 'cpoolproject3';
+  await prisma.project.createMany({ data: [project, another, archived].map((id, i) =>
+    ({ id, name: id, slug: id, issuePrefix: ['PA', 'PB', 'PC'][i], workspaceId: 'lv' })) });
+  const poolSeat = async (name, ownerId, projectId = project, byRunner = true) =>
+    (await seat(name, 'developer', ownerId, { workspaceId: 'lv', actorId: primary, projectId, byRunner })).seat;
+  const ada = await poolSeat('ada', lvMember), ben = await poolSeat('ben', lvAdmin, another);
+
+  await t.test('company runner: it fetches a token for every owned runner-run seat of the workspace and none for a seat without an owner, a hand-run seat, a retired seat or an archived project', async () => {
+    await poolSeat('manual', lvMember, project, false);
+    const orphan = await poolSeat('orphan', lvMember), retired = await poolSeat('retired', lvMember);
+    await prisma.agentSeat.update({ where: { id: orphan.id }, data: { ownerId: null } });
+    await prisma.agentSeat.update({ where: { id: retired.id }, data: { retiredAt: new Date() } });
+    await poolSeat('archived', lvMember, archived);
+    await prisma.project.update({ where: { id: archived }, data: { isArchived: true } });
+    const box = await company('pool');
+    const [, result] = await ask(box.credential);
+    assert.deepEqual(result.seats.map(row => row.name).sort(), ['ada', 'ben']);
+    for (const row of result.seats) assert.equal(await me(row.token), 200);
+    const count = async () => (await list(lvMember))[1].company.find(row => row.id === box.id).seats;
+    assert.equal(await count(), 2);
+    const active = status => prisma.workspaceMember.updateMany({ where: { workspaceId: 'lv', userId: lvAdmin }, data: { status } });
+    // The admitting Admin leaves after selection. Both a fresh ask and a runner holding tokens lose just that seat.
+    for (const have of [[], result.seats.map(row => row.tokenId)]) {
+      try {
+        const [, changed] = await afterRead(prisma.agentSeat, 'findMany', () => active(false), () => ask(box.credential, have));
+        assert.deepEqual(changed.seats.map(row => row.id), [ada.id]);
+      } finally { await active(true); }
+    }
+    await active(false);
+    try {
+      assert.deepEqual((await ask(box.credential))[1].seats.map(row => row.id), [ada.id]);
+      assert.equal(await count(), 1);
+      assert.equal(await prisma.appToken.count({ where: { runnerId: box.id, userId: ben.userId } }), 1);
+    } finally { await active(true); }
+    assert.equal(await remove(lvOwner, box.id), 200);
+  });
+
+  const personalBox = async () => {
+    const box = await pair('personal');
+    assert.equal((await admit(lvMember, { code: box.code }, 'lv'))[0], 201);
+    return box;
+  };
+  const fetchAda = async (box, have = []) => (await ask(box.credential, have))[1].seats.find(row => row.id === ada.id);
+  await t.test("company runner: the owner's runner keeps its token and its renewal beside the company runner's", async () => {
+    const personal = await personalBox(), own = await fetchAda(personal);
+    const box = await company('shared'), shared = await fetchAda(box);
+    assert.equal(await me(shared.token), 200);
+    assert.equal(await me(own.token), 200);
+    const state = async () => (await runners.fetchedBy(prisma, [ada.userId])).get(ada.userId).state;
+    assert.equal(await state(), 'held');
+    await prisma.appToken.updateMany({ where: { id: { in: [own.tokenId, shared.tokenId] } }, data: { tokenExpiresAt: new Date(Date.now() + 86400000) } });
+    const next = await fetchAda(personal, [own.tokenId]), replacement = await fetchAda(box, [shared.tokenId]);
+    assert.equal(await state(), 'renewing');
+    assert.equal(await me(replacement.token), 200);
+    assert.equal(await me(shared.token), 401);
+    assert.equal(await me(own.token), 200);
+    assert.equal(await me(next.token), 200);
+    assert.equal(await me(own.token), 401);
+    assert.equal(await me(replacement.token), 200);
+    assert.equal(await state(), 'held');
+    assert.equal(await remove(lvAdmin, box.id), 200);
+  });
+
+  await t.test('company runner: removing or renewing it revokes only its own tokens, at once', async () => {
+    const own = await fetchAda(await personalBox());
+    const box = await company('renew'), shared = await fetchAda(box);
+    for (const as of [lvMember, stranger]) {
+      assert.equal(await remove(as, box.id), 404);
+      assert.equal(await renew(as, box.id), 404);
+    }
+    assert.equal(await me(shared.token), 200);
+    assert.equal(await renew(lvAdmin, box.id), 200);
+    assert.equal(await me(shared.token), 401);
+    assert.equal(await me(own.token), 200);
+    const fresh = await fetchAda(box);
+    assert.equal(await me(fresh.token), 200);
+    assert.equal(await remove(lvAdmin, box.id), 200);
+    assert.equal((await ask(box.credential))[0], 401);
+    assert.equal(await me(fresh.token), 401);
+    assert.equal(await me(own.token), 200);
+  });
+
+  await t.test('company runner: a room figure it reports is not stored yet and is answered under notStored', async () => {
+    const box = await company('rooms');
+    await prisma.agentSeat.update({ where: { id: ada.id }, data: { room: 40 } });
+    const [, result] = await post(fetchRoute.POST, box.credential, { state: 'paused', rooms: [{ seat: ada.id, room: 90, program: 'x' }] });
+    assert.deepEqual(result.notStored, [ada.id]);
+    assert.equal((await prisma.agentSeat.findUniqueOrThrow({ where: { id: ada.id } })).room, 40);
+    assert.equal((await list(lvMember))[1].company.find(row => row.id === box.id).state, 'paused');
+    assert.equal(await prisma.appAuditLog.count({ where: { workspaceId: 'lv', action: 'agent_seat.no_room' } }), 0);
   });
 
   await t.test('deleting the workspace during a runner list excludes delegated runners', async () => {
