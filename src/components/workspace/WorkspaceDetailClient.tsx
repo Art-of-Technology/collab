@@ -20,6 +20,7 @@ import { workspaceMembersKeys } from "@/hooks/queries/useWorkspaceMembers";
 import { useWorkspacePermissions } from "@/hooks/use-workspace-permissions";
 import { useCanInviteMembers, useCanManageMembers } from "@/hooks/use-permissions";
 import PageHeader from "@/components/layout/PageHeader";
+import WorkspaceTransfer from "./WorkspaceTransfer";
 import MemberRow from "./MemberRow";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/hooks/use-toast";
@@ -36,12 +37,20 @@ export default function WorkspaceDetailClient({ workspaceId, initialWorkspace }:
   const [deleteConfirmation, setDeleteConfirmation] = useState("");
   const [isDeleting, setIsDeleting] = useState(false);
   const [memberMessage, setMemberMessage] = useState("");
+  const [transferOpen, setTransferOpen] = useState(false);
   const [openMemberId, setOpenMemberId] = useState<string | null>(null);
   const router = useRouter();
   const queryClient = useQueryClient();
 
   // Fetch workspace data with TanStack Query
   const { data: workspace, isLoading, isError, error } = useDetailedWorkspaceById(workspaceId);
+
+  // Someone else may have transferred this workspace while the detail query was still fresh.
+  useEffect(() => {
+    if (activeTab === "members") {
+      queryClient.invalidateQueries({ queryKey: workspaceKeys.detailedWorkspace(workspaceId) }, { cancelRefetch: false });
+    }
+  }, [activeTab, queryClient, workspaceId]);
 
   // Check if user can manage workspace permissions and members
   const { isWorkspaceAdmin, isWorkspaceOwner } = useWorkspacePermissions();
@@ -81,6 +90,18 @@ export default function WorkspaceDetailClient({ workspaceId, initialWorkspace }:
     if (patch === null || "status" in patch) {
       queryClient.invalidateQueries({ queryKey: workspaceMembersKeys.byWorkspace(current.id) });
     }
+  };
+
+  // Keep the dialog locked through the refresh, even if the server refused the transfer.
+  const handleTransferResult = async (message: string) => {
+    const keys = new Set<string>([current.id, current.slug, workspaceId]);
+    await Promise.all([
+      ...Array.from(keys, key => queryClient.invalidateQueries({ queryKey: workspaceKeys.detailedWorkspace(key) })),
+      queryClient.invalidateQueries({ queryKey: workspaceMembersKeys.byWorkspace(current.id) }),
+    ]);
+    setMemberMessage(message);
+    setOpenMemberId(null);
+    setTransferOpen(false);
   };
 
   // Handler for opening delete dialog
@@ -279,6 +300,14 @@ export default function WorkspaceDetailClient({ workspaceId, initialWorkspace }:
               )}
               {[["People", false], ["Agents", true]].map(([group, agents]) => {
                 const rows = current.members.filter((member: any) => member.agent === agents);
+                // A primary owner can hold authority without a membership. Transfer restores it.
+                if (!agents && current.viewerLevel === "PRIMARY_OWNER" && current.owner &&
+                    !current.members.some((member: any) => member.level === "PRIMARY_OWNER")) {
+                  rows.unshift({
+                    id: `owner-${current.owner.id}`, user: current.owner, level: "PRIMARY_OWNER", role: "OWNER",
+                    status: true, agent: false, mayAct: false, mayManage: false, mayRemove: false,
+                  });
+                }
                 if (agents && rows.length === 0) return null;
                 return (
                   <section key={group as string} aria-label={group as string} className="mb-4">
@@ -296,6 +325,10 @@ export default function WorkspaceDetailClient({ workspaceId, initialWorkspace }:
                           canSeeOtherWorkspaces={canManageMembers}
                           open={openMemberId === member.id}
                           onOpen={(open) => setOpenMemberId(open ? member.id : null)}
+                          onTransfer={current.viewerLevel === "PRIMARY_OWNER" ? () => {
+                            setMemberMessage("");
+                            setTransferOpen(true);
+                          } : undefined}
                           onChange={handleMemberChange}
                           onMessage={setMemberMessage}
                         />
@@ -304,6 +337,16 @@ export default function WorkspaceDetailClient({ workspaceId, initialWorkspace }:
                   </section>
                 );
               })}
+              {(current.viewerLevel === "PRIMARY_OWNER" || current.viewerLevel === "OWNER") && (
+                <WorkspaceTransfer
+                  key={`${current.id}:${current.viewerLevel}`}
+                  workspaceId={current.id}
+                  workspaceName={current.name}
+                  open={transferOpen && current.viewerLevel === "PRIMARY_OWNER"}
+                  onClose={() => setTransferOpen(false)}
+                  onResult={handleTransferResult}
+                />
+              )}
             </CardContent>
           </Card>
         </TabsContent>

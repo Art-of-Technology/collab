@@ -210,6 +210,7 @@ async function writeSeatRow(tx: Prisma.TransactionClient, input: SeatInput, role
     customRoleId: input.customRoleId ?? null,
     ...(!same && { room: null, roomProgram: null, roomAt: null }) };
   const seat = await tx.agentSeat.upsert({ where: { userId: account.id }, create: { ...data, userId: account.id }, update: data });
+  if (existing && !same) await tx.agentSeatRoom.deleteMany({ where: { seatId: seat.id } });
   // An account that had work before it took this seat keeps only what the seat may hold.
   const unassigned = same ? [] : await unassignOpen(tx, seat, input.actorId, 'seat_created', { projectId: input.projectId, role: seat.role });
   await tx.appAuditLog.create({ data: {
@@ -265,20 +266,23 @@ export async function requireSeat(db: DB, context: Pick<AppAuthContext, 'user'>)
 /** What a read of a seat's room gives: a number, no room, or unknown. The last two say why. */
 // `live` marks an unknown seat whose runner is seen and working: by the runner's own rules that is a seat whose next
 // program is signed in, not held, and simply has no fresh reading.
-export type SeatRoom = { kind: 'room'; room: number; program: string | null; at: Date } | { kind: 'no_room' | 'unknown'; reason: string; live?: true };
+type RunnerIdentity = { id: string; name: string; kind: string };
+type RunnerStatus = { state: string | null; lastSeenAt: Date | null };
+type Figure = { room: number | null; roomProgram: string | null; roomAt: Date | null };
+type Unavailable = { kind: 'no_room' | 'unknown'; reason: string; live?: true };
+type Reading = { kind: 'room'; room: number; program: string | null; at: Date };
+export type SeatRoom = (Reading & { runner: RunnerIdentity }) | Unavailable;
 
-/**
- * A seat's room, for everything that shows it or places work by it. `runner` is the runner of the seat's person: the
- * one admitted for the seat's owner in the seat's workspace and not removed, or null when there is none. A number
- * needs a figure newer than `ROOM_FRESH_MS` and above 0, from a runner that asked within `IDLE_MS` and did not say it
- * is paused or full; a runner that never reported a state counts as working. What the runner says about itself comes
- * before the figure: a paused runner's seat has no room however fresh its figure is. Unknown means "place the work as
- * before": a seat run by hand, a seat nothing was reported for, and a figure that is too old.
- */
-export function seatRoom(seat: { byRunner: boolean; room: number | null; roomProgram: string | null; roomAt: Date | null },
-  runner: { state: string | null; lastSeenAt: Date | null } | null, now = new Date()): SeatRoom {
-  const none = (reason: string): SeatRoom => ({ kind: 'no_room', reason }), unknown = (reason: string): SeatRoom => ({ kind: 'unknown', reason });
+type RoomSeat = Figure & { byRunner: boolean };
+
+/** Placement supplies all token holders. Older callers with only the owner's status still
+ * read the cached columns and keep the single-runner response shape. */
+export function seatRoom(seat: RoomSeat, runners: RoomSource[], now?: Date): SeatRoom;
+export function seatRoom(seat: RoomSeat, runner: RunnerStatus | null, now?: Date): Reading | Unavailable;
+export function seatRoom(seat: RoomSeat, runner: RunnerStatus | RoomSource[] | null, now = new Date()): Reading | Unavailable {
+  const none = (reason: string): Unavailable => ({ kind: 'no_room', reason }), unknown = (reason: string): Unavailable => ({ kind: 'unknown', reason });
   if (!seat.byRunner) return unknown('the seat is run by hand');
+  if (Array.isArray(runner)) return bestRoom(runner, now).room;
   if (!runner) return none('no runner is connected');
   if (!(runner.lastSeenAt && runner.lastSeenAt.getTime() > now.getTime() - IDLE_MS)) return none('the runner is offline');
   if (runner.state && runner.state !== 'working') {
@@ -296,6 +300,81 @@ export function seatRoom(seat: { byRunner: boolean; room: number | null; roomPro
  */
 export const saysNoRoom = (seat: { room: number | null; roomAt: Date | null }, state: string | null, now: Date) =>
   (!!state && state !== 'working') || (seat.room !== null && seat.room <= 0 && !!seat.roomAt && seat.roomAt.getTime() > now.getTime() - ROOM_FRESH_MS);
+
+type RoomSource = RunnerIdentity & RunnerStatus & Figure & {
+  seatId: string; admittedAt: Date; tokens: number; usable: number; legacy: boolean;
+};
+
+/** Read all candidates together. Renewals count once, and a revoked token cannot bring back a cached winner.
+ * Before a seat's first per-runner report its old figure belongs to the personal runner alone. */
+export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported?: Set<string>) {
+  type SourceRow = RoomSource & { shared: boolean; cached: number | null; cachedProgram: string | null; cachedAt: Date | null };
+  const sources = seatIds.length ? await db.$queryRaw<SourceRow[]>`
+    SELECT s.id AS "seatId", r.id, r.name, r.kind, r.state, r."lastSeenAt", r."admittedAt",
+      s.room AS cached, s."roomProgram" AS "cachedProgram", s."roomAt" AS "cachedAt",
+      t.tokens, t.usable, f.room, f.program AS "roomProgram", f.at AS "roomAt",
+      NOT EXISTS (SELECT 1 FROM "AgentSeatRoom" x WHERE x."seatId" = s.id) AS legacy,
+      EXISTS (SELECT 1 FROM "AgentSeatRoom" x WHERE x."seatId" = s.id AND x."runnerId" <> r.id) AS shared
+    FROM "AgentSeat" s JOIN "AgentRunner" r ON r."workspaceId" = s."workspaceId"
+      AND (r."ownerId" = s."ownerId" OR r.kind = 'company') AND r."removedAt" IS NULL
+    LEFT JOIN "AgentSeatRoom" f ON f."seatId" = s.id AND f."runnerId" = r.id
+    CROSS JOIN LATERAL (
+      SELECT count(*)::int AS tokens, (count(*) FILTER (WHERE a."tokenExpiresAt" > ${now}))::int AS usable
+      FROM "AppToken" a WHERE a."userId" = s."userId" AND a."runnerId" = r.id AND NOT a."isRevoked"
+    ) t
+    WHERE s.id = ANY(${seatIds}) AND s."byRunner" AND s."retiredAt" IS NULL AND s."ownerId" IS NOT NULL
+      AND (r.kind = 'person' OR t.tokens > 0)
+    ORDER BY f.at DESC NULLS LAST, r."admittedAt" DESC, r.id` : [];
+  const rows = new Map(seatIds.map(id => [id, [] as RoomSource[]]));
+  for (const { shared, cached, cachedAt, cachedProgram, ...row } of sources) {
+    if (row.kind === 'person' && row.legacy) {
+      row.room = cached;
+      row.roomAt = cachedAt;
+      row.roomProgram = cachedProgram;
+    } else if (row.kind === 'person' && !shared && !reported?.has(row.seatId)
+      && cached === row.room && cachedProgram === row.roomProgram && cachedAt && row.roomAt && cachedAt < row.roomAt) {
+      // When both columns describe the same personal reading, respect the earlier freshness
+      // deadline. A newly submitted figure always has its own clock.
+      row.roomAt = cachedAt;
+    }
+    rows.get(row.seatId)!.push(row);
+  }
+  return rows;
+}
+
+/** Keep the lone owner's own reading during token renewal. Expired company tokens
+ * remain visible in seatRunners but cannot make a seat shared. */
+function personalRoom(rows: RoomSource[]) {
+  const [row, other] = rows.filter(source => source.kind === 'person' || source.usable);
+  return !other && row?.kind === 'person' && (row.usable || !row.tokens) ? row : null;
+}
+
+export function runnerRoom(source: RoomSource, now: Date): SeatRoom {
+  const { id, name, kind } = source;
+  const result = seatRoom({ ...source, byRunner: true }, source, now);
+  return result.kind === 'room' ? { ...result, runner: { id, name, kind } } : result;
+}
+
+/** Fresh figures (including zero) take precedence over missing readings. If there are none,
+ * a working runner makes the seat unknown even when a second runner is paused. */
+export function bestRoom(sources: RoomSource[], now: Date) {
+  const personal = personalRoom(sources);
+  if (personal) {
+    return { room: runnerRoom(personal, now), figure: personal, saysNoRoom: saysNoRoom(personal, personal.state, now) };
+  }
+  let best: RoomSource | undefined, working: RoomSource | undefined, unavailable: RoomSource | undefined;
+  for (const row of sources) {
+    if (!row.usable) continue;
+    if (!row.lastSeenAt || row.lastSeenAt.getTime() <= now.getTime() - IDLE_MS || (row.state && row.state !== 'working')) {
+      unavailable ??= row;
+    } else if (row.room !== null && row.roomAt && row.roomAt.getTime() > now.getTime() - ROOM_FRESH_MS) {
+      if (!best || row.room > best.room!) best = row;
+    } else if (!working || row.state === 'working') working = row;
+  }
+  const source = best ?? working ?? unavailable;
+  const room: SeatRoom = source ? runnerRoom(source, now) : { kind: 'no_room', reason: 'no runner is connected' };
+  return { room, figure: best, saysNoRoom: !!source && saysNoRoom(source, source.state, now) };
+}
 
 /**
  * Since when a seat's runner has said the seat has no room is kept as rows of the audit log under the seat's account,
@@ -331,16 +410,21 @@ export async function markNoRoom(tx: Prisma.TransactionClient, workspaceId: stri
  * removed, or from the seat's first day. Otherwise the runner said so, and the seat's open spell says since when
  * (`markNoRoom`); a seat with no open spell is not moved from.
  */
-export async function noRoomDue(db: DB, seat: { userId: string; workspaceId: string; ownerId: string | null; createdAt: Date }, now = new Date(),
+export async function noRoomDue(db: DB, seat: { id: string; userId: string; workspaceId: string; ownerId: string | null; createdAt: Date }, now = new Date(),
   wait = NO_ROOM_MOVE_MS): Promise<Date | null> {
-  // The same runner `seatsWithRoom` reads: the one admitted last that was not removed.
-  const runners = seat.ownerId ? await db.agentRunner.findMany({ where: { workspaceId: seat.workspaceId, ownerId: seat.ownerId }, orderBy: { admittedAt: 'desc' },
-    select: { lastSeenAt: true, admittedAt: true, removedAt: true } }) : [];
-  const runner = runners.find(row => !row.removedAt);
-  if (!runner) return new Date(Math.max(seat.createdAt.getTime(), ...runners.map(row => row.removedAt!.getTime())) + wait);
-  if (!(runner.lastSeenAt && runner.lastSeenAt.getTime() > now.getTime() - IDLE_MS)) {
-    const seen = runner.lastSeenAt ?? runner.admittedAt;
-    return seen && new Date(seen.getTime() + Math.max(IDLE_MS, wait));
+  const sources = (await runnerRooms(db, [seat.id], now)).get(seat.id)!;
+  if (bestRoom(sources, now).room.kind !== 'no_room') return null;
+  const personal = personalRoom(sources);
+  const connected = sources.filter(row => row === personal || row.usable || row.legacy && row.kind === 'person');
+  if (!connected.length) {
+    const removed = await db.agentRunner.findFirst({ where: { workspaceId: seat.workspaceId, removedAt: { not: null },
+      OR: [{ ownerId: seat.ownerId, kind: 'person' }, { rooms: { some: { seatId: seat.id } } }] },
+      orderBy: { removedAt: 'desc' }, select: { removedAt: true } });
+    return new Date(Math.max(seat.createdAt.getTime(), removed?.removedAt?.getTime() ?? 0) + wait);
+  }
+  if (connected.every(row => !row.lastSeenAt || row.lastSeenAt.getTime() <= now.getTime() - IDLE_MS)) {
+    const seen = Math.max(...connected.map(row => (row.lastSeenAt ?? row.admittedAt).getTime()));
+    return new Date(seen + Math.max(IDLE_MS, wait));
   }
   const last = await db.appAuditLog.findFirst({ where: { actorId: seat.userId, action: { in: [NO_ROOM, ROOM_BACK] } }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     select: { action: true, createdAt: true } });
@@ -375,13 +459,14 @@ async function seatsIn(db: DB, scope: Prisma.AgentSeatWhereInput, role?: string,
       room: true, roomProgram: true, roomAt: true, owner: { select: { id: true, name: true } } } });
   if (!seats.length) return [];
   const { workspaceId } = seats[0], owners = seats.flatMap(seat => seat.ownerId ?? []);
-  // A person has one runner per workspace; should two ever stand, the one admitted last is the person's.
-  const runners = await db.agentRunner.findMany({ where: { workspaceId, ownerId: { in: owners }, removedAt: null }, orderBy: { admittedAt: 'desc' }, select: { ownerId: true, state: true, lastSeenAt: true } });
+  const sources = await runnerRooms(db, seats.map(seat => seat.id), now);
   const open = await db.agentRun.findMany({ where: { workspaceId, endedAt: null, seat: { OR: [{ ownerId: { in: owners } }, { id: { in: seats.map(seat => seat.id) } }] } },
     select: { seatId: true, seat: { select: { ownerId: true } } } });
-  return seats.map(({ room, roomProgram, roomAt, ...seat }) => ({ ...seat,
-    room: seatRoom({ byRunner: seat.byRunner, room, roomProgram, roomAt }, runners.find(runner => runner.ownerId === seat.ownerId) ?? null, now),
-    openRuns: open.filter(run => seat.ownerId ? run.seat?.ownerId === seat.ownerId : run.seatId === seat.id).length }));
+  return seats.map(({ room, roomProgram, roomAt, ...seat }) => {
+    const reading = seatRoom({ byRunner: seat.byRunner, room, roomProgram, roomAt }, sources.get(seat.id)!, now);
+    return { ...seat, room: reading,
+      openRuns: open.filter(run => seat.ownerId ? run.seat?.ownerId === seat.ownerId : run.seatId === seat.id).length };
+  });
 }
 
 /**

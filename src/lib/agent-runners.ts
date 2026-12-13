@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import { HandoffError } from '@/lib/agent-handoffs';
 import { createAgentToken } from '@/lib/agent-tokens';
-import { markNoRoom, saysNoRoom } from '@/lib/agent-seats';
+import { bestRoom, markNoRoom, runnerRoom, runnerRooms } from '@/lib/agent-seats';
 import { accessOnPeople, getWorkspaceAuthority, may } from '@/lib/workspace-authority';
 
 export { HandoffError };
@@ -66,13 +66,54 @@ export async function runnerPeopleBelow(actorId: string, workspaceId: string, pe
   return new Set(personIds.filter(userId => access(userId) === 'below' || (purpose === 'existing' && access(userId) === 'inactive')));
 }
 
+/** The runner row alone cannot serialize a company report with a personal one. Take their
+ * shared seats in ID order before reading either the figures or the open spells. */
+async function lockSeats(tx: Prisma.TransactionClient, ids: string[]) {
+  if (ids.length) await tx.$queryRaw`SELECT id FROM "AgentSeat" WHERE id = ANY(${ids}) ORDER BY id FOR UPDATE`;
+}
+
+async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
+  seats: { id: string; userId: string; room: number | null; roomAt: Date | null; roomProgram: string | null }[],
+  at: Date, before: Map<string, boolean>, reported = new Set<string>()) {
+  const rows = await runnerRooms(tx, seats.map(seat => seat.id), at, reported);
+  const spells = [];
+  for (const seat of seats) {
+    const { figure, saysNoRoom } = bestRoom(rows.get(seat.id)!, at);
+    const room = figure?.room ?? null, roomAt = figure?.roomAt ?? null, roomProgram = figure?.roomProgram ?? null;
+    if (room !== seat.room || roomProgram !== seat.roomProgram || roomAt?.getTime() !== seat.roomAt?.getTime()) {
+      await tx.agentSeat.update({ where: { id: seat.id }, data: { room, roomProgram, roomAt } });
+    }
+    spells.push({ id: seat.id, userId: seat.userId, before: before.get(seat.id) ?? false, after: saysNoRoom });
+  }
+  await markNoRoom(tx, workspaceId, spells, at);
+}
+
+const roomFields = { id: true, userId: true, room: true, roomAt: true, roomProgram: true } as const;
+
+/** Capture the spell before removal or revocation. A paused runner can have no
+ * cached figure even while the seat has an open spell. */
+async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: string, runnerId: string) {
+  const affected = await tx.agentSeat.findMany({ where: { workspaceId, retiredAt: null, rooms: { some: { runnerId } },
+    AND: { rooms: { some: { runner: { kind: 'company' } } } } }, select: { id: true } });
+  const ids = affected.map(row => row.id);
+  if (!ids.length) return;
+  await lockSeats(tx, ids);
+  const seats = await tx.agentSeat.findMany({ where: { id: { in: ids }, retiredAt: null }, select: roomFields });
+  const at = new Date();
+  const sources = await runnerRooms(tx, ids, at);
+  const before = new Map(seats.map(seat => [seat.id, bestRoom(sources.get(seat.id)!, at).saysNoRoom]));
+  return () => refreshRoom(tx, workspaceId, seats, at, before);
+}
+
 /** End a runner inside a transaction: its credential is refused from now on and the tokens it fetched are revoked. */
 async function end(tx: Prisma.TransactionClient, workspaceId: string, actorId: string | null, runner: { id: string; name: string; kind: string }, reason: 'removed' | 'replaced' | 'goodbye') {
   // The row first: a fetch that is making a token holds it, so this waits for that token and revokes it too.
   await tx.$queryRaw`SELECT "id" FROM "AgentRunner" WHERE "id" = ${runner.id} FOR UPDATE`;
+  const refresh = await prepareSharedRefresh(tx, workspaceId, runner.id);
   const now = new Date();
   if (!(await tx.agentRunner.updateMany({ where: { id: runner.id, removedAt: null }, data: { removedAt: now } })).count) return 0;
   const revoked = await tx.appToken.updateManyAndReturn({ where: { runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: now }, select: { id: true } });
+  await refresh?.();
   await tx.appAuditLog.create({ data: { workspaceId, actorId, action: 'agent_runner.removed',
     details: { runnerId: runner.id, name: runner.name, kind: runner.kind, reason, revokedTokens: revoked.map(token => token.id) } } });
   return revoked.length;
@@ -152,8 +193,10 @@ export async function renewRunnerTokens(input: RunnerAction) {
     // The row first, as removing does: a fetch that is making a token holds it, so this waits for that token and revokes it too.
     await tx.$queryRaw`SELECT "id" FROM "AgentRunner" WHERE "id" = ${found.id} FOR UPDATE`;
     if (!await tx.agentRunner.count({ where: { id: found.id, removedAt: null } })) throw new HandoffError('not_found', 'Runner not found', 404);
+    const refresh = await prepareSharedRefresh(tx, input.workspaceId, found.id);
     const now = new Date();
     const revoked = await tx.appToken.updateManyAndReturn({ where: { runnerId: found.id, isRevoked: false }, data: { isRevoked: true, revokedAt: now }, select: { id: true } });
+    await refresh?.();
     await tx.appAuditLog.create({ data: { workspaceId: input.workspaceId, actorId: input.actorId, action: 'agent_runner.renewed',
       details: { runnerId: found.id, name: found.name, kind: found.kind, revokedTokens: revoked.map(token => token.id) } } });
     return { revokedTokens: revoked.length };
@@ -244,6 +287,17 @@ export async function fetchedBy(db: DB, userIds: string[]): Promise<Map<string, 
   return states;
 }
 
+/** All non-revoked token holders for each seat, with each runner's own reading. */
+export async function seatRunners(db: DB, seatIds: string[]) {
+  const now = new Date();
+  const sources = await runnerRooms(db, seatIds, now);
+  return new Map(Array.from(sources, ([seatId, rows]) => [seatId, rows.filter(row => row.tokens).map(row => ({
+    runnerId: row.id, name: row.name, kind: row.kind,
+    tokenState: !row.usable ? 'expired' as const : row.usable > 1 ? 'renewing' as const : 'held' as const,
+    room: runnerRoom(row, now),
+  }))]));
+}
+
 /** A project's seats that a runner runs, each with how it stands with its runner and when the seat last asked for work. */
 export async function runnerSeats(db: DB, projectId: string) {
   const seats = await db.agentSeat.findMany({ where: { projectId, byRunner: true, retiredAt: null }, orderBy: [{ role: 'asc' }, { name: 'asc' }],
@@ -315,38 +369,6 @@ export async function fetchSeats(credential: string, have: string[],
   const seats = await prisma.agentSeat.findMany({ where: mine, orderBy: { createdAt: 'asc' },
     select: { id: true, userId: true, ownerId: true, name: true, role: true, project: { select: { id: true, name: true, issuePrefix: true } } } });
   const notStored: string[] = [], runsNotStored: string[] = [];
-  // The runner and its person are asked again on their rows, as for a token: a runner removed or replaced, or a
-  // person switched off, since this ask began stores nothing.
-  if (report.state || report.rooms?.length || report.ended?.length) await prisma.$transaction(async tx => {
-    // The state is read on the row this holds: reports of one runner come one at a time, so "until now" is what the one before left.
-    const [held] = await tx.$queryRaw<{ state: string | null }[]>`SELECT "state" FROM "AgentRunner" WHERE "id" = ${runner.id} AND "removedAt" IS NULL FOR UPDATE`;
-    if (!held) throw refused();
-    if (ownerId !== null) {
-      await tx.$queryRaw`SELECT "id" FROM "WorkspaceMember" WHERE "userId" = ${ownerId} AND "workspaceId" = ${workspaceId} FOR SHARE`;
-      if (!await tx.workspace.findFirst({ where: inWorkspace(workspaceId, ownerId), select: { id: true } })) throw refused();
-    }
-    // The report's time, taken behind that row: reports of one runner are timed in the order they are handled.
-    const at = new Date();
-    // Until per-runner room arrives (CLB-1396), a company report must leave personal room and spells alone.
-    const until = company ? [] : await tx.agentSeat.findMany({ where: { id: { in: seats.map(seat => seat.id) }, ...mine }, select: { id: true, userId: true, room: true, roomAt: true } });
-    if (report.state) await tx.agentRunner.update({ where: { id: runner.id }, data: { state: report.state } });
-    for (const { seat: id, room, program } of report.rooms ?? []) {
-      if (company || !seats.some(seat => seat.id === id) || !(await tx.agentSeat.updateMany({ where: { id, ...mine },
-        data: { room, roomProgram: program, roomAt: at } })).count) notStored.push(id);
-    }
-    // The program a run used (CLB-779), for a run of a seat this ask lists, under the same conditions. The first value stays.
-    const ours = { seatId: { in: seats.map(seat => seat.id) }, seat: mine };
-    for (const { run: id, program } of report.ended ?? []) {
-      if (!(await tx.agentRun.updateMany({ where: { id, ...ours, program: null }, data: { program } })).count
-        && !await tx.agentRun.count({ where: { id, ...ours } })) runsNotStored.push(id);
-    }
-    // Since when a seat has had no room is what moves its work (CLB-780): each seat's spell is kept in step with what was just said.
-    if (!company) await markNoRoom(tx, workspaceId, until.map(seat => {
-      const told = notStored.includes(seat.id) ? undefined : report.rooms?.find(row => row.seat === seat.id);
-      return { id: seat.id, userId: seat.userId, before: saysNoRoom(seat, held.state, at),
-        after: saysNoRoom(told ? { room: told.room, roomAt: at } : seat, report.state ?? held.state, at) };
-    }), at);
-  });
   const held = seats.length ? await prisma.appToken.findMany({ where: { runnerId: runner.id, userId: { in: seats.map(seat => seat.userId) }, isRevoked: false, tokenExpiresAt: { gt: now } },
     orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, tokenExpiresAt: true, createdAt: true } }) : [];
   const renewFrom = new Date(now.getTime() + RUNNER_RENEW_DAYS * 86_400_000);
@@ -396,6 +418,43 @@ export async function fetchSeats(credential: string, have: string[],
       if (error.code !== 'owner_inactive') answer.push({ ...holding, problem: error.code });
     }
   }
+  // Include tokens minted on this very ask when choosing the best figure.
+  // The runner and its person are asked again on their rows, as for a token: a runner removed or replaced, or a
+  // person switched off, since this ask began stores nothing.
+  if (report.state || report.rooms?.length || report.ended?.length) await prisma.$transaction(async tx => {
+    // The state is read on the row this holds: reports of one runner come one at a time, so "until now" is what the one before left.
+    const [held] = await tx.$queryRaw<{ state: string | null }[]>`SELECT "state" FROM "AgentRunner" WHERE "id" = ${runner.id} AND "removedAt" IS NULL FOR UPDATE`;
+    if (!held) throw refused();
+    if (ownerId !== null) {
+      await tx.$queryRaw`SELECT "id" FROM "WorkspaceMember" WHERE "userId" = ${ownerId} AND "workspaceId" = ${workspaceId} FOR SHARE`;
+      if (!await tx.workspace.findFirst({ where: inWorkspace(workspaceId, ownerId), select: { id: true } })) throw refused();
+    }
+    const ids = seats.map(seat => seat.id);
+    await lockSeats(tx, ids);
+    const at = new Date();
+    const current = await tx.agentSeat.findMany({ where: { id: { in: ids }, ...mine }, select: roomFields });
+    const allowed = new Set(current.map(seat => seat.id));
+    const sources = await runnerRooms(tx, [...allowed], at);
+    const before = new Map(current.map(seat => [seat.id, bestRoom(sources.get(seat.id)!, at).saysNoRoom]));
+    const reported = new Set<string>();
+    if (report.state) await tx.agentRunner.update({ where: { id: runner.id }, data: { state: report.state } });
+    for (const { seat: seatId, room, program } of report.rooms ?? []) {
+      if (!allowed.has(seatId)) {
+        notStored.push(seatId);
+        continue;
+      }
+      reported.add(seatId);
+      const key = { seatId, runnerId: runner.id };
+      await tx.agentSeatRoom.upsert({ where: { seatId_runnerId: key }, create: { ...key, room, program, at }, update: { room, program, at } });
+    }
+    await refreshRoom(tx, workspaceId, current, at, before, reported);
+    // The program a run used (CLB-779), for a run of a seat this ask lists, under the same conditions. The first value stays.
+    const ours = { seatId: { in: seats.map(seat => seat.id) }, seat: mine };
+    for (const { run: id, program } of report.ended ?? []) {
+      if (!(await tx.agentRun.updateMany({ where: { id, ...ours, program: null }, data: { program } })).count
+        && !await tx.agentRun.count({ where: { id, ...ours } })) runsNotStored.push(id);
+    }
+  });
   // A runner keeping a token skips the mint checks. Recheck the whole company response in one read
   // so an owner leaving during this ask also drops held tokens and any fallback answers.
   if (company && answer.length) {
@@ -408,6 +467,6 @@ export async function fetchSeats(credential: string, have: string[],
     }).map(row => row.id));
     answer = answer.filter(row => eligible.has(row.id));
   }
-  return { runner: { id: runner.id, name: runner.name, workspaceId, ownerId }, seats: answer, ...(notStored.length > 0 && (company ? { notStored } : { refused: notStored })),
+  return { runner: { id: runner.id, name: runner.name, workspaceId, ownerId }, seats: answer, ...(notStored.length > 0 && { refused: notStored }),
     ...(runsNotStored.length > 0 && { refusedRuns: runsNotStored }) };
 }
