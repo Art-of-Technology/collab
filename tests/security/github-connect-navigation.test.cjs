@@ -93,6 +93,7 @@ async function settingsFixture(query, connected = false, responseStatus, reposit
     'next/link': { default: 'a' },
     '@/components/issues/IssueTrash': { IssueTrash: () => 'Issue Trash' },
     '@/components/agents/AgentModeSettings': { AgentModeSettings: () => 'Agent mode' },
+    '@/components/agents/ProductOwnersField': { ProductOwnersField: () => 'Product owners' },
     '@/components/git-providers/GitConnections': { GitConnections: () => 'Git provider connections' },
     '@/components/ui/button': { Button: 'button' }, '@/components/ui/input': { Input: 'input' },
     '@/components/ui/label': { Label: 'label' }, '@/components/ui/textarea': { Textarea: 'textarea' },
