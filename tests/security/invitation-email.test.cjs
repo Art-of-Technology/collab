@@ -1,6 +1,9 @@
 const { assert, test, load, readFileSync, resolve } = require('./helpers.cjs');
 const yaml = require('js-yaml');
 
+// A domain verified in the Resend account: a sender on any other domain is refused with 403.
+const DEFAULT_SENDER = 'Collab <collab@updates.weezboo.com>';
+
 function fixture({ env = {}, response = new Response(JSON.stringify({ id: 'email-1' }), { status: 200 }), failure } = {}) {
   const calls = [];
   const logs = [];
@@ -26,10 +29,24 @@ test('shared email sender uses Resend and the authorized Collab address', async 
   assert.equal(options.method, 'POST');
   assert.equal(options.headers.Authorization, 'Bearer test-resend-key');
   const body = JSON.parse(options.body);
-  assert.equal(body.from, 'Collab <collab@weezboo.com>');
+  assert.equal(body.from, DEFAULT_SENDER);
   assert.deepEqual(body.to, ['recipient@example.test']);
   assert.equal(body.text, 'Ready');
   assert.ok(options.signal instanceof AbortSignal);
+});
+
+test('the default sender is on updates.weezboo.com', async () => {
+  // What a new deployment copies: the example shows the address Collab falls back to.
+  const example = /^EMAIL_FROM="([^"]+)"$/m.exec(readFileSync(resolve(__dirname, '../../.env.example'), 'utf8'))?.[1];
+  assert.equal(example, DEFAULT_SENDER);
+  // Not set, and set to nothing, as the Swarm file forwards it when the deployment leaves it out.
+  for (const EMAIL_FROM of [undefined, '', '   ']) {
+    const f = fixture({ env: { EMAIL_FROM } });
+    const result = await f.sendEmail({ to: 'recipient@example.test', subject: 'Notification', html: '<p>Ready</p>' });
+    assert.equal(result.success, true);
+    assert.equal(f.calls.length, 1);
+    assert.equal(JSON.parse(f.calls[0][1].body).from, example);
+  }
 });
 
 test('shared email sender only includes caller-supplied plain text', async () => {
@@ -65,7 +82,22 @@ test('Swarm service forwards the Resend key and leaves the default sender to the
   const f = fixture({ env: { EMAIL_FROM: '' } });
   const result = await f.sendEmail({ to: 'recipient@example.test', subject: 'Invite', html: '<p>Invite</p>' });
   assert.equal(result.success, true);
-  assert.equal(JSON.parse(f.calls[0][1].body).from, 'Collab <collab@weezboo.com>');
+  assert.equal(JSON.parse(f.calls[0][1].body).from, DEFAULT_SENDER);
+});
+
+test("a refused send logs Resend's error name and message and nothing of the request", async () => {
+  // The body Resend answers when the sender's domain is not verified.
+  const refusal = { statusCode: 403, name: 'validation_error', message: 'The weezboo.com domain is not verified. Please verify the domain by adding the DNS records to your domain.' };
+  const f = fixture({ response: new Response(JSON.stringify(refusal), { status: 403 }) });
+  const result = await f.sendEmail({ to: 'recipient@example.test', subject: 'Private subject', html: '<p>Private body</p>', text: 'Private text' });
+  assert.equal(result.success, false);
+  assert.equal(result.error, 'The email service did not accept the message. Please retry from workspace invitations.');
+  assert.equal(f.calls.length, 1);
+  // One line, with the status and Resend's own two fields: no other field of the body and nothing of the request.
+  assert.deepEqual(f.logs.map(([line, fields]) => [line, { ...fields }]), [[
+    'Resend email request failed', { status: 403, name: 'validation_error', message: refusal.message },
+  ]]);
+  assert.doesNotMatch(JSON.stringify(f.logs), /recipient@example\.test|Private subject|Private body|Private text|test-resend-key/);
 });
 
 test('unsuccessful headers report rejection without leaking provider details or retrying', async () => {

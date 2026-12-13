@@ -6,7 +6,7 @@ export async function sendEmail({
   subject,
   html,
   text,
-  from = process.env.EMAIL_FROM?.trim() || 'Collab <collab@weezboo.com>',
+  from = process.env.EMAIL_FROM?.trim() || 'Collab <collab@updates.weezboo.com>',
 }: {
   to: string;
   subject: string;
@@ -27,7 +27,13 @@ export async function sendEmail({
       signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) {
-      console.error('Resend email request failed', { status: response.status });
+      // Resend's own reason for the refusal, when its body carries one: nothing of the request is ever logged.
+      // A body that is not JSON, or that cannot be read, leaves the line as the status alone.
+      const refusal = await response.json().catch(() => null);
+      const explained = typeof refusal?.name === 'string' && typeof refusal?.message === 'string';
+      console.error('Resend email request failed', explained
+        ? { status: response.status, name: refusal.name, message: refusal.message }
+        : { status: response.status });
       return { success: false, error: 'The email service did not accept the message. Please retry from workspace invitations.' };
     }
     const result = await response.json();
