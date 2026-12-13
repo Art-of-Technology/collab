@@ -7,6 +7,10 @@ export async function register() {
     registerShutdownWatchdog();
     await import('../sentry.server.config');
     await import('./lib/server-init');
+    if (process.env.COLLAB_HEARTBEAT === 'enabled') {
+      const { startHeartbeat } = await import('./lib/agent-heartbeat');
+      startHeartbeat();
+    }
     if (process.env.COLLAB_READY_WORKER === 'enabled') {
       const { startReadyWorker } = await import('./lib/forge/execution-worker');
       startReadyWorker();
