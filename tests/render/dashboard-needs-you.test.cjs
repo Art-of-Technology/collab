@@ -419,3 +419,16 @@ test('an overdue assignment distinguishes its deadline from assignment age', () 
   })));
   assert.deepEqual([...document.querySelectorAll('time')].map(time => time.textContent), ['Due 2 d ago', '2 d ago']);
 });
+
+test('explain each escalation', () => {
+  const items = ['stalled', 'over_cap'].map((kind, i) => makeItem(kind, 'rel-' + i, { canAct: false, question: null, runId: null }));
+  const document = JSDOM.fragment(renderToStaticMarkup(React.createElement(panel.default, {
+    workspaceSlug: 'work', now, kindHrefs: { all: '?' },
+    data: { kind: 'ready', counts: { question: 2, review: 0, failed: 0, due: 0 }, items },
+  })));
+  const rows = [...document.querySelectorAll('li')];
+  assert.match(rows[0].textContent, /Stalled.*no progress.*hour.*wake/i);
+  assert.match(rows[1].textContent, /Over cap.*3 automatic runs.*24 hours/i);
+  assert.deepEqual(rows.map(row => row.querySelector('a').getAttribute('href')), ['/work/issues/REL-0', '/work/issues/REL-1']);
+  assert.equal(document.querySelector('button'), null);
+});

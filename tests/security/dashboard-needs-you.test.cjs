@@ -10,13 +10,14 @@ const { JSDOM } = createRequire(require.resolve('isomorphic-dompurify'))('jsdom'
 const now = new Date('2026-11-21T12:00:00Z');
 const date = days => new Date(now.getTime() + days * 86400000);
 const plain = value => JSON.parse(JSON.stringify(value));
-let db, raw, loadNeedsYou;
+let db, raw, loadNeedsYou, runs;
+const env = {};
 const forgeReader = { readForgeBindings: async () => [] };
 
 before(async () => {
   db = await seatsDatabase(async prisma => {
     // People sign in with an email; a seat's account has none.
-    await prisma.user.createMany({ data: ['viewer', 'other', 'seat-user', 'other-seat-user', 'foreign-owner']
+    await prisma.user.createMany({ data: ['viewer', 'other', 'owner-a', 'owner-b', 'seat-user', 'other-seat-user', 'foreign-owner']
       .map(id => ({ id, name: id, ...(!id.endsWith('seat-user') && { email: `${id}@example.test` }) })) });
     await prisma.workspace.createMany({ data: [
       { id: 'work', name: 'Work', slug: 'work', ownerId: 'viewer' },
@@ -35,17 +36,26 @@ before(async () => {
     { id: 'owned-seat', workspaceId: 'work', projectId: 'project', userId: 'seat-user', ownerId: 'viewer', role: 'developer', name: 'Developer' },
     { id: 'other-seat', workspaceId: 'work', projectId: 'dormant', userId: 'other-seat-user', ownerId: 'other', role: 'developer', name: 'Other seat' },
   ] });
+  await raw.workspaceMember.createMany({ data: ['owner-a', 'owner-b'].map(userId => ({ workspaceId: 'work', userId, role: 'MEMBER' })) });
+  await raw.rolePermission.create({ data: { workspaceId: 'work', role: 'MEMBER', permission: 'VIEW_TASKS' } });
   const visibility = load('src/lib/issue-visibility.ts').issueVisibilityExtension(Prisma.dmmf.datamodel.models);
   const prisma = raw.$extends(visibility);
   const permissions = load('src/lib/permissions.ts', { './prisma': { prisma } }, { console });
+  const deps = { '@/lib/prisma': { prisma }, zod: require('zod'), '@/lib/permissions': permissions, '@/lib/agent-tokens': {} };
+  runs = load('src/lib/agent-runs.ts', deps, { Date });
+  const modules = { ...deps, '@/lib/agent-runs': runs };
   ({ loadNeedsYou } = load('src/lib/dashboard/needs-you.ts', {
-    'server-only': {}, '@/lib/prisma': { prisma }, '@/lib/permissions': permissions,
+    'server-only': {}, ...modules,
+    '@/lib/product-owners': load('src/lib/product-owners.ts'),
+    '@/lib/agent-heartbeat': load('src/lib/agent-heartbeat.ts', modules, { Date }),
     '@/lib/github/access': load('src/lib/github/access.ts', { '@/lib/post-access': load('src/lib/post-access.ts') }),
     '@/lib/forge/reader': forgeReader,
-  }, { URL, Date, console }));
+  }, { URL, Date, console, process: { env } }));
 });
 
 beforeEach(async () => {
+  delete env.COLLAB_HEARTBEAT;
+  await raw.projectProductOwner.deleteMany();
   await raw.issueActivity.deleteMany();
   await raw.issue.deleteMany();
   await raw.gitConnection.deleteMany();
@@ -635,4 +645,63 @@ test('exclude nonactionable or hidden work', async () => {
   assert.equal(result.items[0].dueDate, date(1).toISOString());
   assert.doesNotMatch(JSON.stringify(result), /hidden/i);
   assert.deepEqual((await read({ kind: 'due' })).items, result.items);
+});
+
+const mine = actorId => read({ scope: 'mine', actorId });
+const addOwners = () => raw.projectProductOwner.createMany({ data: ['owner-a', 'owner-b'].map(userId =>
+  ({ projectId: 'project', userId, addedById: 'viewer' })) });
+
+test('either owner may answer', async () => {
+  await addOwners();
+  const run = await waiting('decision', { askedUser: 'owner-a', ask: { kind: 'decision', questions: [column] } });
+  for (const actor of ['owner-a', 'owner-b']) {
+    assert.deepEqual((await mine(actor)).items.map(row => [row.question, row.ask, row.canAct]), [[column.question, 'here', true]]);
+  }
+  const { comment } = await runs.answerStop('owner-b', 'decision', run.id, { content: 'keep' });
+  assert.equal(comment.authorId, 'owner-b');
+  for (const actor of ['owner-a', 'owner-b', 'viewer']) assert.deepEqual((await mine(actor)).items, []);
+  await assert.rejects(runs.answerStop('owner-a', 'decision', run.id, { content: 'drop' }), { code: 'stop_closed' });
+});
+
+test('preserve fallback and visibility', async () => {
+  await waiting('visible', { askedUser: 'owner-a' });
+  await waiting('hidden', { statusId: 'foreign-status' });
+  await waiting('outside', { projectId: 'dormant', assigneeId: 'other-seat-user' });
+  for (const actor of ['owner-a', 'viewer']) assert.deepEqual((await mine(actor)).items.map(row => row.issue.id), ['visible']);
+  assert.deepEqual((await mine('owner-b')).items, []);
+  await addOwners();
+  const result = await mine('owner-b');
+  assert.deepEqual(result.items.map(row => row.issue.id), ['visible']);
+  assert.doesNotMatch(JSON.stringify(result), /hidden/i);
+});
+
+test('clear stale escalation', async () => {
+  await addOwners();
+  await raw.project.update({ where: { id: 'project' }, data: { agentMode: 'seats' } });
+  const at = minutes => new Date(+now + minutes * 60000);
+  const start = (issueId, reason, minutes) => raw.agentRun.create({ data: {
+    workspaceId: 'work', userId: 'seat-user', seatId: 'owned-seat', issueId, runner: 'test', generation: 'first',
+    startedAt: at(minutes), endedAt: at(minutes + 1), reason, state: 'finished', outcome: 'blocked',
+  } });
+  for (const id of ['quiet', 'hidden', 'recent', 'pending', 'waiting']) {
+    await issue(id, id === 'hidden' ? { statusId: 'foreign-status' } : {});
+    const run = id === 'pending' ? null : await start(id, 'stalled', id === 'recent' ? -60 : -61);
+    await raw.agentWake.create({ data: { workspaceId: 'work', userId: 'seat-user', issueId: id,
+      reason: 'stalled', runId: run?.id, createdAt: at(-90) } });
+  }
+  await raw.issueRelation.create({ data: { sourceIssueId: 'waiting', targetIssueId: 'pending', relationType: 'BLOCKED_BY' } });
+  await issue('limit');
+  await start('limit', null, -1439);
+  await start('limit', 'child_done', -50);
+  await start('limit', 'blocker_resolved', -30);
+  await start('limit', 'resume', -10);
+  assert.deepEqual((await mine('owner-b')).items, []);
+  env.COLLAB_HEARTBEAT = 'enabled';
+  const reasons = async (time = now) => (await read({ scope: 'mine', actorId: 'owner-b', now: time })).items
+    .map(row => [row.issue.id, row.kind, row.canAct]);
+  assert.deepEqual(await reasons(), [['quiet', 'stalled', false], ['limit', 'over_cap', false]]);
+  await seatComment('quiet', 'Progress', { createdAt: at(-5) });
+  assert.deepEqual(await reasons(at(1)), [['recent', 'stalled', false]]);
+  await raw.issue.update({ where: { id: 'recent' }, data: { status: 'done' } });
+  assert.deepEqual(await reasons(at(1)), []);
 });
