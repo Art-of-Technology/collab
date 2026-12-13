@@ -769,7 +769,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     assert.equal((await prisma.agentSeatRoom.findFirstOrThrow({ where: { seatId: ada.id, runnerId: box.id } })).room, 90);
     assert.notEqual((await prisma.agentSeat.findUniqueOrThrow({ where: { id: ada.id } })).room, 90);
     assert.equal((await list(lvMember))[1].company.find(row => row.id === box.id).state, 'paused');
-    assert.equal(await prisma.appAuditLog.count({ where: { workspaceId: 'lv', action: 'agent_seat.no_room' } }), 0);
+    assert.equal(await prisma.appAuditLog.count({ where: { actorId: ada.userId, action: 'agent_seat.no_room' } }), 0);
   });
 
   await t.test('deleting the workspace during a runner list excludes delegated runners', async () => {
