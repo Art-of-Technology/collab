@@ -78,7 +78,7 @@ export async function seatInbox(context: Caller): Promise<{ items: InboxItem[] }
 export const AUTOMATIC_RUN_LIMIT = 3;
 
 /** Shared with Home. Count across assignments, including historical starts with no recorded reason. */
-export async function automaticRunCounts(db: DB, workspaceId: string, issueIds: string[], now = new Date()) {
+export async function automaticRunCounts(db: DB, workspaceId: string, issueIds: string[], now = new Date()): Promise<Map<string, number>> {
   const starts = issueIds.length ? await db.agentRun.groupBy({ by: ['issueId'], _count: true, where: {
     workspaceId, issueId: { in: issueIds }, startedAt: { gt: new Date(+now - 24 * 60 * 60_000), lte: now },
     OR: [{ reason: null }, { reason: { notIn: ['assigned', 'reply', 'resume'] } }],
@@ -97,7 +97,7 @@ export async function inboxOf(workspaceId: string, me: string, seat: InboxSeat, 
 
 // Checkout repeats the same selection for just the locked issue. Keep wake IDs internal.
 async function selectInbox(workspaceId: string, me: string, seat: InboxSeat, db: DB, issueId?: string) {
-  const issues = await db.issue.findMany({
+  const query = {
     where: {
       workspaceId, ...(issueId && { id: issueId }), assigneeId: me, ...(seat && (seat.projectId === null ? { AND: [issueReadAccessWhere(me)] } : { projectId: seat.projectId })), ...NOT_DONE,
     },
@@ -108,18 +108,21 @@ async function selectInbox(workspaceId: string, me: string, seat: InboxSeat, db:
       // One run at most is open per issue, and no run starts while it is, so an open run is always the latest.
       agentRuns: { orderBy: { startedAt: 'desc' }, take: 1, select: { id: true, seatId: true, userId: true, outcome: true, startedAt: true, endedAt: true } },
     },
-  });
+  } satisfies Prisma.IssueFindManyArgs;
+  const issues = issueId
+    ? [await db.issue.findFirst(query)].filter(issue => issue !== null)
+    : await db.issue.findMany(query);
   // A run that finished done leaves the issue to its status, so a reopened issue is offered again. A project with no
   // status in the done group cannot show done: there the run says it, until the issue is assigned again.
-  const finished = [...new Set(issues.filter(issue => issue.agentRuns[0]?.outcome === 'done').map(issue => issue.projectId))];
+  const finished = [...new Set(issues.filter(issue => issue.agentRuns?.[0]?.outcome === 'done').map(issue => issue.projectId))];
   const showsDone = new Set((finished.length ? await db.projectStatus.findMany({ where: { projectId: { in: finished }, isActive: true,
     OR: [{ category: 'done' }, { category: null, isFinal: true }] }, select: { projectId: true }, distinct: ['projectId'] }) : []).map(status => status.projectId));
   const candidates = issues.flatMap(issue => {
-    const last = issue.agentRuns[0];
+    const last = issue.agentRuns?.[0];
     if ((last && !last.endedAt) || isStopIssueDone(issue)) return [];
     const category = categoryOf(issue.projectStatus);
     // Every path that assigns writes this row and stamps it again on a later assignment.
-    const assigned = issue.helpers[0]?.approvedAt ?? issue.helpers[0]?.assignedAt ?? issue.createdAt;
+    const assigned = issue.helpers?.[0]?.approvedAt ?? issue.helpers?.[0]?.assignedAt ?? issue.createdAt;
     const run = last?.endedAt && last.endedAt >= assigned ? last : undefined;
     if (run?.outcome === 'done' && !showsDone.has(issue.projectId)) return [];
     const stands = !run || run.outcome === 'done' ? category : run.outcome ?? 'resume';
