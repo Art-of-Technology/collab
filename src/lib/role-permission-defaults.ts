@@ -1,4 +1,4 @@
-import { Permission as PrismaPermission } from '@prisma/client';
+import { type Prisma, Permission as PrismaPermission } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 
 // Default permissions per built-in workspace role
@@ -629,9 +629,10 @@ export const defaultRolePermissions: Record<string, PrismaPermission[]> = {
 
 export async function ensureRolePermissionsForWorkspaceRole(
   workspaceId: string,
-  role: string
+  role: string,
+  db: Pick<Prisma.TransactionClient | typeof prisma, 'rolePermission'> = prisma,
 ): Promise<void> {
-  const existingCount = await prisma.rolePermission.count({
+  const existingCount = await db.rolePermission.count({
     where: { workspaceId, role },
   });
   if (existingCount > 0) return;
@@ -639,7 +640,7 @@ export async function ensureRolePermissionsForWorkspaceRole(
   const permissions = defaultRolePermissions[role];
   if (!permissions || permissions.length === 0) return;
 
-  await prisma.rolePermission.createMany({
+  await db.rolePermission.createMany({
     data: permissions.map((permission) => ({
       workspaceId,
       role,
