@@ -66,9 +66,9 @@ before(async () => {
   await run('dev-a', at(-300), finished('blocked'));
   // Lost: marked so, or its lease ran out before anything marked it.
   await run('dev-a', at(-200), { state: 'lost', leaseUntil: at(-150) });
-  await run('dev-a', at(-100), { state: 'waiting', leaseUntil: at(-1), ask: [question('q-lapsed', 'Nobody waits for this one')] });
+  await run('lead-w', at(-100), { state: 'waiting', leaseUntil: at(-1), ask: [question('q-lapsed', 'Nobody waits for this one')] });
   // Still open: working, and waiting for an answer.
-  await run('dev-a', at(-20), { state: 'running', leaseUntil: at(1) });
+  await run('dev-c', at(-20), { state: 'running', leaseUntil: at(1) }, {}, C);
   const asked = await run('dev-a', at(-15), { state: 'waiting', leaseUntil: at(1), ask: [question('q-old', 'First?', { decision: 'approved', text: null, userId: member, at: at(-16).toISOString() }), question('q-dev', 'Ship the page?')] });
   // Ended without an outcome: its session was stopped, or a lost run was cleared.
   await run('dev-a', at(-50), { state: 'stopped', endedAt: at(-40) });
@@ -99,9 +99,9 @@ test("today's runs are counted per seat by outcome, with lost runs and open ques
   assert.deepEqual(view.workspace, { id: 'w', slug: 'team' });
   assert.equal(view.day, '2026-12-11');
   assert.deepEqual(view.seats.map(({ id, name, project, runs, outcomes }) => ({ id, name, project, runs, outcomes })), [
-    { id: 'dev-a', name: 'dev-a', project: 'Alpha', runs: 9, outcomes: { done: 2, in_review: 1, blocked: 1, lost: 2, open: 2, stopped: 1 } },
+    { id: 'dev-a', name: 'dev-a', project: 'Alpha', runs: 7, outcomes: { done: 2, in_review: 1, blocked: 1, lost: 1, open: 1, stopped: 1 } },
     // A seat of the whole workspace has no project of its own.
-    { id: 'lead-w', name: 'lead-w', project: null, runs: 1, outcomes: { done: 0, in_review: 1, blocked: 0, lost: 0, open: 0, stopped: 0 } },
+    { id: 'lead-w', name: 'lead-w', project: null, runs: 2, outcomes: { done: 0, in_review: 1, blocked: 0, lost: 1, open: 0, stopped: 0 } },
     { id: 'rev-a', name: 'rev-a', project: 'Alpha', runs: 1, outcomes: { done: 1, in_review: 0, blocked: 0, lost: 0, open: 0, stopped: 0 } },
   ]);
   // The runs that wait for an answer now, whenever they started, each with its issue. A question's text is its seat owner's
@@ -116,7 +116,7 @@ test("today's runs are counted per seat by outcome, with lost runs and open ques
   // Not the person's workspace: nothing at all, by its slug or its ID.
   assert.equal(await today(stranger), null);
   assert.equal(await today(member, 'w2'), null);
-  assert.deepEqual((await today(stranger, 'elsewhere')).seats.map(seat => [seat.id, seat.outcomes.done]), [['dev-c', 1]]);
+  assert.deepEqual((await today(stranger, 'elsewhere')).seats.map(seat => [seat.id, seat.outcomes.done, seat.outcomes.open]), [['dev-c', 1, 1]]);
 });
 
 test('a member who is not an owner or admin gets no dollar figure in the reply (criterion 2)', async () => {

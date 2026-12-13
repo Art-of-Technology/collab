@@ -1,5 +1,7 @@
 # Changelog
 
+For newer Collab app entries, see [GitHub Releases](https://github.com/Art-of-Technology/collab/releases).
+
 ## [0.2.8] - 2025-11-03
 
 ### Added

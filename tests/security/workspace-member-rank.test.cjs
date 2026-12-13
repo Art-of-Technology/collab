@@ -43,7 +43,7 @@ function fixture() {
     rolePermission: { findUnique: async ({ where }) => rolePermissions.find(row => matches(row, where.workspaceId_role_permission)) ?? null },
     customRole: { findFirst: async ({ where }) => (where.workspaceId === 'w' && where.name === 'Release Captain' ? { id: 'c', name: where.name } : null) },
     appAuditLog: { create: async ({ data }) => data },
-    $queryRaw: async () => [],
+    $queryRaw: async () => rows,
     $transaction: async run => run(prisma),
   };
   const globals = { console: { log() {}, warn() {}, error() {} }, Date };

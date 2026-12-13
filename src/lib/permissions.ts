@@ -1,5 +1,5 @@
 import "server-only";
-import type { User } from "@prisma/client";
+import type { Prisma, User } from "@prisma/client";
 import { prisma } from "./prisma";
 import { Permission, UserRole, WorkspaceRole } from "./permission-types";
 import { levelOfRole } from "./workspace-authority";
@@ -25,11 +25,12 @@ export interface PermissionCheckResult {
 export async function checkUserPermission(
   userId: string,
   workspaceId: string,
-  permission: Permission
+  permission: Permission,
+  db: Pick<Prisma.TransactionClient | typeof prisma, "user" | "rolePermission"> = prisma,
 ): Promise<PermissionCheckResult> {
   try {
     // Get user with their workspace membership
-    const user = await prisma.user.findUnique({
+    const user = await db.user.findUnique({
       where: { id: userId },
       include: {
         workspaceMemberships: {
@@ -71,12 +72,12 @@ export async function checkUserPermission(
     }
 
     // Check role permission in the workspace
-    const rolePermission = await (prisma as any).rolePermission.findUnique({
+    const rolePermission = await db.rolePermission.findUnique({
       where: {
         workspaceId_role_permission: {
           workspaceId,
           role: membership.role,
-          permission: permission as string,
+          permission,
         },
       },
     });

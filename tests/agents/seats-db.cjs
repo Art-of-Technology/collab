@@ -9,7 +9,7 @@ const { PrismaClient } = require('@prisma/client');
  * `seed` wrote. `prisma db push` cannot create the partial unique indexes the seat rules rest on, so
  * every seats test gets its database from here.
  */
-exports.seatsDatabase = async (seed = async () => {}) => {
+exports.seatsDatabase = async (seed = async () => {}, beforeCompanyRunners) => {
   const directory = mkdtempSync(join(tmpdir(), 'collab-seats-pg-'));
   const bindir = execFileSync('pg_config', ['--bindir'], { encoding: 'utf8' }).trim();
   const data = join(directory, 'data');
@@ -30,7 +30,7 @@ exports.seatsDatabase = async (seed = async () => {}) => {
     prisma = new PrismaClient({ datasources: { db: { url } } });
     await seed(prisma);
     // Back to the shape before the migration, with the seeded rows kept, then the migration as production gets it.
-    psql(`DROP TABLE "AgentRoutine", "AgentRun", "AgentSeat", "AgentRunner";
+    psql(`DROP TABLE "AgentSeatRoom", "AgentRoutine", "AgentRun", "AgentSeat", "AgentRunner";
       ALTER TABLE "AppToken" DROP COLUMN "runnerId";
       ALTER TABLE "ProjectStatus" DROP COLUMN "category";
       ALTER TABLE "Project" DROP COLUMN "agentMode", DROP COLUMN "agentSwitchedAt", DROP COLUMN "agentRepositoryUrl", DROP COLUMN "membersMayAddSeats";
@@ -52,6 +52,8 @@ exports.seatsDatabase = async (seed = async () => {}) => {
     psql(readFileSync(resolve('prisma/migrations/20261125000100_agent_custom_roles/migration.sql'), 'utf8'));
     psql(readFileSync(resolve('prisma/migrations/20261125000400_agent_routines/migration.sql'), 'utf8'));
     psql(readFileSync(resolve('prisma/migrations/20261126000100_seat_without_project/migration.sql'), 'utf8'));
+    beforeCompanyRunners?.(psql);
+    psql(readFileSync(resolve('prisma/migrations/20261212000200_company_runners/migration.sql'), 'utf8'));
     return { prisma, url, stop, psql };
   } catch (error) {
     await stop();

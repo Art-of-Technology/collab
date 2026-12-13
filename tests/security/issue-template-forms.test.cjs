@@ -7,6 +7,9 @@ const library = load('src/lib/issue-templates.ts', { '@/lib/comment-html': { com
 const { STANDARD_TEMPLATES, TEMPLATED_TYPES, templateBody } = library;
 const headings = type => templateBody(STANDARD_TEMPLATES[type], 'html');
 
+const utils = { cn: (...parts) => parts.filter(part => typeof part === 'string').join(' ') };
+const shared = { react: { ...React, default: React }, 'react/jsx-runtime': require('react/jsx-runtime'), 'lucide-react': require('lucide-react'), '@/lib/utils': utils };
+
 // Mounts one of the two forms that create issues, with the real template library, hook and checklist.
 // The editor is a plain text box holding the description's HTML; the selectors are buttons.
 async function mounted(file, name, props, run, templates = TEMPLATED_TYPES.map(type => STANDARD_TEMPLATES[type])) {
@@ -23,8 +26,6 @@ async function mounted(file, name, props, run, templates = TEMPLATED_TYPES.map(t
   const choices = (label, values) => ({ onChange }) => values.map(value =>
     React.createElement('button', { key: value, 'aria-label': `${label} ${value}`, onClick: () => onChange(value) }, value));
   const query = { useQueryClient: () => ({ invalidateQueries() {} }), useQuery: options => ({ data: options.enabled && templates ? { enforced: false, canManage: false, templates } : undefined }) };
-  const utils = { cn: (...parts) => parts.filter(part => typeof part === 'string').join(' ') };
-  const shared = { react: { ...React, default: React }, 'react/jsx-runtime': require('react/jsx-runtime'), 'lucide-react': require('lucide-react'), '@/lib/utils': utils };
   const deps = Object.fromEntries(ts.preProcessFile(readFileSync(file, 'utf8')).importedFiles.map(({ fileName }) => [fileName,
     new Proxy({}, { get: (_, key) => (key === '__esModule' ? false : empty) })]));
   Object.assign(deps, shared, {
@@ -43,6 +44,8 @@ async function mounted(file, name, props, run, templates = TEMPLATED_TYPES.map(t
     './IssueTitleInput': { IssueTitleInput: React.forwardRef(({ value, onChange }, ref) =>
       React.createElement('input', { ref, 'aria-label': 'Title', value, onChange: event => onChange(event.target.value) })) },
     './selectors/IssueTypeSelector': { IssueTypeSelector: choices('Type', ['TASK', 'BUG', 'STORY', 'SUBTASK']) },
+    './selectors/IssueLabelSelector': { IssueLabelSelector: ({ onChange }) =>
+      React.createElement('button', { onClick: () => onChange(['triage']) }, 'Add triage') },
     './selectors/IssuePrioritySelector': { IssuePrioritySelector: choices('Priority', ['HIGH']) },
   });
   const Component = load(file, deps, { console, setTimeout: () => 0, fetch: async () => Response.json({}) })[name];
@@ -195,4 +198,61 @@ test('closed forms do not retain headings when templates become unavailable', as
     await page.click('Create');
     assert.equal(page.created[0].description, undefined);
   });
+});
+
+const matchingBug = {
+  ...STANDARD_TEMPLATES.BUG, standard: false,
+  sections: [{ title: 'labels', required: true, guidance: '' }],
+  requiredFields: ['labels'],
+};
+
+test('section and field named labels have distinct row keys', () => {
+  const { IssueTemplateChecklist } = load('src/components/issue/IssueTemplateChecklist.tsx', shared);
+  const rowKeys = (missingSections, missingFields) => {
+    const section = IssueTemplateChecklist({ template: matchingBug, missingSections, missingFields });
+    const list = section.props.children.find(child => child.type === 'ul');
+    // Children.toArray would add array positions to the original keys.
+    const keys = [];
+    React.Children.forEach(list.props.children, row => keys.push(row.key));
+    return keys;
+  };
+  const keys = rowKeys(['labels'], ['labels']);
+  assert.equal(keys.length, 2);
+  assert.ok(keys.every(key => key !== null));
+  assert.notEqual(keys[0], keys[1]);
+  assert.deepEqual(rowKeys([], ['labels']), keys);
+  assert.deepEqual(rowKeys(['labels'], []), keys);
+});
+
+test('matching rows update independently without key warnings', async t => {
+  const errors = t.mock.method(console, 'error');
+  await modal(async page => {
+    await page.click('Type BUG');
+    const states = () => [...page.checklist().querySelectorAll('li')].map(row => row.dataset.state);
+    const status = () => page.checklist().querySelector('[role="status"]').textContent;
+    assert.deepEqual(page.missing(), ['labels', 'Labels']);
+    const empty = page.description();
+    await page.type('Description', empty + '<p>Needs triage.</p>');
+    assert.deepEqual(states(), ['done', 'missing']);
+    assert.match(status(), /Still missing: 1 required item\./);
+
+    await page.type('Description', empty);
+    await page.click('Add triage');
+    assert.deepEqual(states(), ['missing', 'done']);
+    assert.match(status(), /Still missing: 1 required item\./);
+  }, [matchingBug]);
+  for (const call of errors.mock.calls) assert.doesNotMatch(call.arguments.join(' '), /same key|unique.*key/i);
+});
+
+test('incomplete issues can still be created', async () => {
+  await modal(async page => {
+    await page.click('Type BUG');
+    await page.type('Title', 'Missing label');
+    await page.type('Description', page.description() + '<p>Needs triage.</p>');
+    assert.deepEqual(page.missing(), ['Labels']);
+    await page.click('Create anyway');
+    assert.equal(page.created.length, 1);
+    assert.equal(page.created[0].type, 'BUG');
+    assert.equal(page.created[0].title, 'Missing label');
+  }, [matchingBug]);
 });
