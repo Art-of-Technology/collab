@@ -381,7 +381,7 @@ test("My work keeps rows that name the viewer, the viewer's seats or the viewer'
   assert.equal((await read()).counts.due, 1);
 });
 
-test('the chosen kind is applied before the 20 rows are taken, and counts stay exact', async () => {
+test('filtering keeps exact counts across all kinds', async () => {
   for (let i = 0; i < 21; i++) await waiting(`question-${i}`, { days: -30 + i });
   await seatComment('question-0', 'Reply `yes`.', { createdAt: date(-30) });
   await waiting('review', { pullRequest: 'team/repo#7' });
@@ -392,8 +392,10 @@ test('the chosen kind is applied before the 20 rows are taken, and counts stay e
   await issue('done', { assigneeId: 'viewer', status: ' Completed ', dueDate: date(1) });
 
   const all = await read();
-  assert.equal(all.items.length, 20);
-  assert.deepEqual(all.items.map(item => item.issue.id), Array.from({ length: 20 }, (_, i) => `question-${i}`));
+  assert.equal(all.items.length, 25);
+  assert.deepEqual(all.items.map(item => item.issue.id), [
+    ...Array.from({ length: 21 }, (_, i) => `question-${i}`), 'review', 'state-lost', 'lease-expired', 'soon',
+  ]);
   assert.deepEqual(all.counts, { question: 21, review: 1, failed: 2, due: 1 });
   assert.deepEqual(all.byProject, { project: 23, dormant: 2 });
   assert.deepEqual(all.oldestQuestion, { seatName: 'Developer', since: date(-30).toISOString() });
@@ -754,4 +756,34 @@ test('a new run between reads cannot inherit an ask or escalate a person wait', 
   };
   assert.deepEqual((await read()).items, []);
   assert.deepEqual((await read()).items.map(row => [row.issue.id, row.kind]), [['new-ask', 'question'], ['old-ask', 'over_cap']]);
+});
+
+test('more than 20 authorized asks survive sorting and filtering exactly once, with unreadable rows and reply targets protected', async () => {
+  const ids = Array.from({ length: 22 }, (_, i) => `ask-${i}`);
+  for (const [i, id] of ids.entries()) {
+    const days = i - 25;
+    await waiting(id, { days });
+    await seatComment(id, i === 20 ? 'Reply on REL-52 with `yes`.' : 'Reply `yes`.', { createdAt: date(days) });
+  }
+  await issue('visible-target', { issueKey: 'REL-52' });
+  await waiting('private-ask', { issueKey: 'REL-53', statusId: 'foreign-status' });
+  await seatComment('private-ask', 'Private question. Reply `yes`.');
+  await waiting('restricted-reply');
+  await seatComment('restricted-reply', 'Reply on REL-53 with `yes`.');
+  await waiting('review', { pullRequest: 'team/repo#7' });
+
+  for (const kind of [undefined, 'question']) {
+    const result = await read({ kind });
+    assert.deepEqual(result.counts, { question: 23, review: 1, failed: 0, due: 0 });
+    assert.deepEqual(result.items.map(row => row.issue.id), [...ids, 'restricted-reply', ...(kind ? [] : ['review'])]);
+    assert.doesNotMatch(JSON.stringify(result), /private-ask|Private question|REL-53/);
+    const [linked, newest, restricted] = result.items.slice(20);
+    assert.equal(linked.ask, 'elsewhere');
+    assert.deepEqual(linked.replyOn, { id: 'visible-target', issueKey: 'REL-52' });
+    assert.equal(newest.canAct, true);
+    assert.equal(newest.ask, 'here');
+    assert.equal(restricted.ask, 'none');
+    assert.equal(restricted.replyOn, null);
+    assert.deepEqual(restricted.options, []);
+  }
 });
