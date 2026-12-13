@@ -78,3 +78,12 @@ test('only active people qualify', async () => {
   assert.equal(await rows.count({ where: { projectId: 'q' } }), 0);
   assert.equal(await rows.count({ where: { projectId: 'other' } }), 1);
 });
+
+test('matching display names have distinct labels even without email', async () => {
+  await db.prisma.workspaceMember.updateMany({ where: { userId: { in: ['a', 'b'] } }, data: { displayName: 'Sam' } });
+  await db.prisma.user.update({ where: { id: 'a' }, data: { email: 'sam@example.test' } });
+  const { people } = await (await api('admin').get()).json();
+  assert.deepEqual(Object.fromEntries(people.map(({ id, name }) => [id, name])), {
+    a: 'Sam (sam@example.test)', b: 'Sam (b)', admin: 'admin',
+  });
+});

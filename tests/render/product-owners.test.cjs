@@ -8,7 +8,7 @@ const React = require('react');
 const { createRoot } = require('react-dom/client');
 
 test('manage two owners and clear', async () => {
-  const people = [{ id: 'a', name: 'Ada' }, { id: 'b', name: 'Ben' }];
+  const people = [{ id: 'a', name: 'Sam (sam@example.test)' }, { id: 'b', name: 'Sam (b)' }];
   let userIds = [];
   const calls = [];
   const { ProductOwnersField } = load('src/components/agents/ProductOwnersField.tsx', {
@@ -29,7 +29,7 @@ test('manage two owners and clear', async () => {
   }
   try {
     await reload(1);
-    assert.deepEqual(boxes().map(box => box.labels[0].textContent.trim()), ['Ada', 'Ben']);
+    assert.deepEqual(boxes().map(box => box.labels[0].textContent.trim()), ['Sam (sam@example.test)', 'Sam (b)']);
     await toggleBothAndSave();
     assert.deepEqual(userIds, ['a', 'b']);
     await reload(2);

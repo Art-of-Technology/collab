@@ -39,8 +39,14 @@ async function settings({ params }: Params, update?: NextRequest) {
       select: { userId: true, displayName: true, user: { select: { name: true, email: true } } },
       orderBy: { userId: 'asc' },
     });
-    const people = members.map(({ userId, displayName, user }) => ({
-      id: userId, name: displayName || user.name || user.email || userId,
+    const counts = new Map<string, number>();
+    const candidates = members.map(({ userId, displayName, user }) => {
+      const name = displayName?.trim() || user.name?.trim() || user.email || userId;
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+      return { id: userId, name, identifier: user.email || userId };
+    });
+    const people = candidates.map(({ id, name, identifier }) => ({
+      id, name: counts.get(name) === 1 ? name : `${name} (${identifier})`,
     })).sort((a, b) => a.name.localeCompare(b.name));
 
     if (body) {
