@@ -583,3 +583,56 @@ test('unavailable reply destinations are redacted across the whole round', async
   assert.deepEqual(row.runComments, ['Reply on [issue unavailable] with `yes`.', 'Also check [issue unavailable].']);
   assert.doesNotMatch(JSON.stringify(row), /REL-93/);
 });
+
+const link = (sourceIssueId, relationType, targetIssueId) =>
+  raw.issueRelation.create({ data: { sourceIssueId, relationType, targetIssueId } });
+
+test('ready personal work without a due date', async t => {
+  await raw.agentSeat.update({ where: { id: 'owned-seat' }, data: { role: 'lead' } });
+  t.after(() => raw.agentSeat.update({ where: { id: 'owned-seat' }, data: { role: 'developer' } }));
+  await waiting('epic', { type: 'EPIC', askedUser: null });
+  await issue('child', { assigneeId: 'viewer', parentId: 'epic' });
+  await issue('mine', { assigneeId: 'viewer' });
+  await issue('remote', { projectId: 'dormant', assigneeId: 'other-seat-user' });
+  await link('remote', 'BLOCKED_BY', 'mine');
+  await issue('dependency', { status: 'done' });
+  await link('dependency', 'BLOCKS', 'mine');
+  const result = await read({ scope: 'mine' });
+  assert.deepEqual(result.items.map(row => [row.kind, row.issue.id, row.waiters.map(w => w.id)]), [
+    ['own_issue', 'child', ['epic']], ['own_issue', 'mine', ['remote']],
+  ]);
+  assert.deepEqual(result.byProject, { project: 2 });
+  await raw.agentRun.update({ where: { id: 'run-epic' }, data: { outcome: 'done' } });
+  assert.deepEqual((await read()).items.map(row => row.issue.id), ['mine']);
+});
+
+test('exclude nonactionable or hidden work', async () => {
+  await issue('waiter');
+  await issue('second');
+  await issue('hidden', { statusId: 'foreign-status' });
+  await issue('closed', { status: 'done' });
+  await issue('human', { assigneeId: 'other' });
+  for (const [id, fields] of Object.entries({
+    ready: {}, blocked: {}, unknown: {}, done: { status: 'done' },
+    unreadable: { statusId: 'foreign-status' }, other: { assigneeId: 'other' },
+  })) {
+    await issue(id, { assigneeId: 'viewer', dueDate: date(1), ...fields });
+    await link(id, 'BLOCKS', 'waiter');
+  }
+  await link('blocked', 'BLOCKED_BY', 'second');
+  await link('hidden', 'BLOCKS', 'unknown');
+  await link('second', 'BLOCKED_BY', 'ready');
+  await link('waiter', 'BLOCKED_BY', 'ready');
+  for (const id of ['hidden', 'closed', 'human']) {
+    await link('ready', 'BLOCKS', id);
+    await issue('only-' + id, { assigneeId: 'viewer' });
+    await link('only-' + id, 'BLOCKS', id);
+  }
+  const result = await read({ scope: 'mine' });
+  assert.deepEqual(result.items.map(row => row.issue.id), ['ready']);
+  assert.equal(result.items[0].kind, 'own_issue');
+  assert.deepEqual(result.items[0].waiters.map(w => w.id).sort(), ['second', 'waiter']);
+  assert.equal(result.items[0].dueDate, date(1).toISOString());
+  assert.doesNotMatch(JSON.stringify(result), /hidden/i);
+  assert.deepEqual((await read({ kind: 'due' })).items, result.items);
+});
