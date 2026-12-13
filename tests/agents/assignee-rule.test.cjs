@@ -130,18 +130,28 @@ test('who may be assigned an issue is one rule on every path that sets an assign
     }
     // The token check must reach the transaction, where a competing assignment wins.
     const epic = await planIssue();
-    const racing = new Proxy(prisma, { get(target, key) {
-      if (key === '$transaction') return async (...args) => {
-        await prisma.issue.update({ where: { id: epic.id }, data: { assigneeId: active } });
-        return target.$transaction(...args);
-      };
-      return target[key];
-    } });
-    const route = load('src/app/api/apps/auth/issues/[issueIdOrKey]/route.ts', { ...deps, '@/lib/prisma': { prisma: racing } }, globals);
-    assert.equal((await give(epic.id, lead, route)).status, 403);
+    const race = async (intervene, status) => {
+      const racing = new Proxy(prisma, { get(target, key) {
+        if (key === '$transaction') return async (...args) => {
+          await intervene();
+          return target.$transaction(...args);
+        };
+        return target[key];
+      } });
+      const route = load('src/app/api/apps/auth/issues/[issueIdOrKey]/route.ts', { ...deps, '@/lib/prisma': { prisma: racing } }, globals);
+      assert.equal((await give(epic.id, lead, route)).status, status);
+      assert.equal(await prisma.issueAssignee.count({ where: { issueId: epic.id } }), 0);
+      assert.equal(await prisma.issueActivity.count({ where: { itemId: epic.id } }), 0);
+    };
+    await race(() => prisma.issue.update({ where: { id: epic.id }, data: { assigneeId: active } }), 403);
     assert.equal((await stored({ id: epic.id })).assigneeId, active);
-    assert.equal(await prisma.issueAssignee.count({ where: { issueId: epic.id } }), 0);
-    assert.equal(await prisma.issueActivity.count({ where: { itemId: epic.id } }), 0);
+    await prisma.issue.update({ where: { id: epic.id }, data: { assigneeId: null } });
+    for (const userId of [planner, lead]) {
+      const retire = retiredAt => prisma.agentSeat.update({ where: { userId }, data: { retiredAt } });
+      await race(() => retire(new Date()), userId === planner ? 403 : 400);
+      await retire(null);
+      assert.equal((await stored({ id: epic.id })).assigneeId, null);
+    }
   });
 
   await t.test('token update stamps a reassignment after its initial read', async () => {
