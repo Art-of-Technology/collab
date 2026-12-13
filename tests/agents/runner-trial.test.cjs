@@ -162,6 +162,29 @@ test('one seat for a company trial', async t => {
     await assert.rejects(fetch(), { code: 'runner_refused' });
   });
 
+  await t.test('company fetch identifies each seat owner and leaves personal responses alone', async () => {
+    const company = await runners.startPairing('ordinary');
+    await connect({ code: company.code, kind: 'company' });
+    const owners = answer => {
+      assert.equal(answer.runner.kind, 'company');
+      assert.equal(answer.runner.ownerId, null);
+      assert.equal(answer.runner.trial, undefined);
+      assert.deepEqual(Array.from(answer.seats, seat => [seat.id, seat.ownerId]).sort(), [[chosen.id, 'member'], [next.id, 'owner']].sort());
+    };
+    const fresh = await runners.fetchSeats(company.credential, []);
+    owners(fresh);
+    const held = await runners.fetchSeats(company.credential, fresh.seats.map(seat => seat.tokenId));
+    owners(held);
+    assert.ok(held.seats.every(seat => seat.token === undefined));
+    const own = await runners.startPairing('personal');
+    await connect({ code: own.code, kind: 'person' });
+    const personal = await runners.fetchSeats(own.credential, []);
+    assert.equal(personal.runner.ownerId, 'owner');
+    assert.equal(personal.runner.kind, undefined);
+    assert.equal(personal.runner.trial, undefined);
+    assert.deepEqual(Array.from(personal.seats, seat => [seat.id, seat.ownerId]), [[next.id, undefined]]);
+  });
+
   await t.test('retiring or deleting the selected seat cannot expose other seats', async () => {
     const other = await runners.startPairing('retire');
     await connect({ ...body, code: other.code });
