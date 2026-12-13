@@ -28,15 +28,28 @@ export async function sendEmail({
       signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) {
-      // Resend's own reason for the refusal, when its body carries one. Resend may repeat what it was sent, so the key,
-      // the recipient, the subject and both bodies are cut out of its two fields: none of them is ever logged.
+      // Resend's own reason for the refusal, when its body carries one. Resend may repeat what it was sent, whole or in
+      // part, so its reply is not logged as it arrived.
+      // The name is logged only when it is an error name: lowercase letters, digits and underscores, and no piece of
+      // what was sent.
+      // From the message, each whole value sent is cut out first. Then each word is cut out when it holds another piece
+      // of four letters or digits or more that occurs in what was sent, whatever the case. A shorter piece occurs in any
+      // two texts and identifies nothing. The sender address is configuration, not correspondence, so a piece it holds
+      // is kept.
       // A body that is not JSON, or that cannot be read, leaves the line as the status alone.
       const refusal = await response.json().catch(() => null);
       const sent = [apiKey, to, subject, text, html].filter((part): part is string => Boolean(part));
-      const without = (value: string) => sent.reduce((left, part) => left.split(part).join('[removed]'), value);
+      const folded = sent.map(part => part.toLowerCase());
+      const sender = from.toLowerCase();
+      const repeats = (piece: string) => !sender.includes(piece) && folded.some(part => part.includes(piece));
+      const pieces = (word: string) => Array.from(word.matchAll(/[a-z0-9]{4,}/gi), ([piece]) => piece.toLowerCase());
+      const without = (value: string) => sent
+        .reduce((left, part) => left.split(part).join('[removed]'), value)
+        .replace(/\S+/g, word => (pieces(word).some(repeats) ? '[removed]' : word));
       const explained = typeof refusal?.name === 'string' && typeof refusal?.message === 'string';
+      const name = explained && /^[a-z][a-z0-9_]*$/.test(refusal.name) && !repeats(refusal.name) ? refusal.name : '[removed]';
       console.error('Resend email request failed', explained
-        ? { status: response.status, name: without(refusal.name), message: without(refusal.message) }
+        ? { status: response.status, name, message: without(refusal.message) }
         : { status: response.status });
       return { success: false, error: 'The email service did not accept the message. Please retry from workspace invitations.' };
     }

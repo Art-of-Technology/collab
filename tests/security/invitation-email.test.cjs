@@ -101,7 +101,8 @@ test("a refused send logs Resend's error name and message and nothing of the req
 });
 
 test('a refusal that repeats what was sent is logged with that removed', async () => {
-  // Resend may answer with the key, the recipient, the subject or a body it refused. Each is cut out; the rest stays.
+  // Resend may answer with the key, the recipient, the subject or a body it refused. Each is cut out of the message;
+  // the rest stays. A name that is not an error name is left out.
   const f = fixture({ response: new Response(JSON.stringify({
     statusCode: 422, name: 'validation_error for test-resend-key',
     message: 'Rejected recipient@example.test, "Private subject", <p>Private body</p> and Private text',
@@ -111,7 +112,63 @@ test('a refusal that repeats what was sent is logged with that removed', async (
   assert.equal(result.error, 'The email service did not accept the message. Please retry from workspace invitations.');
   assert.equal(f.calls.length, 1);
   assert.deepEqual(f.logs.map(([line, fields]) => [line, { ...fields }]), [[
-    'Resend email request failed', { status: 422, name: 'validation_error for [removed]', message: 'Rejected [removed], "[removed]", [removed] and [removed]' },
+    'Resend email request failed', { status: 422, name: '[removed]', message: 'Rejected [removed], "[removed]", [removed] and [removed]' },
+  ]]);
+});
+
+test('a refusal that repeats a fragment of what was sent is logged with that removed', async () => {
+  // Resend may repeat part of what it was sent, such as the token of an invitation link that is in both bodies, without
+  // repeating a body in full. The word that holds such a fragment is cut out, whatever its case and whatever is glued
+  // to it. Ordinary words that merely share a few letters with the email, as "Validation" does with the subject, stay.
+  const url = 'https://collab.example.test/workspace-invitation/7f3c9a51e2d84b06a5c7';
+  const email = { to: 'recipient@example.test', subject: 'Notification', html: `<p>Accept: ${url}</p>`, text: `Accept: ${url}` };
+  for (const [message, logged] of [
+    ['The token 7f3c9a51e2d is not allowed.', 'The token [removed] is not allowed.'],
+    ['The token 7F3C9A51E2D is not allowed.', 'The token [removed] is not allowed.'],
+    // Quotes and a full stop glued to the piece go with it.
+    ['Invalid "token": "7f3c9a51e2d8".', 'Invalid "token": [removed]'],
+    ['Validation is rejected.', 'Validation is rejected.'],
+  ]) {
+    const f = fixture({ response: new Response(JSON.stringify({
+      statusCode: 422, name: 'validation_error', message: `${message} Key test-resend-KEY too.`,
+    }), { status: 422 }) });
+    const result = await f.sendEmail(email);
+    assert.equal(result.success, false);
+    assert.equal(result.error, 'The email service did not accept the message. Please retry from workspace invitations.');
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.logs.map(([line, fields]) => [line, { ...fields }]), [[
+      'Resend email request failed', { status: 422, name: 'validation_error', message: `${logged} Key [removed] too.` },
+    ]]);
+    assert.doesNotMatch(JSON.stringify(f.logs), /7f3c9a51e2d|resend-key/i);
+  }
+});
+
+test('the error name is logged only when it is an error name', async () => {
+  // Lowercase letters, digits and underscores, and no piece of what was sent. Anything else is left out.
+  const url = 'https://collab.example.test/workspace-invitation/7f3c9a51e2d84b06a5c7';
+  for (const [name, logged] of [
+    ['validation_error', 'validation_error'], ['internal_server_error', 'internal_server_error'], ['missing_api_key', 'missing_api_key'],
+    ['Validation Error', '[removed]'], ['validation error', '[removed]'], ['validation-error', '[removed]'],
+    ['7f3c9a51e2d', '[removed]'], ['invitation', '[removed]'], ['', '[removed]'],
+  ]) {
+    const f = fixture({ response: new Response(JSON.stringify({ statusCode: 422, name, message: 'Not allowed.' }), { status: 422 }) });
+    await f.sendEmail({ to: 'recipient@example.test', subject: 'Notification', html: `<p>Accept: ${url}</p>`, text: `Accept: ${url}` });
+    assert.deepEqual(f.logs.map(([line, fields]) => [line, { ...fields }]), [[
+      'Resend email request failed', { status: 422, name: logged, message: 'Not allowed.' },
+    ]], name);
+  }
+});
+
+test('a refusal that names the sender domain keeps it', async () => {
+  // The sender address is configuration, so the domain Resend names stays on the line, although the email's own links
+  // to collab.weez.boo share four letters with it.
+  const message = 'The weezboo.com domain is not verified. Please verify the domain by adding the DNS records to your domain.';
+  const url = 'https://collab.weez.boo/weezboo/issues/CLB-1575';
+  const f = fixture({ response: new Response(JSON.stringify({ statusCode: 403, name: 'validation_error', message }), { status: 403 }) });
+  await f.sendEmail({ to: 'recipient@example.test', subject: '1 issue in Collab is waiting for you',
+    html: `<p>Open the issue below to see what it needs from you.</p><ul><li><a href="${url}">CLB-1575: A title</a></li></ul>`, text: `CLB-1575: A title\n${url}` });
+  assert.deepEqual(f.logs.map(([line, fields]) => [line, { ...fields }]), [[
+    'Resend email request failed', { status: 403, name: 'validation_error', message },
   ]]);
 });
 
