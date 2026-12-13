@@ -61,6 +61,13 @@ try {
   const workspaceSeats = rows.find(row => row.name === '20261126000100_seat_without_project')?.sql ?? '';
   seatIndexes.push(workspaceSeats.match(/^CREATE UNIQUE INDEX "AgentSeat_one_workspace_default" [^;]* WHERE [^;]*;/m)?.[0]);
   if (seatIndexes.some(index => !index)) throw new Error('Agent seat supplements need review.');
+  const companyRunners = rows.find(row => row.name === '20261212000200_company_runners')?.sql ?? '';
+  const runnerRules = [
+    companyRunners.match(/^ALTER TABLE "AgentRunner" ADD CONSTRAINT "AgentRunner_kind_check" CHECK [^;]*;/m)?.[0],
+    companyRunners.match(/^ALTER TABLE "AgentSeatRoom" ADD CONSTRAINT "AgentSeatRoom_room_check" CHECK [^;]*;/m)?.[0],
+    companyRunners.match(/^CREATE UNIQUE INDEX "AgentRun_one_live_per_seat" [^;]* WHERE [^;]*;/m)?.[0],
+  ];
+  if (runnerRules.some(rule => !rule)) throw new Error('Company runner supplements need review.');
   const defaultStatus = rows.find(row => row.name === '20261212000100_project_default_status')?.sql;
   const defaultStatusIndex = defaultStatus?.match(/^CREATE UNIQUE INDEX "ProjectStatus_one_default" [^;]* WHERE [^;]*;/m)?.[0];
   if (!defaultStatusIndex) throw new Error('Project status supplement needs review.');
@@ -100,6 +107,7 @@ ${transferRecipientSupplements}
 ${pendingSerializationSupplements}
 ${reviewSupplements}
 ${seatIndexes.join('\n')}
+${runnerRules.join('\n')}
 ${defaultStatusIndex}
 ${tokenHashSupplements}
 ${finishSupplements}
