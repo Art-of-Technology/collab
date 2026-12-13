@@ -397,13 +397,14 @@ export function bestRoom(sources: RoomSource[], now: Date) {
   return { room, figure: best, saysNoRoom: !!source && saysNoRoom(source, source.state, now) };
 }
 
-async function roomHistory(db: DB, workspaceId: string, seatIds: string[]) {
-  type History = { id: string; startedAt: Date | null; checkout: Date | null; action: string | null; at: Date | null };
+async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: Date, readings?: Map<string, RoomSource[]>) {
+  type History = { id: string; trial: boolean; createdAt: Date; startedAt: Date | null; checkout: Date | null; action: string | null; at: Date | null };
   const rows = await db.$queryRaw<History[]>`WITH trials AS (
-      SELECT "trialSeatId" AS id, MAX("trialUsedAt") AS checkout FROM "AgentRunner"
+      SELECT "trialSeatId" AS id, MAX("trialUsedAt") AS checkout, MAX("admittedAt") AS admitted FROM "AgentRunner"
       WHERE "workspaceId" = ${workspaceId} AND "trialSeatId" = ANY(${seatIds}) GROUP BY "trialSeatId"
     )
-    SELECT s.id, lifetime.start AS "startedAt", trials.checkout, audit.action, audit."createdAt" AS at
+    SELECT s.id, s."createdAt", lifetime.start AS "startedAt", trials.checkout, audit.action, audit."createdAt" AS at,
+      (trials.id IS NOT NULL AND (lifetime.start IS NULL OR trials.admitted >= lifetime.start)) AS trial
     FROM "AgentSeat" s LEFT JOIN trials ON trials.id = s.id
     LEFT JOIN LATERAL (
       SELECT MIN(c."createdAt") AS start FROM "AppAuditLog" c
@@ -418,11 +419,50 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[]) {
       ORDER BY a."createdAt" DESC, a.id DESC LIMIT 1
     ) audit ON TRUE
     WHERE s."workspaceId" = ${workspaceId} AND s.id = ANY(${seatIds})`;
-  return new Map(rows.map(({ id, startedAt, checkout, action, at }) => {
-    if (checkout && startedAt && checkout < startedAt) checkout = null;
-    const fromCheckout = !!checkout && (!at || checkout > at);
-    return [id, { startedAt, checkout, fromCheckout, action: fromCheckout ? NO_ROOM : action, at: fromCheckout ? checkout : at }];
-  }));
+  const history = new Map(rows.map(row => [row.id, { ...row, available: false }]));
+  const trials = rows.filter(row => row.trial);
+  if (!trials.length) return history;
+  const sources = readings ?? await runnerRooms(db, trials.map(row => row.id), now);
+  const recordLoss = (id: string, at: Date | null) => {
+    const row = history.get(id)!;
+    if (at && at >= (row.startedAt ?? row.createdAt) && (!row.at || at > row.at)) {
+      row.action = NO_ROOM;
+      row.at = at;
+    }
+  };
+  for (const row of trials) {
+    recordLoss(row.id, row.checkout);
+    const holders = sources.get(row.id)!;
+    const personal = personalRoom(holders);
+    for (const holder of holders) {
+      if (holder !== personal && !eligibleHolder(holder)) continue;
+      if (runnerRoom(holder, now).kind !== 'no_room') history.get(row.id)!.available = true;
+      const seen = holder.lastSeenAt;
+      if (seen && seen.getTime() <= now.getTime() - IDLE_MS && !saysNoRoom(holder, holder.state, seen)) recordLoss(row.id, seen);
+    }
+  }
+  const ended = await db.$queryRaw<(RunnerStatus & Pick<Figure, 'room' | 'roomAt'> & { seatId: string; id: string; endedAt: Date })[]>`
+    SELECT s.id AS "seatId", r.id, r.state, r."lastSeenAt", f.room, f.at AS "roomAt",
+      LEAST(r."removedAt", holding.until) AS "endedAt"
+    FROM (VALUES ${Prisma.join(trials.map(row => Prisma.sql`(${row.id}::text, ${row.startedAt ?? row.createdAt}::timestamp)`))}) life(id, start)
+    JOIN "AgentSeat" s ON s.id = life.id
+    JOIN "AgentRunner" r ON r."workspaceId" = s."workspaceId" AND (r.kind = 'company' OR r."ownerId" = s."ownerId")
+      AND (r."trialSeatId" IS NULL OR (r."trialSeatId" = s.id AND r."trialUsedAt" IS NULL))
+    LEFT JOIN "AgentSeatRoom" f ON f."runnerId" = r.id AND f."seatId" = s.id
+    CROSS JOIN LATERAL (
+      SELECT MAX(LEAST(t."tokenExpiresAt", t."revokedAt")) AS until FROM "AppToken" t
+      WHERE t."runnerId" = r.id AND t."userId" = s."userId" AND t."createdAt" >= life.start
+        AND t."tokenExpiresAt" > t."createdAt" AND (NOT t."isRevoked" OR t."revokedAt" IS NOT NULL)
+    ) holding
+    WHERE (holding.until IS NOT NULL OR (r.kind = 'person' AND r."removedAt" IS NOT NULL))
+      AND LEAST(r."removedAt", holding.until) BETWEEN life.start AND ${now}`;
+  for (const holder of ended) {
+    if (personalRoom(sources.get(holder.seatId)!)?.id === holder.id) continue;
+    const seen = holder.lastSeenAt;
+    const at = seen && seen.getTime() <= holder.endedAt.getTime() - IDLE_MS ? seen : holder.endedAt;
+    if (!saysNoRoom(holder, holder.state, at)) recordLoss(holder.seatId, holder.endedAt);
+  }
+  return history;
 }
 
 /**
@@ -436,14 +476,11 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[]) {
  */
 export async function markNoRoom(tx: Prisma.TransactionClient, workspaceId: string, seats: { id: string; userId: string; before: boolean; after: boolean }[], now: Date) {
   if (!seats.length) return;
-  const history = await roomHistory(tx, workspaceId, seats.map(seat => seat.id));
-  const checkRecovery = seats.filter(seat => !seat.after && history.get(seat.id)?.fromCheckout);
-  const sources = await runnerRooms(tx, checkRecovery.map(seat => seat.id), now);
+  const history = await roomHistory(tx, workspaceId, seats.map(seat => seat.id), now);
   const rows = seats.flatMap(seat => {
     const latest = history.get(seat.id), spell = latest?.action === NO_ROOM;
-    const recovering = sources.get(seat.id);
-    if (recovering && bestRoom(recovering, now).room.kind === 'no_room') return [];
-    const action = seat.after ? (!spell || !seat.before) && NO_ROOM : spell && ROOM_BACK;
+    if (latest?.trial && !seat.after && !latest.available) return [];
+    const action = seat.after && !latest?.available ? (!spell || !seat.before) && NO_ROOM : spell && ROOM_BACK;
     // Stamped with the report's own time, which the caller takes once it holds the runner's row, and always after the
     // seat's last row: the rows are read back in the order of their times, so a report handled later is later, whatever a clock said.
     return action ? [{ workspaceId, actorId: seat.userId, action, details: { seatId: seat.id }, createdAt: new Date(Math.max(now.getTime(), (latest?.at?.getTime() ?? 0) + 1)) }] : [];
@@ -458,28 +495,28 @@ export async function markNoRoom(tx: Prisma.TransactionClient, workspaceId: stri
  * came later. If all eligible runners are offline, the silence since the last call counts toward both `IDLE_MS` and
  * the wait. Otherwise use the open interval from `markNoRoom` or a later trial checkout that
  * exhausted the seat's capacity, unless a subsequent recovery ended the interval.
- * A trial may have supplied room in the meantime. Allow the full wait after this seat's latest trial checkout
- * even if the runner's token has since been revoked.
  */
 export async function noRoomDue(db: DB, seat: { id: string; userId: string; workspaceId: string; ownerId: string | null; createdAt: Date }, now = new Date(),
   wait = NO_ROOM_MOVE_MS): Promise<Date | null> {
-  const sources = (await runnerRooms(db, [seat.id], now)).get(seat.id)!;
+  const readings = await runnerRooms(db, [seat.id], now);
+  const sources = readings.get(seat.id)!;
   if (bestRoom(sources, now).room.kind !== 'no_room') return null;
   const personal = personalRoom(sources);
   const connected = sources.filter(row => row === personal || eligibleHolder(row) || row.legacy && row.kind === 'person');
-  const last = (await roomHistory(db, seat.workspaceId, [seat.id])).get(seat.id);
-  const due = (since: number, delay = wait) => new Date(Math.max(since + delay,
-    (last?.startedAt?.getTime() ?? 0) + wait, (last?.checkout?.getTime() ?? 0) + wait));
+  const last = (await roomHistory(db, seat.workspaceId, [seat.id], now, readings)).get(seat.id);
+  const due = (since: number, delay = wait) => new Date(Math.max(since + delay, (last?.startedAt?.getTime() ?? 0) + wait));
+  if (last?.trial) {
+    if (last.available || last.action === ROOM_BACK) return null;
+    if (last.at) return due(last.at.getTime());
+  }
   if (!connected.length) {
+    if (last?.trial) return due(seat.createdAt.getTime());
     const [{ removedAt }] = await db.$queryRaw<{ removedAt: Date | null }[]>`
       SELECT MAX(r."removedAt") AS "removedAt" FROM "AgentRunner" r
       WHERE r."workspaceId" = ${seat.workspaceId} AND r."removedAt" IS NOT NULL
         AND (r."trialSeatId" IS DISTINCT FROM ${seat.id} OR r."trialUsedAt" IS NULL)
         AND ((r.kind = 'person' AND r."ownerId" IS NOT DISTINCT FROM ${seat.ownerId})
-          OR EXISTS (SELECT 1 FROM "AgentSeatRoom" f WHERE f."runnerId" = r.id AND f."seatId" = ${seat.id})
-          OR (r."trialSeatId" = ${seat.id} AND EXISTS (SELECT 1 FROM "AppToken" t
-            WHERE t."runnerId" = r.id AND t."userId" = ${seat.userId}
-              AND t."createdAt" >= COALESCE(${last?.startedAt ?? null}::timestamp, '-infinity'::timestamp))))`;
+          OR EXISTS (SELECT 1 FROM "AgentSeatRoom" f WHERE f."runnerId" = r.id AND f."seatId" = ${seat.id}))`;
     return due(Math.max(seat.createdAt.getTime(), removedAt?.getTime() ?? 0));
   }
   if (connected.every(row => !row.lastSeenAt || row.lastSeenAt.getTime() <= now.getTime() - IDLE_MS)) {
