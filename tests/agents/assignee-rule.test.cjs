@@ -88,6 +88,62 @@ test('who may be assigned an issue is one rule on every path that sets an assign
     });
   }
 
+  const planner = 'cplanner001', lead = 'clead000001', dev = 'cdeveloper1', otherLead = 'clead000002', other = 'cprojectw002';
+  await prisma.project.create({ data: { id: other, workspaceId: 'w', name: 'other', slug: 'other', issuePrefix: 'other' } });
+  for (const [userId, role, projectId] of [[planner, 'planner', null], [lead, 'lead', project], [dev, 'developer', project], [otherLead, 'lead', other]]) {
+    await prisma.user.create({ data: { id: userId, name: userId } });
+    await prisma.workspaceMember.create({ data: { userId, workspaceId: 'w' } });
+    await prisma.agentSeat.create({ data: { userId, role, projectId, workspaceId: 'w', name: userId } });
+  }
+  const planIssue = (data = {}) => prisma.issue.create({ data: { workspaceId: 'w', projectId: project, title: 'Plan', issueKey: `w-${++count}`,
+    type: 'EPIC', reporterId: planner, ...data } });
+  // The workspace planner is working on a planning session in this project.
+  await planIssue({ type: 'TASK', assigneeId: planner, reporterId: owner });
+  const asPlanner = { ...token, user: { id: planner } };
+  const give = (id, assigneeId, route = item) => route.PATCH(request('PATCH', { assigneeId }), asPlanner, at(id));
+
+  await t.test('planner hands off its own epic', async () => {
+    const epic = await planIssue();
+    const child = await planIssue({ type: 'STORY', parentId: epic.id });
+    const response = await give(epic.id, lead);
+    assert.equal(response.status, 200, await response.text());
+    assert.equal((await stored({ id: epic.id })).assigneeId, lead);
+    assert.equal((await stored({ id: child.id })).assigneeId, null);
+    assert.equal((await prisma.issueAssignee.findFirstOrThrow({ where: { issueId: epic.id, userId: lead } })).approvedBy, planner);
+    const entries = await prisma.issueActivity.findMany({ where: { itemId: epic.id } });
+    assert.deepEqual(entries.map(row => [row.userId, row.fieldName, row.newValue]), [[planner, 'assignee', lead]]);
+  });
+
+  await t.test('refuse other placements', async () => {
+    const parent = await planIssue();
+    for (const [data, target] of [
+      [{ reporterId: owner }, lead], [{ type: 'STORY', parentId: parent.id }, lead], [{ parentId: parent.id }, lead],
+      [{ type: 'TASK' }, lead], [{ projectId: other }, otherLead], [{}, otherLead], [{ assigneeId: owner }, lead],
+      [{ assigneeId: lead }, lead], [{}, dev], [{}, owner], [{}, null],
+    ]) {
+      const before = await planIssue(data);
+      const response = await give(before.id, target);
+      assert.equal(response.status, 403, await response.text());
+      assert.deepEqual(await stored({ id: before.id }), before);
+      assert.equal(await prisma.issueAssignee.count({ where: { issueId: before.id } }), 0);
+      assert.equal(await prisma.issueActivity.count({ where: { itemId: before.id } }), 0);
+    }
+    // The token check must reach the transaction, where a competing assignment wins.
+    const epic = await planIssue();
+    const racing = new Proxy(prisma, { get(target, key) {
+      if (key === '$transaction') return async (...args) => {
+        await prisma.issue.update({ where: { id: epic.id }, data: { assigneeId: active } });
+        return target.$transaction(...args);
+      };
+      return target[key];
+    } });
+    const route = load('src/app/api/apps/auth/issues/[issueIdOrKey]/route.ts', { ...deps, '@/lib/prisma': { prisma: racing } }, globals);
+    assert.equal((await give(epic.id, lead, route)).status, 403);
+    assert.equal((await stored({ id: epic.id })).assigneeId, active);
+    assert.equal(await prisma.issueAssignee.count({ where: { issueId: epic.id } }), 0);
+    assert.equal(await prisma.issueActivity.count({ where: { itemId: epic.id } }), 0);
+  });
+
   await t.test('token update stamps a reassignment after its initial read', async () => {
     const id = await existing();
     const stalePrisma = new Proxy(prisma, { get(target, key) {
