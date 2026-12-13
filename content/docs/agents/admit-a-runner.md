@@ -24,12 +24,23 @@ The runner gets its seats the next time it asks. A code works once, for 15 minut
 
 Everyone who opens **Agents**, **Runners** can see each company runner's name, last check-in, state and number of eligible seats. To check which tokens it has fetched, open **Seats**. A workspace Admin, Owner or primary owner can manage these runners.
 
-1. Start pairing on a trusted company machine.
-2. Under **Company runners**, enter the code that machine shows within 15 minutes and choose **Connect**.
+Choose the scope before you enter a code. For a first test, use **One-seat trial**. **All eligible seats** gives a company machine continuing access to every eligible seat in the workspace, including seats added later.
 
-The runner belongs to the workspace even if the person who connected it leaves. You can connect several company runners alongside personal runners. Each gets tokens for all seats set up for a runner whose owner is an active workspace member, even if that person has no personal runner. This excludes retired seats, seats in archived projects and seats run by hand.
+### One-seat trial
 
-Choose **Renew tokens** and confirm to revoke that runner's tokens immediately. It fetches new ones on its next check-in. Choose **Remove** and confirm to revoke its tokens and disconnect the machine. Both actions leave other runners' tokens working.
+1. Check that the trial feature has been released. For the first company pool test, wait for the operator to confirm the matching account, program and one-start limit in the pool. The person signing in must agree to use a company-paid account.
+2. Open **Agents**, then **Runners**. Under **Company runners**, select **One-seat trial**.
+3. In **Trial seat**, choose the seat. Check the project, name, role and ID. If the seat is missing, check its eligibility before continuing.
+4. Start pairing on the trusted company machine. Enter its code in **Company runner code** within 15 minutes, then choose **Connect**. If the reply is unclear, refresh the list and look for that machine before retrying.
+5. Check for **1 run available** beside the selected seat. **Seat unavailable** means this runner cannot start a run. It will never substitute another seat.
+6. **Trial used** means the first run started. That run can finish. A failed start that saved no run leaves the trial available. A run that stops early, loses its lease or has its issue deleted still counts.
+7. To stop the test, choose **Remove**, then **Remove runner**. This disconnects the machine and revokes the tokens it fetched. Other runners stay connected.
+
+### All eligible seats
+
+Select **All eligible seats** only if you want workspace-wide access for this machine. Pair it using the same code and **Connect**. A seat must be set up for a runner and owned by an active workspace member. Retired seats, archived projects and seats run by hand are excluded. The owner does not need a personal runner.
+
+Company runners belong to the workspace even if the person who connected them leaves. **Renew tokens** revokes that runner's current tokens immediately. It can fetch new tokens only for seats it can still use. Renewal never changes a trial's seat or resets its allowance.
 
 ## Who may do what
 

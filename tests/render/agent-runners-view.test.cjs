@@ -23,6 +23,7 @@ const { AgentRunnersView } = load('src/components/agents/AgentRunnersView.tsx', 
 }, { Date, fetch: async (url, options = {}) => {
   calls.push([url, options.method ?? 'GET', options.body ? JSON.parse(options.body) : undefined]);
   const [status, body] = answers.shift();
+  if (status === 0) throw new Error('Reply lost');
   return { ok: status < 400, status, json: async () => body };
 } });
 
@@ -85,6 +86,99 @@ test('the owner connects a runner for someone else, a refusal is shown as it was
 const pool = { id: 'r2', name: 'stech-pool-1', state: 'working', seats: 6, lastSeenAt: '2026-12-12T11:00:00Z' };
 const companySection = () => [...document.querySelectorAll('h2')].find(h => h.textContent === 'Company runners')?.closest('section');
 const action = (scope, label) => [...scope.querySelectorAll('button')].find(b => b.textContent === label);
+const chosen = { id: 'seat-1', name: 'MCN Planner', role: 'planner', project: { id: 'p', name: 'Maestro Connect' } };
+const manage = { runners: [], company: [], mayManageCompany: true, trialSeats: [chosen, { ...chosen, id: 'seat-2', project: null }] };
+const limited = { ...pool, seats: 1, trial: { seatId: chosen.id, usedAt: null } };
+const spent = { ...limited, seats: 0, trial: { seatId: chosen.id, usedAt: '2026-12-12T12:05:00Z' } };
+
+test('a trial needs one eligible seat before Connect and a refusal preserves the selection', async () => {
+  const root = await render([], [200, manage]);
+  try {
+    const section = companySection(), connect = action(section, 'Connect');
+    const input = section.querySelector('#company-runner-code');
+    await type(input, 'AAAA-BBBB');
+    assert.equal(connect.disabled, true);
+    await click(section.querySelector('#company-trial'));
+    assert.equal(connect.disabled, true);
+    const select = section.querySelector('#company-trial-seat');
+    assert.equal(select.value, '');
+    assert.match(select.textContent, /Whole workspace/);
+    await choose(select, chosen.id);
+    assert.equal(connect.disabled, false);
+    const preview = section.querySelector('[role=status]');
+    for (const value of [chosen.name, chosen.role, chosen.project.name, chosen.id]) assert.ok(preview.textContent.includes(value), value);
+    const sent = { code: 'AAAA-BBBB', kind: 'company', trial: { seatId: chosen.id } };
+    answers = [[422, { error: 'This seat is unavailable.' }]];
+    await click(connect);
+    assert.deepEqual(calls.at(-1)[2], sent);
+    assert.equal(select.value, chosen.id);
+    assert.equal(input.value, 'AAAA-BBBB');
+    assert.equal(notices.at(-1).description, 'This seat is unavailable.');
+    answers = [[201, { runner: limited, replaced: [] }], [200, { ...manage, company: [limited] }]];
+    await click(connect);
+    assert.deepEqual(calls.at(-2)[2], sent);
+    assert.equal(input.value, '');
+    assert.equal(connect.disabled, true);
+    assert.match(section.textContent, /1 run available/);
+    assert.ok(section.querySelector('tbody').textContent.includes(chosen.name));
+  } finally { await React.act(async () => root.unmount()); }
+});
+
+test('a missing or retired selection cannot silently switch the form to all eligible seats', async () => {
+  const root = await render([], [200, { ...manage, trialSeats: [] }]);
+  try {
+    const section = companySection();
+    await click(section.querySelector('#company-trial'));
+    await type(section.querySelector('#company-runner-code'), 'AAAA-BBBB');
+    assert.match(section.textContent, /No eligible seats/);
+    assert.equal(action(section, 'Connect').disabled, true);
+    await React.act(async () => section.querySelector('form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })));
+    assert.equal(calls.length, 1);
+    assert.equal(section.querySelector('#company-all').checked, false);
+  } finally { await React.act(async () => root.unmount()); }
+});
+
+test('a lost response refreshes the runner list without resubmitting or widening the trial', async () => {
+  const root = await render([], [200, manage]);
+  try {
+    const section = companySection();
+    await click(section.querySelector('#company-trial'));
+    await choose(section.querySelector('#company-trial-seat'), chosen.id);
+    await type(section.querySelector('#company-runner-code'), 'AAAA-BBBB');
+    answers = [[0], [200, { ...manage, trialSeats: [], company: [spent] }]];
+    await click(action(section, 'Connect'));
+    assert.deepEqual(calls.map(call => call[1]), ['GET', 'POST', 'GET']);
+    assert.match(notices.at(-1).description, /unconfirmed/);
+    assert.match(section.textContent, /Trial used/);
+    assert.equal(action(section, 'Connect').disabled, true);
+    assert.equal(section.querySelector('#company-trial').checked, true);
+    assert.equal(section.querySelector('#company-all').checked, false);
+  } finally { await React.act(async () => root.unmount()); }
+});
+
+test('members cannot manage a trial and used does not mean reusable', async () => {
+  const view = { ...manage, company: [spent] };
+  const root = await render([], [200, view]);
+  try {
+    const section = companySection();
+    assert.match(section.textContent, /Trial used/);
+    await click(action(section, 'Renew tokens'));
+    const dialog = document.querySelector('[role=dialog]');
+    assert.match(dialog.textContent, /does not reset the trial/);
+    answers = [[200, { revokedTokens: 1 }], [200, view]];
+    await click(action(dialog, 'Renew tokens'));
+    assert.match(section.textContent, /Trial used/);
+    assert.doesNotMatch(section.textContent, /1 run available/);
+    assert.doesNotMatch(notices.at(-1).description, /fetches new ones/);
+  } finally { await React.act(async () => root.unmount()); }
+  const member = await render([], [200, { ...view, mayManageCompany: false }]);
+  try {
+    const section = companySection();
+    assert.match(section.textContent, /Trial used/);
+    assert.doesNotMatch(section.textContent, /MCN Planner|seat-1|Maestro Connect/);
+    assert.equal(section.querySelector('button, input, select, form'), null);
+  } finally { await React.act(async () => member.unmount()); }
+});
 
 test('Company runners: everyone who opens the tab sees the section; an Admin connects one by its code, and removes or renews it after a confirmation', async () => {
   const empty = { runners: [mac], company: [], mayManageCompany: true };
@@ -95,8 +189,10 @@ test('Company runners: everyone who opens the tab sees the section; an Admin con
     const section = companySection();
     assert.ok(section);
     assert.match(section.textContent, /No company runner/);
-    const input = section.querySelector('input');
+    const input = section.querySelector('#company-runner-code');
     await type(input, 'AAAA-BBBB');
+    await click(section.querySelector('#company-all'));
+    assert.match(section.textContent, /every eligible seat/);
     answers = [[404, { error: 'No runner is waiting with this code.' }]];
     await click(action(section, 'Connect'));
     assert.equal(notices.at(-1).description, 'No runner is waiting with this code.');

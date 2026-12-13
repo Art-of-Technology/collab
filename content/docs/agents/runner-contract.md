@@ -116,6 +116,8 @@ The checkout moves the issue to the project's first active "in progress" status.
 | 403 | `wrong_project` | The issue is in another project than the seat's. A seat of the whole workspace is not refused this way for an issue of its workspace that its account can read. |
 | 403 | `not_assigned` | The issue is assigned to someone else. |
 | 403 | `seat_required` | The token is an agent token that is not a seat. |
+| 403 | `runner_trial_scope` | The selected seat cannot run this issue under the trial. Stop and check the connection with a manager. |
+| 409 | `runner_trial_used` | The trial already started its one run. Resume the original run if still active. Do not try another issue. |
 | 409 | `repository_required` | Several repositories are connected and neither the seat's pick nor the project default resolves. Ask an administrator to choose a default in Project settings. The checkout can be repeated once a pick or default resolves, and `collab seat run` 0.14.3 and later waits for the issue rather than leaving it alone. |
 | 409 | `seat_running` | This seat already has a running or waiting run, possibly on another runner. Wait and check the inbox later. A lost run holds only its own issue. |
 | 409 | `already_running` | A run is open on the issue. Take the next issue; do not retry. |
@@ -526,6 +528,10 @@ A seat's status change, assignment, comment, mention and ack can now reach peopl
 - Spend limits, and the `usage` reported on finish.
 
 ## A runner fetches its seats
+
+For a [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial), the response adds `runner.trial` with `seatId` and `usedAt`. A null `usedAt` means the allowance is unused. The first committed checkout sets it. A response can contain at most that seat, including on refresh or renewal. An empty list never authorizes a substitute.
+
+After first use, only a running or waiting trial run can still receive its seat. Finish that run alone. A batch with `alsoFinish` is refused with `403 runner_trial_scope` when the trial started the run or submits the batch. The runner can report the program only for its own run. A used trial contributes no capacity to another start. Ordinary company and personal runners omit `runner.trial`.
 
 A runner can get its seats' tokens from Collab instead of having them entered by hand. These two calls are under `/api/runner`, not `/api/apps/auth`, and neither takes a seat's token. People's steps are on [Connect a runner](/docs/agents/admit-a-runner).
 
