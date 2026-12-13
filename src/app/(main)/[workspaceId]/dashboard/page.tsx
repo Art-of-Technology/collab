@@ -71,7 +71,9 @@ async function loadOverview(workspaceSelector: string, search: OverviewSearch): 
         }
         const current = await getAuthSession();
         if (current?.user?.id !== selection.actorId) return { kind: "denied" as const };
-        return loadNeedsYou({ ...selection, offset, prefixHash });
+        const next = await loadNeedsYou({ ...selection, offset, prefixHash });
+        if (next.kind !== "ready") return next;
+        return { kind: next.kind, items: next.items, counts: next.counts, prefixHash: next.prefixHash };
       }
       const startedAt = new Date();
       const unavailable = { kind: "unavailable" as const };

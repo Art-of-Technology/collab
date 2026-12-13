@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
-import type { NeedsYouFilter, NeedsYouItem, NeedsYouKind, NeedsYouOverview } from '@/types/workspace-dashboard';
+import type { NeedsYouFilter, NeedsYouItem, NeedsYouKind, NeedsYouOverview, Panel as DashboardPanel } from '@/types/workspace-dashboard';
 
 const chips = [
   ['all', 'All'], ['question', 'From seats'], ['review', 'Reviews'], ['failed', 'Failed runs'], ['due', 'My issues'],
@@ -230,7 +230,8 @@ function NeedsYouRow({ item, workspaceSlug, reference, open, onToggle, onComplet
   </li>;
 }
 
-export type LoadMoreAction = (offset: number, prefixHash: string) => Promise<NeedsYouOverview>;
+type Page = Pick<Extract<NeedsYouOverview, { kind: 'ready' }>, 'items' | 'counts' | 'prefixHash'>;
+export type LoadMoreAction = (offset: number, prefixHash: string) => Promise<DashboardPanel<Page>>;
 
 type PanelProps = {
   data: NeedsYouOverview;
