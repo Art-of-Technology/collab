@@ -439,9 +439,10 @@ export async function lockSeatWrite(tx: Prisma.TransactionClient, context: { use
   const accounts = [context.user.id, ...(target.assigneeId ? [target.assigneeId] : [])];
   const seats = await tx.$queryRaw<{ userId: string; role: string }[]>`SELECT "userId", "role" FROM "AgentSeat"
     WHERE "userId" = ANY(${accounts}) ORDER BY "id" FOR SHARE`;
-  let issue: { id: string; workspaceId: string; projectId: string; agentRequestRole: string | null; assigneeId: string | null; reporterId: string | null } | null = null;
+  type LockedIssue = { id: string; workspaceId: string; projectId: string; agentRequestRole: string | null; assigneeId: string | null; reporterId: string | null };
+  let issue: LockedIssue | null = null;
   if ('issueId' in target) {
-    [issue] = await tx.$queryRaw<NonNullable<typeof issue>[]>`SELECT "id", "workspaceId", "projectId", "agentRequestRole", "assigneeId", "reporterId" FROM "Issue"
+    [issue] = await tx.$queryRaw<LockedIssue[]>`SELECT "id", "workspaceId", "projectId", "agentRequestRole", "assigneeId", "reporterId" FROM "Issue"
       WHERE "id" = ${target.issueId} FOR NO KEY UPDATE`;
     if (!issue) throw new HandoffError('not_found', 'Issue not found', 404);
   }
