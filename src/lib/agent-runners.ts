@@ -90,24 +90,30 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
 
 const roomFields = { id: true, userId: true, room: true, roomAt: true, roomProgram: true } as const;
 
-async function refreshSharedSeats(tx: Prisma.TransactionClient, workspaceId: string, runnerId: string) {
+/** Capture the spell before removal or revocation. A paused runner can have no
+ * cached figure even while the seat has an open spell. */
+async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: string, runnerId: string) {
   const affected = await tx.agentSeat.findMany({ where: { workspaceId, retiredAt: null, rooms: { some: { runnerId } },
     AND: { rooms: { some: { runner: { kind: 'company' } } } } }, select: { id: true } });
   const ids = affected.map(row => row.id);
   if (!ids.length) return;
   await lockSeats(tx, ids);
   const seats = await tx.agentSeat.findMany({ where: { id: { in: ids }, retiredAt: null }, select: roomFields });
-  await refreshRoom(tx, workspaceId, seats, new Date(), new Map(seats.map(seat => [seat.id, seat.room === 0])));
+  const at = new Date();
+  const sources = await runnerRooms(tx, ids, at);
+  const before = new Map(seats.map(seat => [seat.id, bestRoom(sources.get(seat.id)!, at).saysNoRoom]));
+  return () => refreshRoom(tx, workspaceId, seats, at, before);
 }
 
 /** End a runner inside a transaction: its credential is refused from now on and the tokens it fetched are revoked. */
 async function end(tx: Prisma.TransactionClient, workspaceId: string, actorId: string | null, runner: { id: string; name: string; kind: string }, reason: 'removed' | 'replaced' | 'goodbye') {
   // The row first: a fetch that is making a token holds it, so this waits for that token and revokes it too.
   await tx.$queryRaw`SELECT "id" FROM "AgentRunner" WHERE "id" = ${runner.id} FOR UPDATE`;
+  const refresh = await prepareSharedRefresh(tx, workspaceId, runner.id);
   const now = new Date();
   if (!(await tx.agentRunner.updateMany({ where: { id: runner.id, removedAt: null }, data: { removedAt: now } })).count) return 0;
   const revoked = await tx.appToken.updateManyAndReturn({ where: { runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: now }, select: { id: true } });
-  await refreshSharedSeats(tx, workspaceId, runner.id);
+  await refresh?.();
   await tx.appAuditLog.create({ data: { workspaceId, actorId, action: 'agent_runner.removed',
     details: { runnerId: runner.id, name: runner.name, kind: runner.kind, reason, revokedTokens: revoked.map(token => token.id) } } });
   return revoked.length;
@@ -187,9 +193,10 @@ export async function renewRunnerTokens(input: RunnerAction) {
     // The row first, as removing does: a fetch that is making a token holds it, so this waits for that token and revokes it too.
     await tx.$queryRaw`SELECT "id" FROM "AgentRunner" WHERE "id" = ${found.id} FOR UPDATE`;
     if (!await tx.agentRunner.count({ where: { id: found.id, removedAt: null } })) throw new HandoffError('not_found', 'Runner not found', 404);
+    const refresh = await prepareSharedRefresh(tx, input.workspaceId, found.id);
     const now = new Date();
     const revoked = await tx.appToken.updateManyAndReturn({ where: { runnerId: found.id, isRevoked: false }, data: { isRevoked: true, revokedAt: now }, select: { id: true } });
-    await refreshSharedSeats(tx, input.workspaceId, found.id);
+    await refresh?.();
     await tx.appAuditLog.create({ data: { workspaceId: input.workspaceId, actorId: input.actorId, action: 'agent_runner.renewed',
       details: { runnerId: found.id, name: found.name, kind: found.kind, revokedTokens: revoked.map(token => token.id) } } });
     return { revokedTokens: revoked.length };

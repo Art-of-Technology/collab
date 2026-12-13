@@ -343,10 +343,10 @@ export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported
 }
 
 /** With only the owner's runner the seat columns retain their original meaning, even on a
- * state-only ask. Never substitute them once another runner has supplied a figure. */
+ * state-only ask or while revoked tokens await replacement. Never substitute them once another runner has supplied a figure. */
 function personalRoom(rows: RoomSource[]) {
   const row = rows[0];
-  return rows.length === 1 && row.kind === 'person' && !row.shared && (row.usable || row.legacy && !row.tokens) ? row : null;
+  return rows.length === 1 && row.kind === 'person' && !row.shared && (row.usable || !row.tokens) ? row : null;
 }
 
 export function runnerRoom(source: RoomSource, now: Date): SeatRoom {
@@ -414,7 +414,8 @@ export async function noRoomDue(db: DB, seat: { id: string; userId: string; work
   wait = NO_ROOM_MOVE_MS): Promise<Date | null> {
   const sources = (await runnerRooms(db, [seat.id], now)).get(seat.id)!;
   if (bestRoom(sources, now).room.kind !== 'no_room') return null;
-  const connected = sources.filter(row => row.usable || row.legacy && row.kind === 'person');
+  const personal = personalRoom(sources);
+  const connected = sources.filter(row => row === personal || row.usable || row.legacy && row.kind === 'person');
   if (!connected.length) {
     const removed = await db.agentRunner.findFirst({ where: { workspaceId: seat.workspaceId, removedAt: { not: null },
       OR: [{ ownerId: seat.ownerId, kind: 'person' }, { rooms: { some: { seatId: seat.id } } }] },
