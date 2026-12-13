@@ -30,7 +30,7 @@ exports.seatsDatabase = async (seed = async () => {}, beforeCompanyRunners) => {
     prisma = new PrismaClient({ datasources: { db: { url } } });
     await seed(prisma);
     // Back to the shape before the migration, with the seeded rows kept, then the migration as production gets it.
-    psql(`DROP TABLE "AgentSeatRoom", "AgentRoutine", "AgentRun", "AgentSeat", "AgentRunner";
+    psql(`DROP TABLE "AgentWake", "ProjectProductOwner", "AgentSeatRoom", "AgentRoutine", "AgentRun", "AgentSeat", "AgentRunner";
       ALTER TABLE "AppToken" DROP COLUMN "runnerId";
       ALTER TABLE "ProjectStatus" DROP COLUMN "category";
       ALTER TABLE "Project" DROP COLUMN "agentMode", DROP COLUMN "agentSwitchedAt", DROP COLUMN "agentRepositoryUrl", DROP COLUMN "membersMayAddSeats";
@@ -54,6 +54,7 @@ exports.seatsDatabase = async (seed = async () => {}, beforeCompanyRunners) => {
     psql(readFileSync(resolve('prisma/migrations/20261126000100_seat_without_project/migration.sql'), 'utf8'));
     beforeCompanyRunners?.(psql);
     psql(readFileSync(resolve('prisma/migrations/20261212000200_company_runners/migration.sql'), 'utf8'));
+    psql(readFileSync(resolve('prisma/migrations/20261213000100_heartbeat/migration.sql'), 'utf8'));
     return { prisma, url, stop, psql };
   } catch (error) {
     await stop();
