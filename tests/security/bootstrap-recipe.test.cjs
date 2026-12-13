@@ -83,6 +83,7 @@ test('actual bootstrap CLI emits one guarded schema transaction then ordered nat
     '20261203000100_owned_seat_notifications',
     '20261212000100_project_default_status',
     '20261212000200_company_runners',
+    '20261213000100_heartbeat',
   ];
   assert.deepEqual(contract.migrations.slice(-expectedMigrations.length).map(row => row.name), expectedMigrations);
   // The seat rules Prisma cannot model reach a fresh database as the migration's own statements.
