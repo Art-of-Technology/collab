@@ -52,12 +52,12 @@ test('the company trial allows one checkout on its selected seat', async t => {
     userId: id, name: id, byRunner: true, ownerId: id === 'dev' ? 'member' : 'owner',
   })) });
   const future = new Date(Date.now() + 3_600_000);
-  const trial = async (id, trialSeatId) => {
+  const trial = async (id, trialSeatId, tokenUserId = trialSeatId) => {
     await prisma.agentRunner.create({ data: {
       id, name: id, workspaceId: 'w', credentialHash: 'synthetic-' + id, admittedAt: new Date(), kind: 'company', trialSeatId,
     } });
-    if (trialSeatId) await prisma.appToken.create({ data: {
-      id, appId: 'agent', userId: trialSeatId, workspaceId: 'w', runnerId: id, accessToken: 'example-' + id, scopes: [], tokenExpiresAt: future,
+    if (tokenUserId) await prisma.appToken.create({ data: {
+      id, appId: 'agent', userId: tokenUserId, workspaceId: 'w', runnerId: id, accessToken: 'example-' + id, scopes: [], tokenExpiresAt: future,
     } });
   };
   const used = async id => (await prisma.agentRunner.findUniqueOrThrow({ where: { id } })).trialUsedAt;
@@ -74,7 +74,7 @@ test('the company trial allows one checkout on its selected seat', async t => {
   const spent = { code: 'runner_trial_used', status: 409 };
 
   await t.test('only the named seat can start', async () => {
-    await trial('restricted', 'release');
+    await trial('restricted', 'release', 'dev');
     await issue('1', 'dev');
     await assert.rejects(start(caller('dev', 'restricted'), '1'), scope);
     assert.equal(await used('restricted'), null);
