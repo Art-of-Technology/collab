@@ -617,7 +617,11 @@ Both `state` and `rooms` are optional. In an entry of `rooms`, all three fields 
 - A value outside the table is `400 invalid_request`, and a body over 64 KiB is `413 body_too_large`. Nothing of that call is stored and no seats are answered.
 - A figure for a seat that this call's answer does not list is not stored. The call is still answered, and the answer names those seats' ids under `refused`. That happens when a seat was retired since your last call: stop running it, as in step 5.
 
-Collab keeps reports separately for each runner. When several runners serve a seat, the largest recent figure from a working runner with a usable token counts. Each runner’s reading follows these rules.
+Collab keeps reports separately for each runner. When several runners serve a seat, the largest recent figure from an eligible working runner with a usable token counts.
+
+A [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial) can contribute a figure only for the selected seat and only until its first checkout commits. After that, even a fresh report cannot make the trial available for another start. Other eligible runners keep their own figures. Retiring a seat ends its trial. A replacement seat cannot inherit the allowance.
+
+Collab reads each eligible runner’s report as follows.
 
 | A seat reads as | When |
 | --- | --- |

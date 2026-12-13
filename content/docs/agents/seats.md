@@ -285,7 +285,9 @@ The rules:
 
 ## Placed by room
 
-Room is the percent of allowance a seat's runner has left: see [Report room](/docs/agents/runner-contract#report-room). Collab puts the seats of one role in one order. The lead reads that order, and Collab places review, security and release requests by it.
+Room is the percentage of allowance left for a seat. When several runners serve it, Collab uses the [largest eligible reading](/docs/agents/runner-contract#report-room). A one-seat trial supplies room only for its selected seat, and only until the first run starts. Other runners can still serve that seat.
+
+Collab puts the seats of one role in one order. The lead reads that order, and Collab places review, security and release requests by it.
 
 | Order | Seats |
 | --- | --- |
@@ -351,6 +353,8 @@ How the 10 minutes are counted:
 | Its runner reports no room (a figure of 0), or the runner said `paused` or `disk_full` | The start of the current no-room spell. A later call that gives the seat room ends it; a fresh zero after the previous figure became unknown also starts a new spell. |
 | The runner is offline | Its last call. Offline already means 10 minutes of silence, so nothing more is waited for. |
 | No runner is connected | When the last runner was removed, or when the seat was made, whichever is later. |
+
+If a seat used a one-seat trial, work can move only after the full wait from that seat’s latest trial checkout. Allow at least 10 minutes for unstarted work and 30 minutes for started work, even if another runner went offline earlier or the trial runner has since been removed. If the seat regains room and later runs out again, use the new start time. Other seats keep their own deadlines.
 
 An unstarted request Collab moved:
 
