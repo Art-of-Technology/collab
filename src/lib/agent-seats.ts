@@ -376,7 +376,8 @@ export function bestRoom(sources: RoomSource[], now: Date) {
     } else if (!working || row.state === 'working') working = row;
   }
   const source = best ?? working ?? unavailable;
-  const room: SeatRoom = source ? runnerRoom(source, now) : { kind: 'no_room', reason: 'no runner is connected' };
+  const holder = source ?? sources.find(row => !row.eligible && row.usable > 0);
+  const room: SeatRoom = holder ? runnerRoom(holder, now) : { kind: 'no_room', reason: 'no runner is connected' };
   return { room, figure: best, saysNoRoom: !!source && saysNoRoom(source, source.state, now) };
 }
 

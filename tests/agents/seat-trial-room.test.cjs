@@ -36,6 +36,7 @@ test('a company trial contributes only the capacity it can use', async t => {
   const due = async (id, wait) => seats.noRoomDue(prisma, await prisma.agentSeat.findUniqueOrThrow({ where: { id } }), readAt, wait);
   const holders = async id => Array.from((await runners.seatRunners(prisma, [id])).get(id),
     row => [row.runnerId, row.tokenState, row.room.kind]);
+  const unavailableTrial = { kind: 'no_room', reason: 'the trial cannot start work on this seat' };
   await admit('trial', { trialSeatId: 'a' });
   await report('trial', 'a', 80);
 
@@ -43,15 +44,16 @@ test('a company trial contributes only the capacity it can use', async t => {
     assert.equal((await capacity('a')).figure.room, 80);
     assert.deepEqual(await holders('a'), [['trial', 'held', 'room']]);
     assert.equal(await due('a'), null);
+    assert.equal((await capacity('b')).room.reason, 'no runner is connected');
     // Even a leftover reading with an unexpired token cannot qualify a different seat.
     await report('trial', 'b', 95);
-    assert.equal((await capacity('b')).room.kind, 'no_room');
+    assert.deepEqual({ ...(await capacity('b')).room }, unavailableTrial);
     assert.deepEqual(await holders('b'), [['trial', 'held', 'no_room']]);
   });
 
   await t.test('first use takes trial room out of the seat calculation', async () => {
     await prisma.agentRunner.update({ where: { id: 'trial' }, data: { trialUsedAt: now } });
-    assert.equal((await capacity('a')).room.kind, 'no_room');
+    assert.deepEqual({ ...(await capacity('a')).room }, unavailableTrial);
     assert.deepEqual(await holders('a'), [['trial', 'held', 'no_room']]);
     assert.equal(await prisma.appToken.count({ where: { runnerId: 'trial', isRevoked: false } }), 2);
   });
@@ -65,10 +67,12 @@ test('a company trial contributes only the capacity it can use', async t => {
   });
 
   await t.test('the Seats page shows the holder instead of attributing cached trial room to the owner', async () => {
-    await admit('personal', { kind: 'person', ownerId: 'owner' });
     await prisma.agentSeat.update({ where: { id: 'a' }, data: { room: 80, roomProgram: 'test', roomAt: now } });
     await token('trial', 'a', 'example-renewal');
     await prisma.appToken.updateMany({ where: { runnerId: 'trial', userId: 'b' }, data: { tokenExpiresAt: createdAt } });
+    assert.deepEqual({ ...(await capacity('a')).room }, unavailableTrial);
+    assert.equal((await capacity('b')).room.reason, 'no runner is connected');
+    await admit('personal', { kind: 'person', ownerId: 'owner' });
     const { readSeats } = load('src/lib/agents-page.ts', {
       ...deps, '@/lib/agent-seats': seats, '@/lib/agent-runners': runners, '@/lib/agent-runs': { inboxOf: async () => ({ items: [] }) },
       '@/lib/permissions': load('src/lib/permissions.ts', { './prisma': { prisma } }),
@@ -89,7 +93,8 @@ test('a company trial contributes only the capacity it can use', async t => {
   await t.test('other runners keep their own figures', async () => {
     await admit('company');
     await report('company', 'a', 40);
-    assert.equal((await capacity('a')).figure.room, 40);
+    const company = await capacity('a');
+    assert.deepEqual([company.figure.room, company.room.room], [40, 40]);
     await report('personal', 'a', 65);
     assert.equal((await capacity('a')).figure.room, 65);
     assert.equal(await due('a'), null);
