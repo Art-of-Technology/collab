@@ -811,6 +811,46 @@ ${footer}`);
     assert.deepEqual(await offered(devA, target), ['review_returned']);
   });
 
+  const lead = await seat('lead-a', A, 'lead');
+  const needsActor = async ({ target, run }) => {
+    const body = await refused(finish(lead, run.id, { outcome: 'blocked' }), 422, 'exit_state_required');
+    assert.deepEqual(body.missing, ['blockedBy', 'askedUser']);
+    assert.match(body.error_description, /name who acts next/i);
+    await untouched(target, run);
+  };
+
+  await t.test('no actor refuses finish', async () => {
+    const epic = await started(lead, { type: 'EPIC' });
+    await needsActor(epic);
+    await issue(person, { parentId: epic.target.id, status: 'done' });
+    await issue(null, { parentId: epic.target.id });
+    await needsActor(epic);
+    assert.equal((await finish(lead, epic.run.id, { outcome: 'done' }))[0], 200);
+  });
+
+  await t.test('held open child permits wait', async () => {
+    for (const holder of [person, devA]) {
+      const epic = await started(lead, { type: 'EPIC' });
+      await issue(null, { parentId: epic.target.id });
+      await needsActor(epic);
+      await issue(holder, { parentId: epic.target.id });
+      assert.equal((await finish(lead, epic.run.id, { outcome: 'blocked' }))[0], 200);
+      assert.equal(await statusOf(epic.target), `${A}-blocked`);
+    }
+  });
+
+  await t.test('explicit waits still work', async () => {
+    const request = await issue(release, { agentRequestRole: 'release' });
+    for (const wait of [{ askedUser: person }, { blockedBy: request.issueKey }]) {
+      const epic = await started(lead, { type: 'EPIC' });
+      if (wait.blockedBy) await link(request, 'BLOCKS', epic.target);
+      await needsActor(epic);
+      assert.equal((await finish(lead, epic.run.id, { outcome: 'blocked', ...wait }))[0], 200);
+      const details = JSON.parse((await activities(epic.target, 'AGENT_RUN_FINISHED'))[0].details);
+      assert.deepEqual([details.askedUser, details.blockedBy, 'ask' in details], [wait.askedUser, wait.blockedBy, false]);
+    }
+  });
+
   await t.test('blocked names an open issue that blocks this one, or a person', async () => {
     const { target, run } = await started(devA);
     const related = await issue(null), relatedTo = await issue(null), solved = await issue(null, { status: 'done' });
