@@ -1,29 +1,53 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const fixture = () => require('./workspace-fixture.cjs');
+const { seed, recordCounts, expectedIds, queryCases, accessMatrix, services, measure, workload, concurrency, p95Ms, controlAfter, related } = require('./workspace-fixture.cjs');
 
 test('Given 60000 synthetic readable records plus hidden controls across three projects, when seeded twice, then counts, expected IDs and ranks reproduce', async () => {
-  const { seed, recordCounts, expectedIds, queryCases, accessMatrix, services } = fixture();
   assert.equal(Object.values(recordCounts).reduce((a, b) => a + b), 60000);
   for (let pass = 0; pass < 2; pass++) {
     const db = await seed();
     try {
       const { prisma } = db;
       const { search } = services(prisma);
-      for (const [model, count] of Object.entries(recordCounts)) {
-        assert.equal(await prisma[model].count({ where: { NOT: { id: { startsWith: 'hidden-' } } } }), count);
+      const parent = { workspaceId: 'w', deletedAt: null, project: { workspaceId: 'w' } };
+      assert.equal(await prisma.issue.count({ where: parent }), recordCounts.issue);
+      assert.equal(await prisma.issueComment.count({ where: { issue: parent } }), recordCounts.issueComment);
+      assert.equal(await prisma.issueComment.count({ where: { issue: parent, parentId: { not: null } } }), 1000);
+      assert.equal(await prisma.agentRun.count({ where: { issue: parent, workspaceId: 'w', state: 'finished', note: { not: null } } }), recordCounts.agentRun);
+      const [events] = await prisma.$queryRaw`
+        SELECT count(*)::int AS n FROM "BoardItemActivity" a
+        JOIN "Issue" i ON i.id = a."itemId" AND i."projectId" = a."projectId" AND i."workspaceId" = a."workspaceId"
+        WHERE i."deletedAt" IS NULL AND i."workspaceId" = 'w' AND a."itemType" = 'ISSUE'`;
+      assert.equal(events.n, recordCounts.issueActivity);
+      const notes = new Set();
+      let offset = 0;
+      do {
+        const page = await search({ query: 'Review pending', type: 'note', mode: 'exact', limit: 50, offset, maxTokens: 64000 });
+        for (const note of page.results) notes.add(note.id);
+        assert.equal(notes.size, offset + page.results.length);
+        offset = page.pagination.nextOffset;
+        assert.ok(offset === null || offset === notes.size && page.results.length > 0);
+      } while (offset !== null);
+      assert.equal(notes.size, recordCounts.note);
+      const hidden = [];
+      for (const model of Object.keys(recordCounts)) {
+        const rows = await prisma[model].findMany({ where: { id: { startsWith: 'hidden-' } }, select: { id: true } });
+        hidden.push(...rows.map(row => row.id));
       }
+      assert.deepEqual(hidden.sort(), accessMatrix.flatMap(row => row.denied || []).map(id => 'hidden-' + id).sort());
       assert.equal(await prisma.project.count({ where: { workspaceId: 'w' } }), 3);
       assert.equal(await prisma.issueActivity.count({ where: { id: { lt: expectedIds.late[0] } } }), 50399);
-      assert.equal(await prisma.note.count({ where: { title: 'Orbit decision' } }), 6);
+      const candidates = await search({ query: related.query, type: 'note', mode: 'exact' });
+      assert.deepEqual(Array.from(candidates.results, r => r.id), related.ids);
+      assert.deepEqual(Array.from(candidates.results.filter(r => r.projectId === 'p1'), r => r.id), related.local);
       for (const [name, query] of Object.entries(queryCases)) {
         // Isolate the relevance probes from today's workspace limit.
         const mode = name === 'typo' ? 'fuzzy' : 'exact';
-        const page = await search({ query, mode, limit: 5, after: '2026-01-01T00:00:00Z' });
+        const page = await search({ query, mode, limit: 5, after: controlAfter });
         assert.deepEqual(Array.from(page.results, r => r.id), expectedIds[name], name);
       }
       for (const row of accessMatrix.filter(row => row.type)) {
-        const page = await search({ query: 'hiddenprobe', type: row.type, mode: 'exact', after: '2026-01-01T00:00:00Z' });
+        const page = await search({ query: 'hiddenprobe', type: row.type, mode: 'exact', after: controlAfter });
         assert.deepEqual(Array.from(page.results), []);
       }
     } finally { await db.stop(); }
@@ -31,7 +55,6 @@ test('Given 60000 synthetic readable records plus hidden controls across three p
 });
 
 test('Given 100 first pages per mode at concurrency 1 and 4, when timing cold and warm runs, then record p50, p95, errors and 422 counts separately', async () => {
-  const { measure, workload, concurrency } = fixture();
   assert.deepEqual(concurrency, [1, 4]);
   assert.deepEqual(workload.map(w => w.mode), ['exact', 'keyword', 'fuzzy', 'hybrid', 'semantic']);
   for (const request of workload) for (const width of concurrency) for (const phase of ['cold', 'warm']) {
@@ -47,12 +70,13 @@ test('Given 100 first pages per mode at concurrency 1 and 4, when timing cold an
     assert.equal(result.samples, 100);
     assert.equal(result.errors, 2);
     assert.equal(result.status422, 2);
-    assert.ok(result.p50Ms >= 0 && result.p95Ms >= result.p50Ms);
+    assert.ok(Number.isFinite(result.p50Ms) && result.p95Ms >= result.p50Ms);
+    assert.ok(Number.isFinite(result.errorP50Ms) && result.errorP95Ms >= result.errorP50Ms);
+    assert.equal(result.meetsTarget, false);
   }
 });
 
 test('Given a simulated timeout and the CLB-500 phrase, when recording results, then failed requests cannot improve the target', async () => {
-  const { measure, workload, p95Ms, seed, services } = fixture();
   assert.equal(p95Ms, 1000);
   for (const mode of ['keyword', 'hybrid']) {
     assert.deepEqual(workload.find(r => r.mode === mode), { mode, query: 'Missing credentials version changelog', limit: 5 });
@@ -64,13 +88,47 @@ test('Given a simulated timeout and the CLB-500 phrase, when recording results, 
   assert.equal(result.errors, 1);
   assert.equal(result.timeouts, 1);
   assert.equal(result.meetsTarget, false);
+  const rejected = await measure(4, 'warm', null, async () => {
+    throw Object.assign(new Error('scope_too_large'), { status: 422 });
+  });
+  assert.equal(rejected.status422, 100);
+  assert.equal(rejected.p95Ms, null);
+  assert.equal(rejected.meetsTarget, false);
   const db = await seed();
   try {
     const { search } = services(db.prisma);
-    const request = { ...workload.find(r => r.mode === 'hybrid'), after: '2026-01-01T00:00:00Z' };
+    const request = { ...workload.find(r => r.mode === 'hybrid'), after: controlAfter };
     const page = await search(request, 'timeout');
     assert.equal(page.mode, 'keyword');
-    assert.ok(page.metadata.fallback.reason);
+    assert.equal(page.metadata.fallback.reason, 'provider_unavailable');
     assert.equal(page.results[0].id, 'i1');
+    await assert.rejects(search({ ...request, mode: 'semantic' }), { status: 503, code: 'semantic_unavailable' });
+    const fallback = await search(request);
+    assert.equal(fallback.metadata.fallback.reason, 'not_configured');
+    assert.equal(fallback.results[0].id, 'i1');
+  } finally { await db.stop(); }
+});
+
+// Opt in to the full local timing run. CI exercises the protocol without thousands of large scans.
+if (process.env.WORKSPACE_BENCHMARK === '1') test('record local workspace baseline', async () => {
+  const db = await seed();
+  try {
+    const { search, web, run } = services(db.prisma);
+    const reset = () => db.prisma.$disconnect();
+    for (const [mode, request] of Object.entries({ web, run, providerTimeout: () => search({
+      ...workload.find(w => w.mode === 'hybrid'), after: controlAfter,
+    }, 'timeout') })) {
+      await request();
+      console.log(JSON.stringify({ mode, width: 1, phase: 'warm', ...await measure(1, 'warm', reset, request) }));
+    }
+    for (const scope of ['control', 'workspace']) {
+      for (const request of workload) {
+        const page = scope === 'control' ? { ...request, after: controlAfter } : request;
+        for (const width of concurrency) for (const phase of ['cold', 'warm']) {
+          const stats = await measure(width, phase, reset, () => search(page));
+          console.log(JSON.stringify({ scope, mode: request.mode, width, phase, ...stats }));
+        }
+      }
+    }
   } finally { await db.stop(); }
 });
