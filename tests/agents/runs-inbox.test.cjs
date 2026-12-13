@@ -144,12 +144,22 @@ test('seat inbox: only what was assigned, in a fixed order, each with its reason
     assert.equal((await stored(id)).reason, 'stalled');
     assert.equal((await raw.agentWake.findUniqueOrThrow({ where: { id: pending.id } })).runId, id);
     assert.equal((await raw.agentWake.findUniqueOrThrow({ where: { id: wrong.id } })).runId, null);
+    await raw.agentRun.update({ where: { id }, data: { state: 'finished', endedAt: new Date(), outcome: 'blocked' } });
+    assert.equal(await offered(devA.token, target), undefined);
+
+    const idle = await issue(devA);
+    await wake(idle);
+    assert.equal((await offered(devA.token, idle)).reason, 'stalled');
   });
 
   await t.test('three automatic starts in 24 hours', async t => {
     heartbeat(t);
     const target = await issue(devA);
     const oldest = await cap(target);
+    const pending = await wake(target);
+    assert.equal(await offered(devA.token, target), undefined);
+    await assert.rejects(checkout(target), { code: 'automatic_run_limit', status: 409 });
+    assert.equal((await raw.agentWake.findUniqueOrThrow({ where: { id: pending.id } })).runId, null);
     await link(target, 'BLOCKED_BY', await issue(otherA, { status: 'done', updatedAt: ago(10) }));
     assert.equal(await offered(devA.token, target), undefined);
     await assert.rejects(checkout(target), { status: 409 });
@@ -173,6 +183,7 @@ test('seat inbox: only what was assigned, in a fixed order, each with its reason
       assert.equal((await offered(devA.token, target))?.reason, reason);
       const { run: started } = await checkout(target);
       assert.equal((await stored(started.id)).reason, reason);
+      assert.equal((await runs.automaticRunCounts(prisma, 'w', [target.id])).get(target.id), 3);
       assert.equal((await raw.agentWake.findUniqueOrThrow({ where: { id: pending.id } })).runId, null);
       await raw.agentRun.update({ where: { id: started.id }, data: { state: 'finished', endedAt: new Date(), outcome: 'blocked' } });
     }
