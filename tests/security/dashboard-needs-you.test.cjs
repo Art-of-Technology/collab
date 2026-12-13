@@ -42,6 +42,9 @@ before(async () => {
   const prisma = raw.$extends(visibility);
   const permissions = load('src/lib/permissions.ts', { './prisma': { prisma } }, { console });
   const deps = { '@/lib/prisma': { prisma }, zod: require('zod'), '@/lib/permissions': permissions, '@/lib/agent-tokens': {} };
+  const handoffs = load('src/lib/agent-handoffs.ts', { ...deps, 'node:crypto': require('node:crypto'),
+    'node:buffer': require('node:buffer'), '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts') }, { Date });
+  deps['@/lib/agent-seats'] = load('src/lib/agent-seats.ts', { ...deps, '@/lib/agent-handoffs': handoffs, '@/lib/issue-assignee': {} }, { Date });
   runs = load('src/lib/agent-runs.ts', deps, { Date });
   const modules = { ...deps, '@/lib/agent-runs': runs };
   ({ loadNeedsYou } = load('src/lib/dashboard/needs-you.ts', {
@@ -653,7 +656,9 @@ const addOwners = () => raw.projectProductOwner.createMany({ data: ['owner-a', '
 
 test('either owner may answer', async () => {
   await addOwners();
-  const run = await waiting('decision', { askedUser: 'owner-a', ask: { kind: 'decision', questions: [column] } });
+  // answerStop uses the database clock for the reply, so finish in the past on any test host.
+  const days = Math.min(-2, (Date.now() - +now) / 86400000 - 1);
+  const run = await waiting('decision', { createdAt: date(days - 1), days, askedUser: 'owner-a', ask: { kind: 'decision', questions: [column] } });
   for (const actor of ['owner-a', 'owner-b']) {
     assert.deepEqual((await mine(actor)).items.map(row => [row.question, row.ask, row.canAct]), [[column.question, 'here', true]]);
   }
@@ -675,7 +680,8 @@ test('preserve fallback and visibility', async () => {
   assert.doesNotMatch(JSON.stringify(result), /hidden/i);
 });
 
-test('clear stale escalation', async () => {
+test('clear stale escalation', async t => {
+  t.after(() => raw.project.update({ where: { id: 'project' }, data: { agentMode: 'handoffs' } }));
   await addOwners();
   await raw.project.update({ where: { id: 'project' }, data: { agentMode: 'seats' } });
   const at = minutes => new Date(+now + minutes * 60000);
@@ -683,13 +689,15 @@ test('clear stale escalation', async () => {
     workspaceId: 'work', userId: 'seat-user', seatId: 'owned-seat', issueId, runner: 'test', generation: 'first',
     startedAt: at(minutes), endedAt: at(minutes + 1), reason, state: 'finished', outcome: 'blocked',
   } });
-  for (const id of ['quiet', 'hidden', 'recent', 'pending', 'waiting']) {
+  for (const id of ['quiet', 'hidden', 'recent', 'pending', 'waiting', 'running', 'progress']) {
     await issue(id, id === 'hidden' ? { statusId: 'foreign-status' } : {});
     const run = id === 'pending' ? null : await start(id, 'stalled', id === 'recent' ? -60 : -61);
     await raw.agentWake.create({ data: { workspaceId: 'work', userId: 'seat-user', issueId: id,
       reason: 'stalled', runId: run?.id, createdAt: at(-90) } });
   }
   await raw.issueRelation.create({ data: { sourceIssueId: 'waiting', targetIssueId: 'pending', relationType: 'BLOCKED_BY' } });
+  await raw.issue.update({ where: { id: 'progress' }, data: { lastProgressAt: at(-59) } });
+  await raw.agentRun.updateMany({ where: { issueId: 'running' }, data: { state: 'running', endedAt: null, outcome: null, leaseUntil: at(5) } });
   await issue('limit');
   await start('limit', null, -1439);
   await start('limit', 'child_done', -50);
@@ -700,8 +708,17 @@ test('clear stale escalation', async () => {
   const reasons = async (time = now) => (await read({ scope: 'mine', actorId: 'owner-b', now: time })).items
     .map(row => [row.issue.id, row.kind, row.canAct]);
   assert.deepEqual(await reasons(), [['quiet', 'stalled', false], ['limit', 'over_cap', false]]);
+  assert.equal((await read({ kind: 'question' })).counts.question, 2);
   await seatComment('quiet', 'Progress', { createdAt: at(-5) });
   assert.deepEqual(await reasons(at(1)), [['recent', 'stalled', false]]);
   await raw.issue.update({ where: { id: 'recent' }, data: { status: 'done' } });
   assert.deepEqual(await reasons(at(1)), []);
+  const ask = await waiting('person', { days: -0.25 });
+  await raw.agentWake.create({ data: { workspaceId: 'work', userId: 'seat-user', issueId: 'person',
+    reason: 'stalled', runId: ask.id, createdAt: date(-1) } });
+  assert.deepEqual(await reasons(at(1)), [['person', 'question', true]]);
+  // A workspace-wide seat can also have an active person wait in this project.
+  t.after(() => raw.agentSeat.update({ where: { id: 'owned-seat' }, data: { projectId: 'project' } }));
+  await raw.agentSeat.update({ where: { id: 'owned-seat' }, data: { projectId: null } });
+  assert.deepEqual(await reasons(at(1)), [['person', 'question', true]]);
 });
