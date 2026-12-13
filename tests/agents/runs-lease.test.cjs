@@ -10,15 +10,22 @@ const A = 'cprojecta001', B = 'cprojectb001';
 const scopes = ['issues:read', 'issues:write', 'user:read'];
 const ago = seconds => new Date(Date.now() - seconds * 1000);
 
-test('a unique-index refusal on the insert is answered as already_running', async () => {
+const insertConflict = async meta => {
   class HandoffError extends Error { constructor(code, message, status) { super(message); this.code = code; this.status = status; } }
   const prisma = { issue: { findFirst: async () => ({ id: 'i' }) }, agentRun: { findMany: async () => [] },
-    $transaction: async () => { throw Object.assign(new Error('unique'), { code: 'P2002' }); } };
+    $transaction: async () => { throw Object.assign(new Error('unique'), { code: 'P2002', meta }); } };
   const { checkout } = load('src/lib/agent-runs.ts', { zod: require('zod'), '@/lib/prisma': { prisma }, '@/lib/issue-finder': {}, '@/lib/permissions': {},
     '@/lib/agent-tokens': { AGENT_APP_SLUG: 'collab-agent' },
     '@/lib/agent-seats': { HandoffError, seatFor: async () => null, seatWriteGuard: async () => {} } }, { Date });
-  await assert.rejects(checkout({ user: { id: person }, workspace: { id: 'w' } }, { issue: 'i', generation: 'g', runner: 'r' }),
-    error => error.code === 'already_running' && error.status === 409);
+  return checkout({ user: { id: person }, workspace: { id: 'w' } }, { issue: 'i', generation: 'g', runner: 'r' });
+};
+
+test('a unique-index refusal on the insert is answered as already_running', async () => {
+  await assert.rejects(insertConflict(), { code: 'already_running', status: 409 });
+});
+
+test('a unique-index refusal on the seat index is answered as seat_running', async () => {
+  await assert.rejects(insertConflict({ target: ['seatId'] }), { code: 'seat_running', status: 409, message: 'The seat is already running' });
 });
 
 let db;
@@ -545,5 +552,71 @@ test('runs: checkout, the lease, lost runs and who may clear them', async t => {
     await refused(answer(target, run.id, id, { Cookie: ownerCookie }), 409, 'question_not_open');
     assert.equal((await stored(run.id)).state, 'lost');
     assert.equal((await activities(target, 'AGENT_RUN_ANSWERED')).length, 0);
+  });
+
+  const { seat: shared } = await seats.createSeat({ workspaceId: 'w', actorId: owner, projectId: A, role: 'developer',
+    ownerId: person, name: 'shared', byRunner: true, expiresInDays: 30 });
+  const runnerToken = async (name, kind, ownerId) => {
+    const runner = await raw.agentRunner.create({ data: { workspaceId: 'w', name, kind, ownerId, credentialHash: name, admittedAt: new Date() },
+      select: { id: true, name: true, kind: true } });
+    const token = 'collab_' + name;
+    await raw.appToken.create({ data: { appId: 'agent-app', workspaceId: 'w', userId: shared.userId, runnerId: runner.id,
+      accessToken: Buffer.from(token).toString('base64'), scopes } });
+    return { runner, token };
+  };
+  const local = await runnerToken('local', 'person', person);
+  const pool = await runnerToken('stech-pool-1', 'company', null);
+
+  await t.test('a second run of a seat that has a running or waiting run is refused as seat_running', async () => {
+    const x = await issue(shared), y = await issue(shared);
+    const { run } = (await checkout(local.token, x))[1];
+    await refused(checkout(pool.token, y), 409, 'seat_running');
+    assert.equal((await ask(local.token, run.id, 'Continue?'))[1].run.state, 'waiting');
+    await refused(checkout(pool.token, y), 409, 'seat_running');
+    assert.equal(await raw.agentRun.count({ where: { issueId: y.id } }), 0);
+    assert.equal((await act(local.token, run.id, 'close'))[0], 200);
+    assert.equal((await checkout(pool.token, y))[0], 200);
+  });
+
+  await t.test('a lost run does not hold its seat, and a hand-run seat is held like any other', async () => {
+    const x = await issue(devA), y = await issue(devA);
+    const { run } = (await checkout(devA.token, x))[1];
+    await refused(checkout(devA.token, y), 409, 'seat_running');
+    await lapse(run.id);
+    assert.equal((await checkout(devA.token, y))[0], 200);
+    assert.equal((await stored(run.id)).state, 'lost');
+    await refused(checkout(devA.token, x), 409, 'needs_person');
+    const hand = (await read(devA.token, run.id))[1].run;
+    assert.deepEqual([hand.runner, hand.account], [null, null]);
+  });
+
+  await t.test('a run records the runner of the token that started it and the account label sent, and reads back both', async () => {
+    const x = await issue(shared);
+    const start = account => call(runs.POST, pool.token, { body: { issue: x.issueKey, generation: 'g1', runner: 'legacy', account } });
+    for (const invalid of ['a'.repeat(65), 123, {}, 'bad\u0000label']) await refused(start(invalid), 400, 'invalid_request');
+    assert.equal(await raw.agentRun.count({ where: { issueId: x.id } }), 0);
+    const [status, { run }] = await start('ops-3');
+    assert.equal(status, 200);
+    const row = await stored(run.id);
+    assert.deepEqual([row.runner, row.runnerId, row.account], ['legacy', pool.runner.id, 'ops-3']);
+    const page = await deps['@/lib/agent-runs'].openRun(person, x.id, true);
+    for (const reply of [page, (await read(local.token, run.id))[1]]) {
+      assert.deepEqual(reply.run.runner, pool.runner);
+      assert.equal(reply.run.account, 'ops-3');
+      assert.equal(reply.run.agentRunner, undefined);
+    }
+    assert.equal((await raw.agentSeat.findUniqueOrThrow({ where: { id: shared.id } })).ownerId, person);
+    assert.equal((await act(pool.token, run.id, 'close'))[0], 200);
+    const next = (await checkout(local.token, x))[1].run;
+    assert.equal((await stored(next.id)).account, null);
+    assert.equal((await read(local.token, next.id))[1].run.account, null);
+  });
+
+  await t.test('simultaneous checkouts of different issues for one seat start exactly one run', async () => {
+    const x = await issue(shared), y = await issue(shared);
+    const replies = await Promise.all([checkout(local.token, x), checkout(pool.token, y)]);
+    assert.deepEqual(replies.map(([status]) => status).sort(), [200, 409]);
+    assert.equal(replies.find(([status]) => status === 409)[1].error, 'seat_running');
+    assert.equal(await raw.agentRun.count({ where: { issueId: { in: [x.id, y.id] } } }), 1);
   });
 });
