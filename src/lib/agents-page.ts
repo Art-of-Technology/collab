@@ -2,7 +2,7 @@ import { prisma } from '@/lib/prisma';
 import { postWorkspaceAccessWhere } from '@/lib/post-access';
 import { issueAccessWhere, issueReadAccessWhere } from '@/lib/issue-finder';
 import { inboxOf, type InboxItem } from '@/lib/agent-runs';
-import { fetchedBy, runnerPeopleBelow } from '@/lib/agent-runners';
+import { fetchedBy, runnerPeopleBelow, seatRunners } from '@/lib/agent-runners';
 import { MEMBER_ROLES, seatRoom } from '@/lib/agent-seats';
 import { checkUserPermission, Permission } from '@/lib/permissions';
 import { getWorkspaceAuthority, may } from '@/lib/workspace-authority';
@@ -70,6 +70,9 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
   // A seat a runner runs works only while a runner holds a usable token for it: `expired` is a seat whose runner
   // stayed away long enough for the last token it fetched to run out.
   const fetched = await fetchedBy(prisma, rows.filter(seat => seat.byRunner).map(seat => seat.userId));
+  // Only owned seats with fetched tokens have per-runner readings.
+  const heldIds = rows.filter(seat => seat.byRunner && seat.ownerId && fetched.has(seat.userId)).map(seat => seat.id);
+  const holders = heldIds.length ? await seatRunners(prisma, heldIds) : null;
   // The projects that use seats, each with its owner's switch and the roles the person already has a seat of there.
   // A project that stopped using seats or was archived stays listed while the person has such a seat, to remove it.
   const own = { ownerId: userId, retiredAt: null, role: { in: [...MEMBER_ROLES] } };
@@ -78,6 +81,7 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
     select: { id: true, slug: true, name: true, membersMayAddSeats: true, agentMode: true, isArchived: true, agentSeats: { where: own, orderBy: { role: 'asc' }, select: { role: true } } },
   });
   const canManage = (await checkUserPermission(userId, workspace.id, Permission.MANAGE_AGENTS)).hasPermission;
+  const maySeeRoom = (ownerId: string | null) => canManage || ownerId === userId;
   // A person has one runner per workspace; should two ever stand, the one admitted last is the person's.
   const runners = await prisma.agentRunner.findMany({ where: { workspaceId: workspace.id, ownerId: { in: rows.flatMap(seat => seat.ownerId ?? []) }, removedAt: null },
     orderBy: { admittedAt: 'desc' }, select: { ownerId: true, name: true, state: true, lastSeenAt: true } });
@@ -93,7 +97,10 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
       ...seat, customRole: customRole?.name ?? null, project: project?.name ?? null, noRunner: runner && !fetched.has(account),
       // The name of the runner of the seat's person, for everyone; the room only for who may see it.
       runner: runnerOf(seat.ownerId)?.name ?? null,
-      room: canManage || seat.ownerId === userId ? seatRoom({ byRunner: runner, room, roomProgram, roomAt }, runnerOf(seat.ownerId), now) : null,
+      runners: (holders?.get(seat.id) ?? []).map(({ runnerId, name, tokenState, room }) => ({
+        runnerId, name, tokenState, room: maySeeRoom(seat.ownerId) ? room : null,
+      })),
+      room: maySeeRoom(seat.ownerId) ? seatRoom({ byRunner: runner, room, roomProgram, roomAt }, runnerOf(seat.ownerId), now) : null,
       // The person whose sign-in runs the seat; null when no person's subscription pays for it.
       owner: owner ? owner.name || owner.email || owner.id : null,
       tokenExpired: runner && fetched.get(account)?.state === 'expired',

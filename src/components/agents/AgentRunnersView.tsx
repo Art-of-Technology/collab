@@ -12,7 +12,12 @@ import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useToast } from '@/hooks/use-toast';
 
-interface Runner { id: string; name: string; ownerId: string; ownerName: string | null; admittedAt: string | null; lastSeenAt: string | null; seats: number }
+interface Runner { id: string; name: string; admittedAt: string | null; lastSeenAt: string | null; seats: number }
+interface RunnerList {
+  runners: (Runner & { ownerId: string; ownerName: string | null })[];
+  company: (Runner & { state: string | null })[];
+  mayManageCompany: boolean;
+}
 interface Props {
   workspaceId: string;
   me: string;
@@ -24,7 +29,9 @@ interface Props {
 export function AgentRunnersView({ workspaceId, me, people }: Props) {
   const { toast } = useToast();
   const url = `/api/workspaces/${workspaceId}/agent-runners`;
-  const [runners, setRunners] = useState<Runner[] | null>(null);
+  const [list, setList] = useState<RunnerList | null>(null);
+  const runners = list?.runners ?? null;
+  const [companyCode, setCompanyCode] = useState('');
   const [code, setCode] = useState('');
   const [ownerId, setOwnerId] = useState(me);
   const [busy, setBusy] = useState(false);
@@ -34,7 +41,7 @@ export function AgentRunnersView({ workspaceId, me, people }: Props) {
 
   const load = useCallback(async () => {
     const response = await fetch(url).catch(() => null);
-    if (response?.ok) setRunners((await response.json()).runners);
+    if (response?.ok) setList(await response.json());
     else failed('The runners could not be loaded.');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url]);
@@ -56,12 +63,13 @@ export function AgentRunnersView({ workspaceId, me, people }: Props) {
     }
   };
 
-  const connect = async (event: React.FormEvent) => {
+  const connect = async (event: React.FormEvent, company = false) => {
     event.preventDefault();
     const body = await call(fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code, ...(ownerId !== me && { ownerId }) }) }), 'The runner could not be connected.');
+      body: JSON.stringify(company ? { code: companyCode, kind: 'company' } : { code, ...(ownerId !== me && { ownerId }) }) }), 'The runner could not be connected.');
     if (!body) return;
-    setCode('');
+    if (company) setCompanyCode('');
+    else setCode('');
     toast({ title: `${body.runner.name} is connected`, description: body.replaced.length
       ? `It replaces ${body.replaced.join(', ')}, whose tokens were revoked.` : 'It fetches its seats the next time it asks.' });
   };
@@ -80,10 +88,15 @@ export function AgentRunnersView({ workspaceId, me, people }: Props) {
     if (body) toast({ title: `${renewing.name} renews its tokens`, description: `${body.revokedTokens === 1 ? '1 token it fetched was' : `${body.revokedTokens} tokens it fetched were`} revoked. It fetches new ones the next time it asks.` });
   };
 
+  const actions = (runner: Runner) => <div className="flex justify-end gap-2">
+    <Button variant="outline" size="sm" disabled={busy} onClick={() => setRenewing(runner)}>Renew tokens</Button>
+    <Button variant="outline" size="sm" disabled={busy} onClick={() => setRemoving(runner)}>Remove</Button>
+  </div>;
+
   return <>
     <div className="flex flex-wrap items-start justify-between gap-4">
       <p className="max-w-2xl text-sm text-muted-foreground">
-        A runner is the program that works seats on one machine, under one person&apos;s logins. It fetches the tokens of that person&apos;s seats by itself, so nobody copies a token.
+        A runner works seats on one machine. A personal runner fetches tokens for one person&apos;s seats. A company runner can work seats across the workspace.
       </p>
       <Button asChild variant="outline"><Link href="/docs/agents/runner-contract#a-runner-fetches-its-seats">How a runner pairs</Link></Button>
     </div>
@@ -122,20 +135,48 @@ export function AgentRunnersView({ workspaceId, me, people }: Props) {
             <td className="p-3">{runner.seats}</td>
             <td className="p-3">{runner.admittedAt ? new Date(runner.admittedAt).toLocaleDateString() : ''}</td>
             <td className="p-3">{runner.lastSeenAt ? new Date(runner.lastSeenAt).toLocaleString() : <span className="text-muted-foreground">Never</span>}</td>
-            <td className="p-3 text-right"><div className="flex justify-end gap-2">
-              <Button variant="outline" size="sm" disabled={busy} onClick={() => setRenewing(runner)}>Renew tokens</Button>
-              <Button variant="outline" size="sm" disabled={busy} onClick={() => setRemoving(runner)}>Remove</Button>
-            </div></td>
+            <td className="p-3">{actions(runner)}</td>
           </tr>)}</tbody>
         </table>
       </div>}
+
+    <section className="space-y-3">
+      <h2 className="font-medium">Company runners</h2>
+      {list?.mayManageCompany && <form onSubmit={event => connect(event, true)} className="space-y-3 rounded-lg border p-4">
+        <p className="text-sm text-muted-foreground">Only enter a code from a trusted company machine. It gets tokens for every eligible seat owned by an active member. Other runners stay connected.</p>
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="space-y-1">
+            <Label htmlFor="company-runner-code">Company runner code</Label>
+            <Input id="company-runner-code" value={companyCode} maxLength={32} placeholder="K7QF-M2XD" autoComplete="off" className="w-40 font-mono uppercase" onChange={event => setCompanyCode(event.target.value)} />
+          </div>
+          <Button type="submit" disabled={busy || companyCode.replace(/[^a-z0-9]/gi, '').length < 8}>Connect</Button>
+        </div>
+      </form>}
+      {list && (!list.company?.length
+        ? <p className="rounded-lg border p-6 text-sm text-muted-foreground">No company runner is connected yet.</p>
+        : <div className="overflow-x-auto rounded-lg border">
+          <table className="w-full text-left text-sm">
+            <thead><tr className="border-b">
+              <th className="p-3">Runner</th><th className="p-3">Last seen</th><th className="p-3">State</th><th className="p-3">Seats</th>
+              {list.mayManageCompany && <th className="p-3"><span className="sr-only">Actions</span></th>}
+            </tr></thead>
+            <tbody>{list.company.map(runner => <tr key={runner.id} className="border-b last:border-0">
+              <th scope="row" className="p-3 font-medium">{runner.name}</th>
+              <td className="p-3">{runner.lastSeenAt ? new Date(runner.lastSeenAt).toLocaleString() : 'Never'}</td>
+              <td className="p-3">{runner.state ?? 'Unknown'}</td>
+              <td className="p-3">{runner.seats} {runner.seats === 1 ? 'seat' : 'seats'}</td>
+              {list.mayManageCompany && <td className="p-3">{actions(runner)}</td>}
+            </tr>)}</tbody>
+          </table>
+        </div>)}
+    </section>
 
     <AlertDialog open={!!renewing} onOpenChange={open => !open && setRenewing(null)}>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>Renew the tokens of {renewing?.name}?</AlertDialogTitle>
           <AlertDialogDescription>
-            Every token it fetched is revoked at once, as when one may have leaked. It fetches a new token for each of its seats the next time it asks, about a minute later. Until then their work waits.
+            Every token it fetched is revoked at once, as when one may have leaked. It fetches a new token for each of its seats the next time it asks, about a minute later. Other runners keep their tokens.
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
@@ -150,7 +191,7 @@ export function AgentRunnersView({ workspaceId, me, people }: Props) {
         <AlertDialogHeader>
           <AlertDialogTitle>Remove {removing?.name}?</AlertDialogTitle>
           <AlertDialogDescription>
-            Its credential stops working and every token it fetched is revoked at once. Its seats show &quot;No runner yet&quot; until another runner is connected for the same person.
+            Its credential stops working and every token it fetched is revoked at once. Other runners keep their tokens.
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
