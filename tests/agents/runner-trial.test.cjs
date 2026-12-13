@@ -120,7 +120,7 @@ test('one seat for a company trial', async t => {
     // Use the identity returned by seat delivery, including after renewal.
     const caller = async seat => {
       const token = await prisma.appToken.findUniqueOrThrow({ where: { id: seat.tokenId },
-        select: { userId: true, runnerId: true, app: { select: { slug: true } } } });
+        select: { userId: true, runnerId: true, app: { select: { id: true, slug: true } } } });
       assert.equal(token.runnerId, runner.id);
       assert.equal(token.userId, chosen.userId);
       return { user: { id: token.userId }, workspace: { id: 'w' }, app: token.app,
