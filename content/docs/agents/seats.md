@@ -354,7 +354,7 @@ How the 10 minutes are counted:
 | The runner is offline | Its last call. Offline already means 10 minutes of silence, so nothing more is waited for. |
 | No runner is connected | When the last runner was removed, or when the seat was made, whichever is later. |
 
-If a seat used a one-seat trial, work can move only after the full wait from that seat’s latest trial checkout. Allow at least 10 minutes for unstarted work and 30 minutes for started work, even if another runner went offline earlier or the trial runner has since been removed. If the seat regains room and later runs out again, use the new start time. Other seats keep their own deadlines.
+If a seat used a one-seat trial, allow at least 10 minutes for unstarted work and 30 minutes for started work from that seat’s latest trial checkout. This applies even when another runner went offline earlier. Removing a spent trial does not restart the wait. If the seat regains room and later runs out again, use the new start time. Other seats keep their own deadlines.
 
 An unstarted request Collab moved:
 
