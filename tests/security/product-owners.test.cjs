@@ -6,12 +6,15 @@ let db;
 before(async () => {
   db = await seatsDatabase();
   const { prisma } = db;
-  await prisma.user.createMany({ data: ['owner', 'admin', 'a', 'b', 'seat', 'inactive', 'foreign'].map(id => ({ id, name: id })) });
+  const members = ['admin', 'a', 'b', 'seat', 'service', 'inactive', 'foreign'];
+  await prisma.user.createMany({ data: ['owner', ...members].map(id => ({
+    id, name: id, email: id === 'service' ? null : `${id}@example.test`,
+  })) });
   await prisma.workspace.createMany({ data: [
     { id: 'w', name: 'Work', slug: 'work', ownerId: 'owner' },
     { id: 'x', name: 'Other', slug: 'other', ownerId: 'foreign' },
   ] });
-  await prisma.workspaceMember.createMany({ data: ['admin', 'a', 'b', 'seat', 'inactive', 'foreign'].map(userId => ({
+  await prisma.workspaceMember.createMany({ data: members.map(userId => ({
     userId, workspaceId: userId === 'foreign' ? 'x' : 'w', status: userId !== 'inactive',
     role: ['admin', 'inactive'].includes(userId) ? 'ADMIN' : 'MEMBER',
   })) });
@@ -30,6 +33,7 @@ function api(actor, projectSlug = 'p', workspaceId = 'w') {
     '@/lib/request-session': { getServerSession: async () => actor && ({ user: { id: actor } }) },
     '@/lib/auth-options': {}, '@/lib/prisma': { prisma }, '@/lib/product-owners': owners,
     '@/lib/slug-resolvers': { resolveWorkspaceSlug: async id => id },
+    '@/lib/agent-stop-boundary': load('src/lib/agent-stop-boundary.ts', { '@/constants/project-statuses': {} }),
     '@/lib/workspace-authority': load('src/lib/workspace-authority.ts', { './prisma': { prisma } }),
   });
   const context = { params: Promise.resolve({ workspaceId, projectSlug }) };
@@ -59,7 +63,7 @@ test('only authorized administrators change owners', async () => {
 test('only active people qualify', async () => {
   const admin = api('admin', 'q');
   assert.equal((await admin.save(['a', 'a'])).status, 200);
-  for (const id of ['seat', 'inactive', 'foreign', 'missing']) {
+  for (const id of ['seat', 'service', 'inactive', 'foreign', 'missing']) {
     assert.equal((await admin.save(['b', id])).status, 400);
   }
   const rows = db.prisma.projectProductOwner;
@@ -79,11 +83,24 @@ test('only active people qualify', async () => {
   assert.equal(await rows.count({ where: { projectId: 'other' } }), 1);
 });
 
-test('matching display names have distinct labels even without email', async () => {
+test('service accounts are absent from candidates and previously saved owners', async () => {
+  const admin = api('admin');
+  await db.prisma.projectProductOwner.create({ data: { projectId: 'p', userId: 'service', addedById: 'owner' } });
+  const state = await (await admin.get()).json();
+  const owners = await admin.lookup(['p']);
+  assert.deepEqual({
+    listed: state.people.some(person => person.id === 'service'),
+    selected: state.userIds, lookup: [...owners.get('p')],
+  }, { listed: false, selected: [], lookup: [] });
+});
+
+test('matching display names have distinct labels regardless of case', async () => {
   await db.prisma.workspaceMember.updateMany({ where: { userId: { in: ['a', 'b'] } }, data: { displayName: 'Sam' } });
-  await db.prisma.user.update({ where: { id: 'a' }, data: { email: 'sam@example.test' } });
-  const { people } = await (await api('admin').get()).json();
-  assert.deepEqual(Object.fromEntries(people.map(({ id, name }) => [id, name])), {
-    a: 'Sam (sam@example.test)', b: 'Sam (b)', admin: 'admin',
-  });
+  const labels = async () => {
+    const { people } = await (await api('admin').get()).json();
+    return Object.fromEntries(people.filter(({ id }) => ['a', 'b'].includes(id)).map(({ id, name }) => [id, name]));
+  };
+  assert.deepEqual(await labels(), { a: 'Sam (a@example.test)', b: 'Sam (b@example.test)' });
+  await db.prisma.workspaceMember.updateMany({ where: { userId: 'b' }, data: { displayName: 'sam' } });
+  assert.deepEqual(await labels(), { a: 'Sam (a@example.test)', b: 'sam (b@example.test)' });
 });

@@ -9,6 +9,7 @@ export async function productOwnersOf(db: Pick<Prisma.TransactionClient, '$query
     SELECT DISTINCT po."projectId", po."userId"
     FROM "ProjectProductOwner" po
     JOIN "Project" p ON p.id = po."projectId"
+    JOIN "User" u ON u.id = po."userId" AND u.email IS NOT NULL
     JOIN "WorkspaceMember" m ON m."workspaceId" = p."workspaceId" AND m."userId" = po."userId"
     WHERE po."projectId" = ANY(${projectIds}) AND m.status
       AND NOT EXISTS (SELECT 1 FROM "AgentSeat" s WHERE s."userId" = po."userId")

@@ -5,6 +5,7 @@ import { authOptions } from '@/lib/auth-options';
 import { prisma } from '@/lib/prisma';
 import { resolveWorkspaceSlug } from '@/lib/slug-resolvers';
 import { getWorkspaceAuthority, may } from '@/lib/workspace-authority';
+import { PERSON } from '@/lib/agent-stop-boundary';
 import { productOwnersOf } from '@/lib/product-owners';
 
 export const dynamic = 'force-dynamic';
@@ -35,18 +36,19 @@ async function settings({ params }: Params, update?: NextRequest) {
     if (!project) return reply({ error: 'Project not found' }, 404);
     const projectId = project.id;
     const members = await tx.workspaceMember.findMany({
-      where: { workspaceId, status: true, user: { agentSeat: null } },
+      where: { workspaceId, status: true, user: PERSON },
       select: { userId: true, displayName: true, user: { select: { name: true, email: true } } },
       orderBy: { userId: 'asc' },
     });
     const counts = new Map<string, number>();
     const candidates = members.map(({ userId, displayName, user }) => {
       const name = displayName?.trim() || user.name?.trim() || user.email || userId;
-      counts.set(name, (counts.get(name) ?? 0) + 1);
-      return { id: userId, name, identifier: user.email || userId };
+      const key = name.toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      return { id: userId, name, key, identifier: user.email || userId };
     });
-    const people = candidates.map(({ id, name, identifier }) => ({
-      id, name: counts.get(name) === 1 ? name : `${name} (${identifier})`,
+    const people = candidates.map(({ id, name, key, identifier }) => ({
+      id, name: counts.get(key) === 1 ? name : `${name} (${identifier})`,
     })).sort((a, b) => a.name.localeCompare(b.name));
 
     if (body) {
