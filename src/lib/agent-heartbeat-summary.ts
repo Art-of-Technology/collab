@@ -108,7 +108,7 @@ async function sendSummary(id: string, userId: string, workspaceIds: Set<string>
   const links = visible.map(issue => {
     const key = issue.issueKey ?? issue.id;
     const url = new URL(`/${encodeURIComponent(issue.workspace.slug)}/issues/${encodeURIComponent(key)}`, address).href;
-    return { label: `${key} — ${issue.title}`, url };
+    return { label: `${key}: ${issue.title}`, url };
   });
 
   // One durable claim across workspaces. A timeout after handoff may mean the provider accepted it.
@@ -119,7 +119,7 @@ async function sendSummary(id: string, userId: string, workspaceIds: Set<string>
   const subject = links.length === 1
     ? '1 issue in Collab is waiting for you'
     : `${links.length} issues in Collab are waiting for you`;
-  const opening = `Open ${links.length === 1 ? 'the issue' : 'each issue'} below to answer, review or take action.`;
+  const opening = `Open ${links.length === 1 ? 'the issue' : 'each issue'} below to see what it needs from you.`;
   const { success } = await sendEmail({ to, subject,
     text: [opening, ...links.map(link => `${link.label}\n${link.url}`), footer].join('\n\n'),
     html: `<p>${opening}</p><ul>${links.map(link => `<li><a href="${escapeHtml(link.url)}">${escapeHtml(link.label)}</a></li>`).join('')}</ul><p>${footer}</p>`,

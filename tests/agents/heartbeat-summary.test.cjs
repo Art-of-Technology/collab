@@ -158,13 +158,36 @@ test('the summary counts visible issues and explains the daily email', async () 
     '1 issue in Collab is waiting for you',
     '2 issues in Collab are waiting for you',
   ]);
+  const footer = 'You get this email once a day while you have issues waiting for you. To stop these emails, turn off email notifications in your Collab settings.';
   for (const mail of sent) {
-    for (const body of [mail.text, mail.html]) {
-      assert.match(body, /answer, review or take action/);
-      assert.match(body, /once a day/);
-      assert.match(body, /turn off email notifications/);
-    }
+    assert.ok(mail.text.endsWith(footer));
+    assert.ok(mail.html.endsWith(`<p>${footer}</p>`));
   }
+});
+
+test('opening line says what the issues need', async () => {
+  await issue('ONE-1', 'owner');
+  await issue('TWO-2', 'owner');
+  await issue('THREE-3', 'second');
+  await sweep(now);
+  for (const [to, opening] of [
+    ['second@example.test', 'Open the issue below to see what it needs from you.'],
+    ['owner@example.test', 'Open each issue below to see what it needs from you.'],
+  ]) {
+    const mail = sent.find(m => m.to === to);
+    assert.equal(mail.text.split('\n')[0], opening);
+    assert.ok(mail.html.startsWith(`<p>${opening}</p>`));
+    assert.doesNotMatch(mail.text + mail.html, /answer, review or take action/);
+  }
+});
+
+test('link label uses a colon', async () => {
+  await issue('CLB-123', 'owner');
+  await raw.issue.update({ where: { id: 'CLB-123' }, data: { title: 'Issue title' } });
+  await sweep(now);
+  assert.match(sent[0].text, /^CLB-123: Issue title$/m);
+  assert.match(sent[0].html, />CLB-123: Issue title<\/a>/);
+  assert.doesNotMatch(sent[0].text + sent[0].html, /—/);
 });
 
 test('empty disabled or opted out', async () => {
