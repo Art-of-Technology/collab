@@ -374,26 +374,25 @@ test('runs: checkout, the lease, lost runs and who may clear them', async t => {
     assert.equal((await checkout(personToken, target))[0], 200);
   });
 
+  const waitForCheckout = async (tx, lock = '') => {
+    const [{ pid }] = await tx.$queryRaw`SELECT pg_backend_pid() AS pid`;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const rows = await raw.$queryRaw`SELECT 1 FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid)) AND query LIKE ${`%${lock}%`}`;
+      if (rows.length) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail(`the checkout did not wait on the competing transaction ${lock}`);
+  };
+
   /** Holds `change` open in a transaction, starts a checkout, shows it waits on `lock`, then lets the change commit. */
   const during = async (change, lock, target, by) => {
-    let release, ready;
-    const held = new Promise(resolve => { release = resolve; }), locked = new Promise(resolve => { ready = resolve; });
-    const competing = raw.$transaction(async tx => { await change(tx); ready(); await held; }, { timeout: 15000 });
-    await locked;
-    const taking = checkout(by.token, target);
-    try {
-      const deadline = Date.now() + 5000;
-      let blocked = false;
-      while (!blocked && Date.now() < deadline) {
-        const rows = await raw.$queryRaw`SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE ${`%${lock}%`} AND pid <> pg_backend_pid()`;
-        blocked = rows.length > 0;
-        if (!blocked) await new Promise(resolve => setTimeout(resolve, 20));
-      }
-      assert.ok(blocked, `the checkout waits on ${lock}`);
-    } finally {
-      release();
-      await competing;
-    }
+    let taking;
+    await raw.$transaction(async tx => {
+      await change(tx);
+      taking = checkout(by.token, target);
+      await waitForCheckout(tx, lock);
+    }, { timeout: 15000 });
     return taking;
   };
 
@@ -567,6 +566,25 @@ test('runs: checkout, the lease, lost runs and who may clear them', async t => {
   };
   const local = await runnerToken('local', 'person', person);
   const pool = await runnerToken('stech-pool-1', 'company', null);
+
+  await t.test('a trial checkout leaves the runner available to a token renewal holding the seat account', async () => {
+    const trial = await runnerToken('renewal', 'company', null, shared.id);
+    const target = await issue(shared);
+    let taking;
+    const renewed = await tokens.createAgentToken({
+      workspaceId: 'w', actorId: shared.userId, name: shared.name, access: 'write', expiresInDays: 30, runnerId: trial.runner.id,
+      seat: async tx => {
+        taking = checkout(trial.token, target);
+        await waitForCheckout(tx);
+        await tx.$queryRaw`SELECT id FROM "AgentRunner" WHERE id = ${trial.runner.id} FOR SHARE NOWAIT`;
+      },
+    });
+    assert.ok(renewed.token);
+    const [status, { run }] = await taking;
+    assert.equal(status, 200);
+    assert.equal((await stored(run.id)).runnerId, trial.runner.id);
+    assert.equal((await act(renewed.token, run.id, 'renew'))[0], 200);
+  });
 
   await t.test('a trial waits for the owner leaving, then refuses the checkout without spending it', async () => {
     const trial = await runnerToken('owner-leaving', 'company', null, shared.id);

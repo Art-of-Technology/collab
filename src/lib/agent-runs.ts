@@ -430,14 +430,17 @@ const trialScope = () => new HandoffError('runner_trial_scope', 'This trial allo
 
 // Runner reports take the runner before the seat. Lock only a scoped runner, in that same order.
 // Admission fixes the scope for life, so an ordinary runner cannot become a trial between reads.
-async function lockRunnerTrial(tx: Prisma.TransactionClient, workspaceId: string, runnerId?: string | null) {
+async function lockRunnerTrial(tx: Prisma.TransactionClient, context: Caller) {
+  const runnerId = context.token?.runnerId;
   if (!runnerId) return;
-  const [trial] = await tx.$queryRaw<{ id: string; workspaceId: string; trialSeatId: string; trialUsedAt: Date | null; removedAt: Date | null }[]>`
-    SELECT "id", "workspaceId", "trialSeatId", "trialUsedAt", "removedAt"
-    FROM "AgentRunner" WHERE "id" = ${runnerId} AND "trialSeatId" IS NOT NULL FOR UPDATE`;
-  if (!trial) return;
-  if (trial.workspaceId !== workspaceId || trial.removedAt) throw trialScope();
-  if (trial.trialUsedAt) throw new HandoffError('runner_trial_used', 'This runner has already started its trial run', 409);
+  const trial = await tx.agentRunner.findUnique({ where: { id: runnerId }, select: { id: true, workspaceId: true, trialSeatId: true } });
+  if (!trial?.trialSeatId) return;
+  if (trial.workspaceId !== context.workspace.id) throw trialScope();
+  await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${context.user.id} FOR KEY SHARE`;
+  const [state] = await tx.$queryRaw<{ trialUsedAt: Date | null; removedAt: Date | null }[]>`
+    SELECT "trialUsedAt", "removedAt" FROM "AgentRunner" WHERE "id" = ${runnerId} FOR UPDATE`;
+  if (!state || state.removedAt) throw trialScope();
+  if (state.trialUsedAt) throw new HandoffError('runner_trial_used', 'This runner has already started its trial run', 409);
   return trial;
 }
 
@@ -462,7 +465,7 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
     const started = await prisma.$transaction(async tx => {
       seatStarted = false;
       moved = null;
-      const trial = await lockRunnerTrial(tx, context.workspace.id, context.token?.runnerId);
+      const trial = await lockRunnerTrial(tx, context);
       // The seat's row, then the issue: the order retiring a seat takes them in. Held to the end, so a seat is not
       // retired and an issue is not reassigned between these checks and the run.
       await tx.$queryRaw`SELECT "id" FROM "AgentSeat" WHERE "userId" = ${me} FOR SHARE`;
