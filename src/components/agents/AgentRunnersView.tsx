@@ -102,7 +102,7 @@ export function AgentRunnersView({ workspaceId, me, people }: Props) {
     </div>
 
     <form onSubmit={connect} className="space-y-3 rounded-lg border p-4">
-      <h2 className="font-medium">Connect a runner</h2>
+      <h2 className="font-medium">Connect a personal runner</h2>
       <ol className="list-decimal space-y-1 pl-5 text-sm text-muted-foreground">
         <li>Start the pairing on the runner&apos;s machine. It shows a code such as <code>K7QF-M2XD</code>.</li>
         <li>Type the code here within 15 minutes. Only type a code your own runner shows you.</li>
@@ -125,7 +125,7 @@ export function AgentRunnersView({ workspaceId, me, people }: Props) {
     </form>
 
     {runners === null ? <p className="text-sm text-muted-foreground">Loading...</p> : runners.length === 0
-      ? <p className="rounded-lg border p-6 text-sm text-muted-foreground">No runner is connected yet.</p>
+      ? <p className="rounded-lg border p-6 text-sm text-muted-foreground">No personal runner is connected yet.</p>
       : <div className="overflow-x-auto rounded-lg border">
         <table className="w-full text-left text-sm">
           <thead><tr className="border-b"><th className="p-3">Runner</th><th className="p-3">Runs under</th><th className="p-3">Seats</th><th className="p-3">Connected</th><th className="p-3">Last asked</th><th className="p-3"><span className="sr-only">Actions</span></th></tr></thead>

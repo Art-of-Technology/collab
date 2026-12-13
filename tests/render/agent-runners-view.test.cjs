@@ -46,7 +46,7 @@ test('a member types the code their runner shows and connects it for themselves;
   const root = await render([], [200, { owner: false, runners: [] }]);
   try {
     assert.deepEqual(calls, [['/api/workspaces/w/agent-runners', 'GET', undefined]]);
-    assert.match(document.body.textContent, /No runner is connected yet/);
+    assert.match(document.body.textContent, /No personal runner is connected yet/);
     assert.equal(document.querySelector('select'), null, 'a member cannot choose whose runner it is');
     assert.equal(button('Connect').disabled, true, 'no code yet');
     await type(document.querySelector('#runner-code'), 'k7qf-m2xd');
@@ -78,7 +78,7 @@ test('the owner connects a runner for someone else, a refusal is shown as it was
     await click(button('Remove runner'));
     assert.deepEqual(calls.slice(-2), [['/api/workspaces/w/agent-runners/r1', 'DELETE', undefined], ['/api/workspaces/w/agent-runners', 'GET', undefined]]);
     assert.deepEqual([notices.at(-1).title, notices.at(-1).description], ['mac is removed', '2 tokens it fetched were revoked.']);
-    assert.match(document.body.textContent, /No runner is connected yet/);
+    assert.match(document.body.textContent, /No personal runner is connected yet/);
   } finally { await React.act(async () => root.unmount()); }
 });
 
@@ -125,12 +125,13 @@ test('Company runners: everyone who opens the tab sees the section; an Admin con
 });
 
 test('Company runners: a member sees the list without the connect, remove and renew buttons', async () => {
-  const root = await render([], [200, { runners: [mac], company: [pool], mayManageCompany: false }]);
+  const root = await render([], [200, { runners: [], company: [pool], mayManageCompany: false }]);
   try {
     const section = companySection();
     assert.ok(section);
     assert.match(section.textContent, /stech-pool-1/);
     assert.equal(section.querySelector('form, input, button'), null);
+    assert.match(document.body.textContent, /No personal runner is connected yet/);
     assert.ok(document.querySelector('#runner-code'));
   } finally { await React.act(async () => root.unmount()); }
 });
