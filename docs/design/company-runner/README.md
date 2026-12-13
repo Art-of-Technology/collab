@@ -70,7 +70,17 @@ The read responses from `openRun` and `getRun` add `runner: { id, name, kind } |
 
 ### Pairing
 
-The pairing route and the ordinary personal and company runner contracts stay the same.
+### How a client identifies the seat owner
+
+The pairing route and personal runner replies stay the same. A personal runner names its owner in `runner.ownerId`.
+
+On `POST /api/runner/seats`, a company reply has `runner.kind` equal to `company` and `runner.ownerId` equal to `null`. Each entry in `seats` carries its own nonempty `ownerId`, including held seats and entries with a `problem`. This is the seat's actual owner. Payment, login and consent are separate decisions. The administrator who paired the runner has no effect on that identity.
+
+A valid company reply may have an empty list. A missing owner, a conflicting personal owner or an incomplete response must never clear the client's held state. Verify both products together before pairing. The companion client change is [STECH-1347](https://collab.weez.boo/weezboo/issues/STECH-1347).
+
+Only a scoped company runner includes `runner.trial`. Its `seatId` is fixed and its `usedAt` is initially null, then a UTC timestamp. A reply can contain at most the matching seat. After checkout, the original run can still renew and finish. The trial fields alone never authorize a start.
+
+Compare the Collab first-use time with the independent Stech run record after the trial. If only one side recorded a start, stop for reconciliation. Do not start another task to try to make the records agree.
 
 ### Optional one-seat trial (CLB-1551 through CLB-1555)
 

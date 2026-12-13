@@ -334,7 +334,11 @@ export async function fetchedBy(db: DB, userIds: string[]): Promise<Map<string, 
 /** All non-revoked token holders for each seat, with each runner's own reading. */
 export async function seatRunners(db: DB, seatIds: string[]) {
   const now = new Date();
-  const sources = await runnerRooms(db, seatIds, now);
+  return seatRunnerHolders(await runnerRooms(db, seatIds, now), now);
+}
+
+/** Use the same readings for a seat's capacity and its list of token holders. */
+export function seatRunnerHolders(sources: Awaited<ReturnType<typeof runnerRooms>>, now: Date) {
   return new Map(Array.from(sources, ([seatId, rows]) => [seatId, rows.filter(row => row.tokens).map(row => ({
     runnerId: row.id, name: row.name, kind: row.kind,
     tokenState: !row.usable ? 'expired' as const : row.usable > 1 ? 'renewing' as const : 'held' as const,
@@ -419,8 +423,10 @@ export async function fetchSeats(credential: string, have: string[],
   const renewFrom = new Date(now.getTime() + RUNNER_RENEW_DAYS * 86_400_000);
   let answer = [];
   const deliver = !trialSeatId || (await trialDelivery(prisma, runner.id, trialSeatId)).deliver;
-  for (const { userId, ownerId: seatOwner, ...seat } of deliver ? seats : []) {
+  for (const { userId, ownerId: seatOwner, ...details } of deliver ? seats : []) {
     if (!seatOwner) continue;
+    // A company runner can hold seats owned by different people. A personal runner already names its owner.
+    const seat = company ? { ...details, ownerId: seatOwner } : details;
     // The newest of the seat's tokens that the runner says it holds.
     const kept = held.find(token => token.userId === userId && have.includes(token.id));
     if (kept && kept.tokenExpiresAt && kept.tokenExpiresAt > renewFrom) {
@@ -518,7 +524,8 @@ export async function fetchSeats(credential: string, have: string[],
     answer = answer.filter(row => eligible.has(row.id));
   }
   const trial = trialSeatId ? await trialDelivery(prisma, runner.id, trialSeatId) : null;
-  return { runner: { id: runner.id, name: runner.name, workspaceId, ownerId, ...(trial && { trial: { seatId: trialSeatId, usedAt: trial.usedAt } }) },
+  return { runner: { id: runner.id, name: runner.name, workspaceId, ownerId, ...(company && { kind: 'company' as const }),
+    ...(trial && { trial: { seatId: trialSeatId, usedAt: trial.usedAt } }) },
     seats: trial && !trial.deliver ? [] : answer, ...(notStored.length > 0 && { refused: notStored }),
     ...(runsNotStored.length > 0 && { refusedRuns: runsNotStored }) };
 }
