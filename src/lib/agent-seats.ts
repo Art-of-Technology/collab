@@ -496,7 +496,7 @@ export async function assertTokenMayAssign(db: DB, context: Caller, assigneeId: 
  * open issues from the lead (`lead_cap`, counted by `fromLeads`, so its `projectId` comes with it).
  */
 export async function leadPlaces(tx: Prisma.TransactionClient, context: Pick<AppAuthContext, 'user'>,
-  issue: { id: string; workspaceId: string; projectId: string; agentRequestRole: string | null }, to: string): Promise<{ name: string; projectId: string | null } | null> {
+  issue: { id: string; workspaceId: string; projectId: string; agentRequestRole: string | null; assignmentOnly?: boolean }, to: string): Promise<{ name: string; projectId: string | null } | null> {
   const me = context.user.id;
   // Both seats' rows, held to the end and read after that: neither is retired while this runs, retiring waits for it,
   // and a retirement that got in first refuses this.
@@ -507,6 +507,8 @@ export async function leadPlaces(tx: Prisma.TransactionClient, context: Pick<App
   const seat = rows.find(row => row.userId === to);
   if (!actor || actor.retiredAt) return null;
   if (actor.role === 'planner') {
+    // The locked row describes the issue before PATCH applies its other fields.
+    if (issue.assignmentOnly !== true) throw new HandoffError('seat_scope', 'Hand off the epic separately from other edits', 403);
     if (!seat || seat.role !== 'lead' || seat.projectId !== issue.projectId || seat.workspaceId !== issue.workspaceId) {
       throw new HandoffError('seat_scope', 'A planner hands off only to the project lead', 403);
     }
