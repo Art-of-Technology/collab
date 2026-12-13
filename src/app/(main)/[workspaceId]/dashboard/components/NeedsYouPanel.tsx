@@ -147,7 +147,7 @@ function NeedsYouRow({ item, workspaceSlug, reference, open, onToggle, onComplet
     await send(answer ? content : null, setError);
   }
 
-  return <li className={`grid grid-cols-[5rem_minmax(0,1fr)] items-start gap-x-3 gap-y-2 px-5 py-3 sm:grid-cols-[5rem_minmax(0,1fr)_auto] sm:items-center ${(actionable || showDetails) && open ? 'bg-blue-950/20' : ''}`}>
+  return <li tabIndex={-1} className={`${focus} grid grid-cols-[5rem_minmax(0,1fr)] items-start gap-x-3 gap-y-2 px-5 py-3 sm:grid-cols-[5rem_minmax(0,1fr)_auto] sm:items-center ${(actionable || showDetails) && open ? 'bg-blue-950/20' : ''}`}>
     <span className={`text-xs font-medium ${label.color}`}>{label.text}</span>
     <div className="min-w-0">
       <p className="break-words text-sm font-medium text-collab-50">{issue.title}</p>
@@ -230,20 +230,33 @@ function NeedsYouRow({ item, workspaceSlug, reference, open, onToggle, onComplet
   </li>;
 }
 
-export default function NeedsYouPanel({ data, kind, kindHrefs, workspaceSlug, now }: {
+const pageSize = 20;
+
+type PanelProps = {
   data: NeedsYouOverview;
   kind?: NeedsYouKind;
   kindHrefs: Record<NeedsYouFilter | 'all', string>;
   workspaceSlug: string;
   now: string;
-}) {
+};
+
+export default function NeedsYouPanel(props: PanelProps) {
+  return <Panel key={`${props.kindHrefs.all}:${props.kind ?? 'all'}`} {...props} />;
+}
+
+function Panel({ data, kind, kindHrefs, workspaceSlug, now }: PanelProps) {
+  const [limit, setLimit] = useState(pageSize);
+  const list = useRef<HTMLUListElement>(null);
+  useEffect(() => {
+    if (limit > pageSize) list.current?.querySelector<HTMLElement>(`:scope > li:nth-child(${limit - pageSize + 1})`)?.focus();
+  }, [limit]);
   const router = useRouter();
   const [openRow, setOpenRow] = useState<string | null>(null);
   const [status, setStatus] = useState('');
   const total = data.kind === 'ready' ? Object.values(data.counts).reduce((sum, count) => sum + count, 0) : null;
   const selected = kind === 'own_issue' ? 'due'
     : kind === 'stalled' || kind === 'over_cap' ? 'question' : kind ?? 'all';
-  const visibleTotal = data.kind === 'ready' && selected !== 'all' ? data.counts[selected] : total;
+  const visible = data.kind === 'ready' ? data.items.slice(0, limit) : [];
   const reference = Date.parse(now);
 
   return <section id="needs-you" aria-labelledby="needs-you-title" className="min-w-0 overflow-hidden rounded-xl border border-collab-600 bg-collab-800">
@@ -262,8 +275,8 @@ export default function NeedsYouPanel({ data, kind, kindHrefs, workspaceSlug, no
         >{label} {format(value === 'all' ? total ?? 0 : data.counts[value])}</a>)}
       </nav>
       {data.items.length === 0 ? <p className="border-t border-collab-600 px-5 py-6 text-sm text-collab-400">Nothing is waiting on you.</p> :
-        <ul className="divide-y divide-collab-600 border-t border-collab-600">
-          {data.items.map(item => {
+        <ul ref={list} className="divide-y divide-collab-600 border-t border-collab-600">
+          {visible.map(item => {
             const rowKey = `${item.id}:${item.runId ?? item.since}`;
             return <NeedsYouRow key={rowKey} item={item} workspaceSlug={workspaceSlug} reference={reference} open={openRow === rowKey}
               onToggle={() => setOpenRow(current => current === rowKey ? null : rowKey)}
@@ -274,8 +287,12 @@ export default function NeedsYouPanel({ data, kind, kindHrefs, workspaceSlug, no
               }} />;
           })}
         </ul>}
-      {visibleTotal !== null && visibleTotal > data.items.length &&
-        <p className="border-t border-collab-600 px-5 py-3 text-xs text-collab-400">Showing {format(data.items.length)} of {format(visibleTotal)}</p>}
+      {data.items.length > pageSize &&
+        <div className="flex items-center gap-3 border-t border-collab-600 px-5 py-3">
+          <p role="status" className="text-xs text-collab-400">Showing {format(visible.length)} of {format(data.items.length)}</p>
+          {visible.length < data.items.length &&
+            <button type="button" className={actionStyle} onClick={() => setLimit(limit + pageSize)}>Show more</button>}
+        </div>}
     </> : <div className="space-y-3 px-5 py-6 text-sm">
       <p className="text-collab-400">{data.kind === 'denied' ? "You don't have permission to view issues." : 'Needs you is temporarily unavailable.'}</p>
       {data.kind === 'unavailable' && <a href={`${kindHrefs[selected]}#needs-you`} className={`rounded-sm text-blue-300 hover:underline ${focus}`}>Reload Needs you</a>}

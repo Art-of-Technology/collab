@@ -535,7 +535,7 @@ export async function loadNeedsYou({
     const oldest = rows.find(row => row.ask !== 'none');
     const items = rows.filter(row => !kind || filterOf(row.kind) === kind)
       .sort((a, b) => kindOrder[a.kind] - kindOrder[b.kind] || Number(a.ask === 'none') - Number(b.ask === 'none')
-        || (a.dueDate ?? a.since).localeCompare(b.dueDate ?? b.since) || a.id.localeCompare(b.id)).slice(0, 20);
+        || (a.dueDate ?? a.since).localeCompare(b.dueDate ?? b.since) || a.id.localeCompare(b.id));
     const reviewProjects = [...new Set(items.filter(item => item.kind === 'review').map(item => item.issue.project.id))];
     const repoProjects = { ...projectWhere, id: { in: reviewProjects } } satisfies Prisma.ProjectWhereInput;
     const [connections, github, assign, forgeBindings] = await Promise.all([
