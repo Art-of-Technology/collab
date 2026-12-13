@@ -334,6 +334,20 @@ test('room: a runner reports room for its seats, and a read gives a number, no r
     assert.deepEqual(await seats.noRoomDue(prisma, lone), new Date(since.getTime() + seats.NO_ROOM_MOVE_MS));
   });
 
+  await t.test("room per runner: renewing the only owner's tokens preserves room and movement deadlines", async () => {
+    const renew = () => runners.renewRunnerTokens({ workspaceId: 'w', actorId: owner, runnerId: laptop.id });
+    await report(personal, 45);
+    await renew();
+    assert.deepEqual([(await listed()).room.room, (await row(lone.id)).room, await seats.noRoomDue(prisma, lone)], [45, 45, null]);
+    assert.equal((await runners.seatRunners(prisma, [lone.id])).get(lone.id).length, 0);
+
+    await report(personal, 0);
+    const due = await seats.noRoomDue(prisma, lone);
+    assert.ok(due);
+    await renew();
+    assert.deepEqual(await seats.noRoomDue(prisma, lone), due);
+  });
+
   await t.test('room per runner: the personal reading survives a pause and a company token holder leaving without reporting', async () => {
     await report(personal, 45);
     const temporary = await runners.startPairing('temporary');
@@ -391,6 +405,15 @@ test('room: a runner reports room for its seats, and a read gives a number, no r
     const states = id => Array.from(map.get(id), r => [r.name, r.tokenState, r.room.room]).sort();
     assert.deepEqual(states(lone.id), [['laptop', 'held', 20], ['pool', 'renewing', 90]]);
     assert.deepEqual(states(dev.id), [['pool', 'expired', undefined]]);
+  });
+
+  await t.test('room per runner: renewing a paused company runner preserves an ongoing pause deadline', async () => {
+    await report(personal, 45, 'paused');
+    await report(company, 90, 'paused');
+    const due = await seats.noRoomDue(prisma, lone);
+    assert.ok(due);
+    await runners.renewRunnerTokens({ workspaceId: 'w', actorId: owner, runnerId: pool.id });
+    assert.deepEqual(await seats.noRoomDue(prisma, lone), due);
   });
 
   await t.test("room per runner: the spell opens when no runner has room, and a removed, stale or tokenless runner's figure is not counted", async () => {
