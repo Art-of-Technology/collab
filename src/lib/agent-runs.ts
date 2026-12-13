@@ -591,7 +591,7 @@ export async function actOnRun(context: Caller, runId: string, input: z.infer<ty
   const me = context.user.id;
   const own = { id: runId, workspaceId: context.workspace.id, userId: me };
   await markLost(context.workspace.id);
-  const run = await prisma.agentRun.findFirst({ where: own, select: { issueId: true, seatId: true, runner: true, leaseUntil: true, seat: { select: { role: true } } } });
+  const run = await prisma.agentRun.findFirst({ where: own, select: { issueId: true, seatId: true, runner: true, runnerId: true, leaseUntil: true, seat: { select: { role: true } } } });
   if (!run) throw new HandoffError('not_found', 'Run not found', 404);
   const live = { ...own, generation: input.generation, endedAt: null };
   if (input.event === 'ask') return askOnRun(context, { ...live, issueId: run.issueId, seatId: run.seatId }, input.ask);
@@ -764,7 +764,7 @@ const ISSUE = { id: true, issueKey: true, projectId: true, assigneeId: true, sta
  * written to the request's timeline and to that of the issue it was filed for.
  * Returns whether the project had no status to move the issue to.
  */
-async function finish(context: Caller, run: { id: string; issueId: string; seatId: string | null; runner: string; seat: { role: string } | null }, input: Finish) {
+async function finish(context: Caller, run: { id: string; issueId: string; seatId: string | null; runner: string; runnerId: string | null; seat: { role: string } | null }, input: Finish) {
   const me = context.user.id, workspaceId = context.workspace.id;
   const absent = NOTE_HEADINGS.filter(heading => !new RegExp(`^## ${heading}[ \\t]*$`, 'm').test(input.note));
   if (absent.length) throw incomplete('exit_note_required', `The exit note needs each of these as a heading on its own line: ${absent.map(heading => `## ${heading}`).join(', ')}`, absent);
@@ -785,7 +785,7 @@ async function finish(context: Caller, run: { id: string; issueId: string; seatI
   // A batch inserts a separate run for each extra issue. Check both the runner that
   // started this run and the one finishing it, since a seat can use several runners.
   const runnerId = context.token?.runnerId;
-  if (also.length && await prisma.agentRunner.findFirst({ where: {
+  if (also.length && (run.runnerId || runnerId) && await prisma.agentRunner.findFirst({ where: {
     trialSeatId: { not: null }, OR: [{ runs: { some: { id: run.id } } }, ...(runnerId ? [{ id: runnerId }] : [])],
   }, select: { id: true } })) throw trialScope();
   const extras = also.length ? await prisma.issue.findMany({ where: { workspaceId, OR: [{ id: { in: also } }, { issueKey: { in: also } }] }, select: { id: true } }) : [];

@@ -109,6 +109,7 @@ test('the company trial allows one checkout on its selected seat', async t => {
     await assert.rejects(act(who, run, 'finish', { ...done, alsoFinish: ['6'] }), scope);
     await trial('ordinary', null);
     await assert.rejects(act(caller('release', 'ordinary'), run, 'finish', { ...done, alsoFinish: ['6'] }), scope);
+    await assert.rejects(act(caller('release', null), run, 'finish', { ...done, alsoFinish: ['6'] }), scope);
     assert.equal(await prisma.agentRun.count({ where: { issueId: '6' } }), 0);
     await act(who, run, 'finish', done);
     await assert.rejects(start(who, '6'), spent);
@@ -122,16 +123,19 @@ test('the company trial allows one checkout on its selected seat', async t => {
     assert.equal((await prisma.agentRun.findUniqueOrThrow({ where: { id: active.id } })).state, 'lost');
   });
 
-  await t.test('a trial cannot batch a run started by an ordinary company runner', async () => {
+  await t.test('a trial cannot batch a run started by an ordinary company runner or an unlinked token', async () => {
     await trial('normal', null);
     await trial('unused', 'release');
-    await issue('8', 'release');
-    await issue('9', 'release');
-    const ordinary = caller('release', 'normal');
-    const { run } = await start(ordinary, '8');
-    await assert.rejects(act(caller('release', 'unused'), run, 'finish', { ...done, alsoFinish: ['9'] }), scope);
-    assert.equal(await used('unused'), null);
-    await act(ordinary, run, 'finish', { ...done, alsoFinish: ['9'] });
-    assert.equal(await prisma.agentRun.count({ where: { issueId: '9', state: 'finished' } }), 1);
+    for (const [runnerId, first, extra] of [['normal', '8', '9'], [null, '10', '11']]) {
+      await issue(first, 'release');
+      await issue(extra, 'release');
+      const ordinary = caller('release', runnerId);
+      const { run } = await start(ordinary, first);
+      const batch = { ...done, alsoFinish: [extra] };
+      await assert.rejects(act(caller('release', 'unused'), run, 'finish', batch), scope);
+      assert.equal(await used('unused'), null);
+      await act(ordinary, run, 'finish', batch);
+      assert.equal(await prisma.agentRun.count({ where: { issueId: extra, state: 'finished' } }), 1);
+    }
   });
 });
