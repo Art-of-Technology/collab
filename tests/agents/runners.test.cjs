@@ -653,6 +653,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     const [status, body] = await admit(as, { code: pairing.code, kind: 'company' }, 'lv');
     assert.equal(status, 201, JSON.stringify(body));
     assert.deepEqual([body.runner.kind, body.runner.ownerId, body.replaced], ['company', null, []]);
+    assert.equal(body.runner.trial, undefined, 'legacy pairing is unchanged');
     return { ...body.runner, credential: pairing.credential };
   };
 
@@ -686,6 +687,21 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
   const poolSeat = async (name, ownerId, projectId = project, byRunner = true) =>
     (await seat(name, 'developer', ownerId, { workspaceId: 'lv', actorId: primary, projectId, byRunner })).seat;
   const ada = await poolSeat('ada', lvMember), ben = await poolSeat('ben', lvAdmin, another);
+
+  await t.test('a checkout completing during a held-token refresh stops trial delivery in that response', async () => {
+    const pending = await pair('one-use');
+    const [status, body] = await admit(lvAdmin, { code: pending.code, kind: 'company', trial: { seatId: ada.id } }, 'lv');
+    assert.equal(status, 201);
+    const [initial, answer] = await ask(pending.credential);
+    assert.equal(initial, 200);
+    assert.deepEqual(answer.seats.map(row => row.id), [ada.id]);
+    const spent = () => prisma.agentRunner.update({ where: { id: body.runner.id }, data: { trialUsedAt: new Date() } });
+    const [code, refreshed] = await afterRead(prisma.appToken, 'findMany', spent, () => ask(pending.credential, [answer.seats[0].tokenId]));
+    assert.equal(code, 200);
+    assert.deepEqual(refreshed.seats, []);
+    assert.ok(refreshed.runner.trial.usedAt);
+    assert.equal(await remove(lvAdmin, body.runner.id), 200);
+  });
 
   await t.test('company runner: it fetches a token for every owned runner-run seat of the workspace and none for a seat without an owner, a hand-run seat, a retired seat or an archived project', async () => {
     await poolSeat('manual', lvMember, project, false);
