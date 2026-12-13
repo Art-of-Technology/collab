@@ -173,22 +173,31 @@ test('a company trial contributes only the capacity it can use', async t => {
     const create = async projectId => (await life.createSeat({ workspaceId: 'w', projectId, actorId: 'owner', ownerId: 'owner',
       name: 'same name', role: 'developer', byRunner: true, expiresInDays: 30 })).seat;
     const original = await create('old');
+    const spentAt = new Date();
     await admit('pending', { trialSeatId: original.id });
-    await admit('consumed', { trialSeatId: original.id, trialUsedAt: now });
+    await admit('consumed', { trialSeatId: original.id, trialUsedAt: spentAt });
     await admit('independent', { trialSeatId: 'b' });
+    await prisma.agentRunner.update({ where: { id: 'personal' }, data: { state: 'paused', lastSeenAt: spentAt } });
     const read = id => prisma.agentRunner.findUniqueOrThrow({ where: { id } });
     assert.equal((await create('old')).id, original.id);
     assert.equal((await read('pending')).removedAt, null);
+    assert.deepEqual(await due(original.id), new Date(spentAt.getTime() + 10 * 60_000));
     await life.retireSeat({ workspaceId: 'w', actorId: 'owner', seatId: original.id });
     const other = await create('new');
     assert.equal(other.id, original.id);
     assert.equal(other.projectId, 'new');
+    assert.equal(await due(other.id), null);
+    assert.equal(await due(other.id, seats.STARTED_MOVE_MS), null);
     for (const id of ['pending', 'consumed']) {
       const saved = await read(id);
       assert.ok(saved.removedAt);
       assert.equal(saved.trialSeatId, original.id);
-      assert.deepEqual(saved.trialUsedAt, id === 'pending' ? null : now);
+      assert.deepEqual(saved.trialUsedAt, id === 'pending' ? null : spentAt);
     }
     for (const id of ['independent', 'personal', 'company']) assert.equal((await read(id)).removedAt, null);
+    const newCheckout = new Date();
+    await admit('replacement-trial', { trialSeatId: other.id, admittedAt: newCheckout, trialUsedAt: newCheckout });
+    assert.deepEqual(await due(other.id), new Date(newCheckout.getTime() + 10 * 60_000));
+    assert.deepEqual(await due(other.id, seats.STARTED_MOVE_MS), new Date(newCheckout.getTime() + 30 * 60_000));
   });
 });

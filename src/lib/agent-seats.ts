@@ -430,9 +430,11 @@ export async function noRoomDue(db: DB, seat: { id: string; userId: string; work
   if (bestRoom(sources, now).room.kind !== 'no_room') return null;
   const personal = personalRoom(sources);
   const connected = sources.filter(row => row === personal || eligibleHolder(row) || row.legacy && row.kind === 'person');
-  const { _max: { trialUsedAt } } = await db.agentRunner.aggregate({
-    where: { workspaceId: seat.workspaceId, trialSeatId: seat.id }, _max: { trialUsedAt: true },
-  });
+  const [{ trialUsedAt }] = await db.$queryRaw<{ trialUsedAt: Date | null }[]>`
+    SELECT MAX(r."trialUsedAt") AS "trialUsedAt" FROM "AgentRunner" r
+    WHERE r."workspaceId" = ${seat.workspaceId} AND r."trialSeatId" = ${seat.id} AND r."trialUsedAt" IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM "AppAuditLog" a WHERE a."workspaceId" = r."workspaceId"
+        AND a.action = 'agent_seat.retired' AND a.details->>'seatId' = r."trialSeatId" AND a."createdAt" >= r."trialUsedAt")`;
   const due = (since: number, delay = wait) => new Date(Math.max(since + delay, (trialUsedAt?.getTime() ?? 0) + wait));
   if (!connected.length) {
     // For the selected seat, checkout already ended the trial's capacity. Keep other seats' removal dates.
