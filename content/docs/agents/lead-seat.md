@@ -48,6 +48,12 @@ The epic returns to the lead's inbox with a reason:
 
 Link each child to its blockers with `BLOCKS` or `BLOCKED_BY`. The inbox checks for completions since the lead last started a run on the dependent epic. Each blocker must be in the lead's workspace and have a done status the lead can read.
 
+## When the lead can wait
+
+A lead can finish `blocked` without naming anyone only while at least one open child is assigned to a person or seat. If that child is waiting for a person to answer a question, the lead can wait without asking again.
+
+If no children are open or all open children are unassigned, the lead must name who acts next. Use `askedUser` for a person's user ID or `blockedBy` for the key of an open issue linked as a blocker. When waiting for another seat, link its request as a blocker and use the request issue's key.
+
 ## A workspace Lead
 
 A workspace has at most one Lead seat whose scope is the whole workspace. Only someone who may manage the workspace's permissions creates it: [Create a seat](/docs/agents/create-a-seat) with the role **Lead** and the scope **Whole workspace**.
@@ -75,7 +81,6 @@ The workspace Lead gets `unassigned_ready` only for projects without their own l
 ## Good to know
 
 - When a seat has 3 open issues from the lead, the next assignment to it is refused. The lead waits until one is done.
-- When a child is blocked on a question for a person, the lead does not answer it and does not name the person again: the child already did. The lead names nobody and waits.
 - When the epic is vague, the lead may create child issues from the issue templates before assigning them.
 - A child issue a run has started on moves only between runs, after its seat has had no room for 30 minutes, and only when its last run pushed its branch. What the first seat did not push is lost. While a run is open on it the lead's assignment is refused. See [Started work](/docs/agents/seats#started-work).
 - When the lead's own seat has had no room for 10 minutes too, Collab may move such a child itself and comment on the child and the epic. It is the one case where Collab assigns developer work: see [When the lead's own seat has no room](/docs/agents/seats#when-the-leads-own-seat-has-no-room).

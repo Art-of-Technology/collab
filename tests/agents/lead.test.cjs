@@ -337,6 +337,7 @@ test('lead seat: assigns its project\'s issues to seats, within a limit, and is 
     await personGives(epic, leadB.userId);
     const run = await start(leadB, epic);
     assert.deepEqual(await give(leadB.token, first, devB.userId), [200, undefined]);
+    await personGives(second, person);
     // Done before the lead's session ends: the session may not have seen it.
     await work(devB, first, 'done');
     assert.deepEqual(await finish(leadB, run, 'blocked'), [200, undefined]);
@@ -381,7 +382,8 @@ test('lead seat: assigns its project\'s issues to seats, within a limit, and is 
   const waits = async (who, epic, to, ...placed) => {
     const run = await start(who, epic);
     for (const child of placed) assert.deepEqual(await give(who.token, child, to.userId), [200, undefined]);
-    assert.deepEqual(await finish(who, run, 'blocked'), [200, undefined]);
+    // When the session places nothing, it may have only unassigned children left. Name a person then.
+    assert.deepEqual(await finish(who, run, 'blocked', placed.length ? {} : { askedUser: person }), [200, undefined]);
   };
   await t.test('a lead cannot wait for a foreign-workspace child after its last local child moves away', async () => {
     const [epic, local] = await epicOf(B, leadB, 1);
@@ -412,7 +414,7 @@ test('lead seat: assigns its project\'s issues to seats, within a limit, and is 
       data: { assignedAt: new Date(began), approvedAt: new Date(began) } });
     const ranAt = async (epic, at, outcome = 'blocked') => {
       const runId = await start(leadBurst, epic);
-      assert.deepEqual(await finish(leadBurst, runId, outcome), [200, undefined]);
+      assert.deepEqual(await finish(leadBurst, runId, outcome, outcome === 'blocked' ? { askedUser: person } : {}), [200, undefined]);
       await raw.agentRun.update({ where: { id: runId }, data: { startedAt: new Date(at), endedAt: new Date(at + 1) } });
     };
     for (const epic of epics) await ranAt(epic, began);
@@ -541,7 +543,7 @@ test('lead seat: assigns its project\'s issues to seats, within a limit, and is 
     const run = await start(leadB, two);
     const back = async () => (await inbox(leadB)).filter(([key]) => [one, two].some(epic => epic.issueKey === key));
     await work(devB, c1, 'done');
-    assert.deepEqual(await finish(leadB, run, 'blocked'), [200, undefined]);
+    assert.deepEqual(await finish(leadB, run, 'blocked', { askedUser: person }), [200, undefined]);
     assert.deepEqual(await back(), [[one.issueKey, 'child_done'], [two.issueKey, 'unassigned_ready']]);
     await waits(leadB, one, devB);
     assert.deepEqual(await back(), [[two.issueKey, 'unassigned_ready']]);

@@ -677,7 +677,7 @@ async function finish(context: Caller, run: { id: string; issueId: string; seatI
   if (stray.length) throw new HandoffError('invalid_request', `A run that finishes ${input.outcome} does not take ${stray.join(' or ')}`);
   if (input.outcome !== 'done' && (input.verdict || input.reviewed)) throw new HandoffError('invalid_request', 'Only a review or security request that finishes done takes a verdict');
   const ask = askOf(input);
-  // A lead waits for the children of its issue: blocked with nothing named. Whether one of them is open is decided with the finish, below.
+  // A lead waits for the children of its issue: blocked with nothing named. Whether an open child has an assignee is decided with the finish, below.
   const forChildren = input.outcome === 'blocked' && !given.length && run.seat?.role === 'lead';
   if (waitsFor.length && !given.length && !forChildren) throw incomplete('exit_state_required', `A run that finishes ${input.outcome} names ${waitsFor.join(' or ')}`, waitsFor);
   if (input.alsoFinish && run.seat?.role !== 'release') throw new HandoffError('role_mismatch', 'Only a release seat finishes other issues with its run', 422);
@@ -709,8 +709,8 @@ async function finish(context: Caller, run: { id: string; issueId: string; seatI
     if (forChildren) {
       // The children of the lead's project, as its inbox reads them. One that finishes right after this count still
       // brings the issue back: the inbox measures children from when this run started, not from when it ends.
-      if (!await tx.issue.count({ where: { workspaceId, parentId: issue.id, projectId: issue.projectId, ...NOT_DONE } })) {
-        throw incomplete('exit_state_required', `A run that finishes ${input.outcome} names ${waitsFor.join(' or ')}; a lead names neither only while a child issue is not done`, waitsFor);
+      if (!await tx.issue.count({ where: { workspaceId, parentId: issue.id, projectId: issue.projectId, assigneeId: { not: null }, ...NOT_DONE } })) {
+        throw incomplete('exit_state_required', 'Without an open child assigned to a person or seat, name who acts next using askedUser for a person or blockedBy for a blocking issue or seat request.', waitsFor);
       }
     }
 
