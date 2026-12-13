@@ -150,11 +150,15 @@ test('run allowance: a runner reports the program each run used, and the issue s
 
   await t.test('the issue shows beside each run whose allowance it used: with the program, the owner alone, or nothing without an owner', async () => {
     await prisma.issueActivity.deleteMany({});
-    const withProgram = await run(dev, { program: 'Claude Code' }), byHand = await run(rev);
+    const pool = await prisma.agentRunner.create({ data: { workspaceId: 'w', kind: 'company', name: 'stech-pool-1', credentialHash: 'pool' } });
+    const personal = await prisma.agentRunner.findFirstOrThrow({ where: { workspaceId: 'w', name: 'their-mac' } });
+    const withProgram = await run(dev, { program: 'Claude Code', runnerId: pool.id, account: 'ops-3' });
+    const onMac = await run(rev, { runnerId: personal.id });
+    await prisma.agentRunner.update({ where: { id: pool.id }, data: { removedAt: new Date() } });
     const apiKeySeat = await seat('api', 'developer', undefined);
     assert.equal(apiKeySeat.ownerId, null);
     const noOwner = await run(apiKeySeat, { program: 'Codex' }), ownRun = await run(null);
-    const entries = [[withProgram, 'AGENT_RUN_FINISHED'], [byHand, 'AGENT_RUN_LOST'], [noOwner, 'AGENT_RUN_FINISHED'], [ownRun, 'AGENT_RUN_FINISHED'], [withProgram, 'AGENT_RUN_LATE']];
+    const entries = [[withProgram, 'AGENT_RUN_FINISHED'], [onMac, 'AGENT_RUN_LOST'], [noOwner, 'AGENT_RUN_FINISHED'], [ownRun, 'AGENT_RUN_FINISHED'], [withProgram, 'AGENT_RUN_LATE']];
     for (const [index, [runId, action]] of entries.entries()) {
       await prisma.issueActivity.create({ data: { action, itemType: 'ISSUE', itemId: issue.id, userId: person, workspaceId: 'w', projectId: A,
         details: JSON.stringify({ runId }), createdAt: new Date(Date.now() - (10 - index) * 1000) } });
@@ -168,9 +172,17 @@ test('run allowance: a runner reports the program each run used, and the issue s
       signedIn = reader;
       const [status, body] = await read();
       assert.equal(status, 200, JSON.stringify(body));
-      assert.deepEqual(body.reverse().map(row => [row.details.runId, row.action, row.allowance]), [
+      body.reverse();
+      assert.deepEqual(body.map(row => [row.runner, row.account]), [
+        [{ name: 'stech-pool-1', kind: 'company' }, 'ops-3'],
+        [{ name: 'their-mac', kind: 'person' }, null],
+        [undefined, undefined],
+        [undefined, undefined],
+        [undefined, undefined],
+      ]);
+      assert.deepEqual(body.map(row => [row.details.runId, row.action, row.allowance]), [
         [withProgram, 'AGENT_RUN_FINISHED', { owner: 'Bob', program: 'Claude Code' }],
-        [byHand, 'AGENT_RUN_LOST', { owner: 'Cem', program: null }],
+        [onMac, 'AGENT_RUN_LOST', { owner: 'Cem', program: null }],
         [noOwner, 'AGENT_RUN_FINISHED', null],
         [ownRun, 'AGENT_RUN_FINISHED', null],
         [withProgram, 'AGENT_RUN_LATE', undefined],

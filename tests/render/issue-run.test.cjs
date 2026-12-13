@@ -185,3 +185,31 @@ test('the owner sees numbered plain-text lines and submits an answer bound to th
   const answer = await entry('AGENT_RUN_ANSWERED', { runId: 'r1', questionId: 'q1', decision: 'refused', answerText: '**Declined**' });
   assert.match(answer, /dev-a refused.*5 minutes ago.*\*\*Declined\*\*/);
 });
+
+const company = { id: 'pool', kind: 'company', name: 'stech-pool-1' };
+const personal = { id: 'mac', kind: 'person', name: 'ada-mac' };
+
+test('beside each run: the runner that ran it, marked as a company runner, and the account label; neither for a run from before', async () => {
+  const chips = (runner, account, allowance = null) => shown(React.createElement(ActivityItem, { activity: {
+    id: 'a1', action: 'AGENT_RUN_FINISHED', details: { runId: 'r1', outcome: 'done' },
+    runner, account, allowance, createdAt: '2026-11-15T10:00:00.000Z', user,
+  } }), async () => [...document.querySelectorAll('[data-chip]')].map(found => found.textContent));
+  const allowance = { owner: 'Ada', program: 'Codex' };
+  assert.deepEqual(await chips(company, 'ops-3', allowance), ["Ada's allowance · Codex", 'Company runner "stech-pool-1" · account ops-3']);
+  assert.deepEqual(await chips(personal, null), ['Runner "ada-mac"']);
+  assert.deepEqual(await chips(null, 'unlinked', allowance), ["Ada's allowance · Codex"]);
+  assert.deepEqual(await chips(company, '<b>'), ['Company runner "stech-pool-1" · account <b>']);
+});
+
+test('above the timeline: the open run names its runner and account', async () => {
+  const open = (runner, account) => {
+    const run = { id: 'r1', state: 'running', startedAt: '2026-11-15T10:00:00.000Z', by: 'dev-a', clearable: false, runner, account };
+    global.fetch = async () => ({ ok: true, json: async () => ({ run }) });
+    return shown(React.createElement(OpenRun, { issueId: 'i1' }));
+  };
+  const status = 'dev-a started working on this issue 5 minutes ago.';
+  assert.equal(await open(company, 'ops-3'), status + 'Company runner "stech-pool-1" · account ops-3');
+  assert.equal(await open(personal, null), status + 'Runner "ada-mac"');
+  assert.equal(await open(null, 'unlinked'), status);
+  assert.equal(await open(company, '<b>'), status + 'Company runner "stech-pool-1" · account <b>');
+});
