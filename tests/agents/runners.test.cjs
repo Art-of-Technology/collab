@@ -762,14 +762,14 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     assert.equal(await me(own.token), 200);
   });
 
-  await t.test('company runner: a room figure it reports is not stored yet and is answered under notStored', async () => {
+  await t.test('company runner: a paused runner stores its figure without making it available', async () => {
     const box = await company('rooms');
-    await prisma.agentSeat.update({ where: { id: ada.id }, data: { room: 40 } });
     const [, result] = await post(fetchRoute.POST, box.credential, { state: 'paused', rooms: [{ seat: ada.id, room: 90, program: 'x' }] });
-    assert.deepEqual(result.notStored, [ada.id]);
-    assert.equal((await prisma.agentSeat.findUniqueOrThrow({ where: { id: ada.id } })).room, 40);
+    assert.equal(result.notStored, undefined);
+    assert.equal((await prisma.agentSeatRoom.findFirstOrThrow({ where: { seatId: ada.id, runnerId: box.id } })).room, 90);
+    assert.notEqual((await prisma.agentSeat.findUniqueOrThrow({ where: { id: ada.id } })).room, 90);
     assert.equal((await list(lvMember))[1].company.find(row => row.id === box.id).state, 'paused');
-    assert.equal(await prisma.appAuditLog.count({ where: { workspaceId: 'lv', action: 'agent_seat.no_room' } }), 0);
+    assert.equal(await prisma.appAuditLog.count({ where: { actorId: ada.userId, action: 'agent_seat.no_room' } }), 0);
   });
 
   await t.test('deleting the workspace during a runner list excludes delegated runners', async () => {
