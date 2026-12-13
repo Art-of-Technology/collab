@@ -36,7 +36,7 @@ function Room({ room }: { room: Shown }) {
 
 /** The Seats and the Inbox tab of the Agents page: the same seats, once grouped by the person who owns them and once with what waits for each. */
 export function AgentSeatsView({ workspace, seats, projects, tab, handoffs, canManage }: Props) {
-  // One card per person. A person's seats run on one runner, so one figure most often says it for all of them.
+  // One card per person. Token holders can differ between seats.
   const owners = new Map<string | null, Seat[]>();
   for (const seat of seats) owners.set(seat.ownerId, [...(owners.get(seat.ownerId) ?? []), seat]);
   const people = [...owners.values()].sort((a, b) => +!a[0].owner - +!b[0].owner || (a[0].owner ?? '').localeCompare(b[0].owner ?? ''));
@@ -62,18 +62,19 @@ export function AgentSeatsView({ workspace, seats, projects, tab, handoffs, canM
       <p className="text-sm text-muted-foreground">A seat is created under Settings, Agent tokens, by someone who may manage the workspace. <Link className="text-primary hover:underline" href="/docs/agents/create-a-seat">Create a seat</Link> shows how.</p>
     </div> : tab === 'seats' ? <div className="space-y-4">{people.map(own => {
       const [{ ownerId, owner, runner, room }] = own;
-      // Seats that read differently each show their own figure instead of one bar for the person.
-      const one = !!room && new Set(own.map(seat => seat.room && figure(seat.room))).size === 1;
+      // Once a seat has token holders, show readings by runner. A personal runner heading
+      // could otherwise attribute a company runner's figure to the owner.
+      const byRunner = own.some(seat => seat.runners?.length);
+      const one = !byRunner && !!room && new Set(own.map(seat => seat.room && figure(seat.room))).size === 1;
       // Seats that are all unknown differ only in why: the card says "unknown" once and each seat keeps its reason.
-      const unknown = !one && own.every(seat => seat.room?.kind === 'unknown');
-      // The heading says who pays for the seats' sessions: the person's own sign-in, or an API key the runner holds.
+      const unknown = !byRunner && !one && own.every(seat => seat.room?.kind === 'unknown');
       return <section key={ownerId ?? ''} aria-label={owner ?? 'No owner (API key)'} className="rounded-lg border">
       <div className="space-y-2 p-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 className="font-medium">{owner ?? 'No owner (API key)'}</h2>
-          <span className="text-sm text-muted-foreground">{runner ?? 'no runner'}</span>
+          {!byRunner && <span className="text-sm text-muted-foreground">{runner ?? 'no runner'}</span>}
         </div>
-        {!room ? <p className="text-sm text-muted-foreground">Room private</p> : one ? <Room room={room} />
+        {!room ? <p className="text-sm text-muted-foreground">Room private</p> : byRunner ? null : one ? <Room room={room} />
           : unknown ? <Room room={{ kind: 'unknown', reason: '' }} />
           : <p className="text-sm text-muted-foreground">These seats do not have the same room: each shows its own.</p>}
       </div>
@@ -83,9 +84,13 @@ export function AgentSeatsView({ workspace, seats, projects, tab, handoffs, canM
         <thead><tr className="border-b"><th className="w-2/5 p-3">Seat</th><th className="w-1/5 p-3">Project</th><th className="p-3">Works on now</th><th className="w-24 p-3">Waiting</th></tr></thead>
         <tbody>{own.map(seat => <tr key={seat.id} className="border-b last:border-0">
           <th scope="row" className="space-y-1 p-3 font-medium"><span className="mr-2 rounded border px-2 py-0.5 text-xs font-normal">{seat.customRole ?? seat.role}{seat.isDefault && ' · default'}</span><Link className="underline-offset-4 hover:underline" href={`${base}/agents/seats/${encodeURIComponent(seat.id)}`}>{seat.name}</Link>
-            {!one && seat.room && <span className="block font-normal">{unknown && seat.room.kind === 'unknown'
+            {seat.runners?.map(holder => <span key={holder.runnerId} className="flex flex-wrap items-center gap-2 text-xs font-normal">
+              <span>{holder.name}: {holder.tokenState}</span>
+              {holder.room && <Room room={holder.room} />}
+            </span>)}
+            {!seat.runners?.length && !one && seat.room && <span className="block font-normal">{unknown && seat.room.kind === 'unknown'
               ? <span className="text-xs text-muted-foreground">{seat.room.reason}</span> : <Room room={seat.room} />}</span>}
-            {seat.noRunner && <span className="block text-xs font-normal text-amber-600 dark:text-amber-400">No runner yet: its work waits until its owner connects a <Link className="underline" href={`${base}/agents/runners`}>runner</Link></span>}
+            {seat.noRunner && <span className="block text-xs font-normal text-amber-600 dark:text-amber-400">No runner yet. Work waits for a personal or company <Link className="underline" href={`${base}/agents/runners`}>runner</Link></span>}
             {seat.tokenExpired && <span className="block text-xs font-normal text-amber-600 dark:text-amber-400">Token expired: its <Link className="underline" href={`${base}/agents/runners`}>runner</Link> has not asked since, so its work waits</span>}</th>
           <td className="p-3">{seat.project ?? WHOLE_WORKSPACE}</td>
           <td className="space-y-2 p-3">{seat.working.length ? seat.working.map(run => <div key={run.id}>{issue(run.issueId, run.issueKey, run.title)}

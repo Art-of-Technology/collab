@@ -2,7 +2,7 @@ import { prisma } from '@/lib/prisma';
 import { postWorkspaceAccessWhere } from '@/lib/post-access';
 import { issueAccessWhere, issueReadAccessWhere } from '@/lib/issue-finder';
 import { inboxOf, type InboxItem } from '@/lib/agent-runs';
-import { fetchedBy, runnerPeopleBelow } from '@/lib/agent-runners';
+import { fetchedBy, runnerPeopleBelow, seatRunners } from '@/lib/agent-runners';
 import { MEMBER_ROLES, seatRoom } from '@/lib/agent-seats';
 import { checkUserPermission, Permission } from '@/lib/permissions';
 import { getWorkspaceAuthority, may } from '@/lib/workspace-authority';
@@ -67,9 +67,11 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
   const readable = new Map((ids.length ? await prisma.issue.findMany({ where: { id: { in: ids }, ...issueReadAccessWhere(userId) },
     select: { id: true, project: { select: { name: true } } } }) : []).map(issue => [issue.id, issue.project.name]));
   const now = new Date();
-  // A seat a runner runs works only while a runner holds a usable token for it: `expired` is a seat whose runner
-  // stayed away long enough for the last token it fetched to run out.
-  const fetched = await fetchedBy(prisma, rows.filter(seat => seat.byRunner).map(seat => seat.userId));
+  // Read warnings and holders together so a renewal cannot leave an expired warning beside a live token.
+  const ownedIds = rows.filter(seat => seat.byRunner && seat.ownerId).map(seat => seat.id);
+  const holders = ownedIds.length ? await seatRunners(prisma, ownedIds) : null;
+  // Seats without an owner have no per-runner readings. Keep their account-level warnings.
+  const fetched = await fetchedBy(prisma, rows.filter(seat => seat.byRunner && !seat.ownerId).map(seat => seat.userId));
   // The projects that use seats, each with its owner's switch and the roles the person already has a seat of there.
   // A project that stopped using seats or was archived stays listed while the person has such a seat, to remove it.
   const own = { ownerId: userId, retiredAt: null, role: { in: [...MEMBER_ROLES] } };
@@ -78,25 +80,37 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
     select: { id: true, slug: true, name: true, membersMayAddSeats: true, agentMode: true, isArchived: true, agentSeats: { where: own, orderBy: { role: 'asc' }, select: { role: true } } },
   });
   const canManage = (await checkUserPermission(userId, workspace.id, Permission.MANAGE_AGENTS)).hasPermission;
+  const maySeeRoom = (ownerId: string | null) => canManage || ownerId === userId;
   // A person has one runner per workspace; should two ever stand, the one admitted last is the person's.
   const runners = await prisma.agentRunner.findMany({ where: { workspaceId: workspace.id, ownerId: { in: rows.flatMap(seat => seat.ownerId ?? []) }, removedAt: null },
     orderBy: { admittedAt: 'desc' }, select: { ownerId: true, name: true, state: true, lastSeenAt: true } });
   const runnerOf = (ownerId: string | null) => runners.find(row => row.ownerId === ownerId) ?? null;
+  const tokenStatus = (seat: typeof rows[number]) => {
+    if (!seat.byRunner) return { noRunner: false, tokenExpired: false };
+    if (!seat.ownerId) return { noRunner: !fetched.has(seat.userId), tokenExpired: fetched.get(seat.userId)?.state === 'expired' };
+    const tokens = holders?.get(seat.id) ?? [];
+    return {
+      noRunner: tokens.length === 0,
+      tokenExpired: tokens.length > 0 && tokens.every(token => token.tokenState === 'expired'),
+      runners: tokens.map(({ runnerId, name, tokenState, room }) => ({
+        runnerId, name, tokenState, room: maySeeRoom(seat.ownerId) ? room : null,
+      })),
+    };
+  };
   return {
     workspace, canManage,
     projects: projects.map(({ agentSeats, agentMode, isArchived, ...project }) => ({ ...project, mine: [...new Set(agentSeats.map(seat => seat.role))],
       // Where seats can be added at all: the switch and the Add button are offered only there.
       addable: agentMode === 'seats' && !isArchived })),
-    seats: rows.map(({ userId: account, runs, project, projectId, byRunner: runner, owner, room, roomProgram, roomAt, customRole, ...seat }, index) => ({
+    seats: rows.map(({ userId: _account, runs, project, projectId, byRunner: runner, owner, room, roomProgram, roomAt, customRole, ...seat }, index) => ({
       // `role` is the role it behaves as; `customRole` the name of the workspace's own role it has (CLB-628), shown in its place.
       // `project` is null for a seat whose scope is the whole workspace.
-      ...seat, customRole: customRole?.name ?? null, project: project?.name ?? null, noRunner: runner && !fetched.has(account),
+      ...seat, customRole: customRole?.name ?? null, project: project?.name ?? null, ...tokenStatus(rows[index]),
       // The name of the runner of the seat's person, for everyone; the room only for who may see it.
       runner: runnerOf(seat.ownerId)?.name ?? null,
-      room: canManage || seat.ownerId === userId ? seatRoom({ byRunner: runner, room, roomProgram, roomAt }, runnerOf(seat.ownerId), now) : null,
+      room: maySeeRoom(seat.ownerId) ? seatRoom({ byRunner: runner, room, roomProgram, roomAt }, runnerOf(seat.ownerId), now) : null,
       // The person whose sign-in runs the seat; null when no person's subscription pays for it.
       owner: owner ? owner.name || owner.email || owner.id : null,
-      tokenExpired: runner && fetched.get(account)?.state === 'expired',
       working: runs.map(run => ({ id: run.id, issueId: run.issue.id, issueKey: run.issue.issueKey, title: run.issue.title, since: run.startedAt.toISOString(),
         // A lapsed lease is a lost run whether or not a seat has read its inbox since and marked it.
         lost: run.state === 'lost' || (!!run.leaseUntil && run.leaseUntil < now),

@@ -36,7 +36,7 @@ test('the Agents page reads the seats a person may see, what each works on and w
   const runs = load('src/lib/agent-runs.ts', { zod: require('zod'), '@/lib/prisma': { prisma }, '@/lib/agent-seats': seats, '@/lib/issue-finder': finder,
     '@/lib/permissions': {}, '@/lib/agent-tokens': { AGENT_APP_SLUG: 'collab-agent' } }, { Date });
   const runners = load('src/lib/agent-runners.ts', { crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs,
-    '@/lib/agent-tokens': { AGENT_APP_SLUG: 'collab-agent' } }, { Date });
+    '@/lib/agent-seats': seats, '@/lib/agent-tokens': { AGENT_APP_SLUG: 'collab-agent' } }, { Date });
   const page = load('src/lib/agents-page.ts', { '@/lib/prisma': { prisma }, '@/lib/post-access': load('src/lib/post-access.ts'), '@/lib/issue-finder': finder,
     '@/lib/agent-runs': runs, '@/lib/agent-runners': runners, '@/lib/agent-seats': seats,
     // The real rule for who manages the workspace: it decides whose room a person reads.
