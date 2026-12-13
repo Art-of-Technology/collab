@@ -76,6 +76,23 @@ test('Given 100 first pages per mode at concurrency 1 and 4, when timing cold an
   }
 });
 
+test('100 successful pages meet the target only when nearest-rank p95 is below 1000 ms', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  for (const [p95, expected] of [[999, true], [1000, false], [1500, false]]) {
+    let calls = 0;
+    const stats = await measure(1, 'warm', null, async () => {
+      calls++;
+      // Put the boundary sample at rank 95 between fast pages and five outliers.
+      now += calls < 95 ? 10 : calls === 95 ? p95 : 2000;
+    });
+    assert.equal(stats.samples, 100);
+    assert.equal(stats.errors, 0);
+    assert.equal(stats.p95Ms, p95);
+    assert.equal(stats.meetsTarget, expected, `p95 of ${p95} ms`);
+  }
+});
+
 test('Given a simulated timeout and the CLB-500 phrase, when recording results, then failed requests cannot improve the target', async () => {
   assert.equal(p95Ms, 1000);
   for (const mode of ['keyword', 'hybrid']) {
