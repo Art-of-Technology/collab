@@ -112,7 +112,8 @@ test('one seat for a company trial', async t => {
         select: { userId: true, runnerId: true, app: { select: { slug: true } } } });
       assert.equal(token.runnerId, runner.id);
       assert.equal(token.userId, chosen.userId);
-      return { user: { id: token.userId }, workspace: { id: 'w' }, app: token.app, token: { runnerId: token.runnerId } };
+      return { user: { id: token.userId }, workspace: { id: 'w' }, app: token.app,
+        installation: { id: 'system_' + seat.tokenId }, token: { runnerId: token.runnerId } };
     };
     const claim = who => checkout(who, { issue: 'i', generation: 'g', runner: 'test' });
     const { run } = await claim(await caller((await fetch()).seats[0]));
