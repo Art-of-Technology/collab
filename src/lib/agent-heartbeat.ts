@@ -127,20 +127,24 @@ export async function sweepHeartbeat(now = new Date()) {
   const interval = Math.floor(+now / INTERVAL);
   const workspaces = await prisma.project.findMany({ where: project, distinct: ['workspaceId'], select: { workspaceId: true } });
   const errors: unknown[] = [];
+  let swept = false;
   for (const { workspaceId } of workspaces) {
     await prisma.$transaction(async tx => {
       // A durable claim and its wakes commit together. A failed sweep can retry the same interval.
       const claim = await tx.appAuditLog.createMany({ skipDuplicates: true, data: [{
         id: `heartbeat:${interval}:${workspaceId}`, workspaceId, action: 'agent.heartbeat', createdAt: now,
       }] });
-      if (!claim.count) return;
+      if (!claim.count) return false;
       const seats = await tx.agentSeat.findMany({ where: { workspaceId, retiredAt: null },
         select: { userId: true, projectId: true, role: true } });
       for (const seat of seats) await sweepSeat(tx, workspaceId, seat, now);
-    }, { timeout: 30_000 }).catch(error => errors.push(error));
+      return true;
+    }, { timeout: 30_000 }).then(claimed => {
+      if (claimed) swept = true;
+    }).catch(error => errors.push(error));
   }
   // Home uses waitsOn above. Load the mail path only when due, outside the wake transactions.
-  if (now.getUTCHours() >= 8 && process.env.RESEND_API_KEY?.trim()) {
+  if (swept && now.getUTCHours() >= 8 && process.env.RESEND_API_KEY?.trim()) {
     try {
       const { sendHeartbeatSummaries } = await import('@/lib/agent-heartbeat-summary');
       await sendHeartbeatSummaries(workspaces.map(row => row.workspaceId), now);

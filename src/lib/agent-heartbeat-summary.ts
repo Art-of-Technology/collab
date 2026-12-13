@@ -49,9 +49,7 @@ async function candidates(workspaceIds: string[]) {
   return { people, named };
 }
 
-async function sendSummary(userId: string, workspaceIds: Set<string>, named: Map<string, string>, now: Date, address: string) {
-  const id = `heartbeat-summary:${now.toISOString().slice(0, 10)}:${userId}`;
-  if (await prisma.appAuditLog.findUnique({ where: { id }, select: { id: true } })) return;
+async function sendSummary(id: string, userId: string, workspaceIds: Set<string>, named: Map<string, string>, now: Date, address: string) {
   const rows = new Map<string, NeedsYouItem & { workspaceId: string }>();
   for (const workspaceId of workspaceIds) {
     const home = await loadNeedsYou({ actorId: userId, workspaceId, scope: 'mine', now });
@@ -66,6 +64,7 @@ async function sendSummary(userId: string, workspaceIds: Set<string>, named: Map
   const allowed: string[] = [];
   for (const workspaceId of new Set(Array.from(rows.values(), row => row.workspaceId))) {
     const permission = await checkUserPermission(userId, workspaceId, Permission.VIEW_TASKS);
+    if (permission.reason === 'Internal error') throw new Error('Needs you permission check unavailable');
     if (permission.hasPermission) allowed.push(workspaceId);
   }
   if (!allowed.length) return;
@@ -75,6 +74,7 @@ async function sendSummary(userId: string, workspaceIds: Set<string>, named: Map
       workspace: { OR: [{ owner: person }, { members: { some: { status: true, user: person } } }],
         notificationPreferences: { none: { userId, ...off } } } },
     select: { id: true, issueKey: true, title: true, projectId: true, workspaceId: true, assigneeId: true,
+      assignee: { select: { agentSeat: { select: { id: true, retiredAt: true, workspaceId: true, projectId: true } } } },
       status: true, statusValue: true, projectStatus: { select: { category: true, isFinal: true } },
       workspace: { select: { slug: true, owner: { select: { id: true, email: true } },
         members: { where: { userId, status: true }, select: { user: { select: { email: true } } } } } } },
@@ -83,6 +83,9 @@ async function sendSummary(userId: string, workspaceIds: Set<string>, named: Map
     const row = rows.get(issue.id);
     if (!row || row.workspaceId !== issue.workspaceId || row.issue.project.id !== issue.projectId || isStopIssueDone(issue)) return false;
     if (row.kind === 'due' || row.kind === 'own_issue') return issue.assigneeId === userId;
+    const seat = issue.assignee?.agentSeat;
+    if (!seat || seat.retiredAt || seat.id !== row.seat?.id || seat.workspaceId !== issue.workspaceId
+      || (seat.projectId && seat.projectId !== issue.projectId)) return false;
     const recipients = owners.get(issue.projectId);
     if (recipients?.length) return recipients.includes(userId);
     return (row.kind === 'question' || row.kind === 'review') && row.runId && named.get(row.runId) === userId;
@@ -114,9 +117,15 @@ export async function sendHeartbeatSummaries(workspaceIds: string[], now: Date) 
   const address = process.env.NEXT_PUBLIC_APP_URL || process.env.NEXTAUTH_URL;
   if (!address || !workspaceIds.length) return;
   const { people, named } = await candidates(workspaceIds);
+  if (!people.size) return;
+  const prefix = `heartbeat-summary:${now.toISOString().slice(0, 10)}:`;
+  const claims = await prisma.appAuditLog.findMany({
+    where: { id: { in: Array.from(people.keys(), userId => prefix + userId) } }, select: { id: true },
+  });
+  for (const claim of claims) people.delete(claim.id.slice(prefix.length));
   for (const [userId, ids] of people) {
     try {
-      await sendSummary(userId, ids, named, now, address);
+      await sendSummary(prefix + userId, userId, ids, named, now, address);
     } catch {
       console.error('Needs you summary was not confirmed');
     }

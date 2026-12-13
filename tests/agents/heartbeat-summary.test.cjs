@@ -8,7 +8,7 @@ const at = minutes => new Date(+now + minutes * 60_000);
 const env = { NEXT_PUBLIC_APP_URL: 'https://app.example.test', RESEND_API_KEY: 'fake' };
 const globals = { URL, Date, console, process: { env } };
 const sent = [];
-let db, raw, sweep, afterRead, confirmed;
+let db, raw, sweep, afterRead, confirmed, permissionFailure, claimReads;
 
 before(async () => {
   db = await seatsDatabase();
@@ -25,7 +25,13 @@ before(async () => {
   await raw.rolePermission.create({ data: { workspaceId: 'work', role: 'MEMBER', permission: 'VIEW_TASKS' } });
   await raw.agentSeat.create({ data: { id: 'seat', workspaceId: 'work', projectId: 'work', userId: 'dev', role: 'developer', name: 'Dev' } });
 
-  const prisma = raw.$extends(load('src/lib/issue-visibility.ts').issueVisibilityExtension(Prisma.dmmf.datamodel.models));
+  const prisma = raw.$extends(load('src/lib/issue-visibility.ts').issueVisibilityExtension(Prisma.dmmf.datamodel.models))
+    .$extends({ query: { appAuditLog: {
+      async $allOperations({ operation, args, query }) {
+        if (operation.startsWith('find')) claimReads++;
+        return query(args);
+      },
+    } } });
   const deps = { '@/lib/prisma': { prisma }, zod: require('zod'), '@/lib/agent-tokens': {}, 'server-only': {},
     '@/lib/permissions': load('src/lib/permissions.ts', { './prisma': { prisma } }, { console }),
     '@/lib/product-owners': load('src/lib/product-owners.ts'),
@@ -46,6 +52,10 @@ before(async () => {
     if (afterRead && result.kind === 'ready' && result.items.length) await afterRead(input.actorId);
     return result;
   } };
+  const permissions = deps['@/lib/permissions'];
+  deps['@/lib/permissions'] = { ...permissions, checkUserPermission: (user, workspace, permission) =>
+    workspace === permissionFailure ? { hasPermission: false, reason: 'Internal error' }
+      : permissions.checkUserPermission(user, workspace, permission) };
   Object.assign(summary, load('src/lib/agent-heartbeat-summary.ts', deps, globals));
   sweep = heartbeat.sweepHeartbeat;
 });
@@ -55,6 +65,8 @@ beforeEach(async () => {
   sent.length = 0;
   afterRead = null;
   confirmed = true;
+  permissionFailure = null;
+  claimReads = 0;
   await raw.workspaceMember.updateMany({ data: { status: true } });
   await raw.notificationPreferences.deleteMany();
   await raw.projectProductOwner.deleteMany();
@@ -96,13 +108,11 @@ test('one summary per person per UTC day', async () => {
   await sweep(at(10));
   assert.deepEqual(sent.map(m => m.to).sort(), ['owner@example.test', 'second@example.test']);
   for (const mail of sent) {
-    for (const body of [mail.text, mail.html]) {
-      assert.ok(body.includes('https://app.example.test/work/issues/ASK-1'));
-      assert.ok(body.includes('https://app.example.test/work/issues/QUIET-2'));
-      assert.ok(body.includes('https://app.example.test/work/issues/CAP-4'));
-      assert.equal(body.includes('/work/issues/OWN-5'), mail.to === 'owner@example.test');
-      assert.equal(body.includes('/other/issues/DUE-3'), mail.to === 'owner@example.test');
-    }
+    const paths = ['work/issues/ASK-1', 'work/issues/QUIET-2', 'work/issues/CAP-4'];
+    if (mail.to === 'owner@example.test') paths.push('work/issues/OWN-5', 'other/issues/DUE-3');
+    const expected = paths.map(path => new URL(path, env.NEXT_PUBLIC_APP_URL).href).sort();
+    assert.deepEqual(mail.text.split('\n').filter(line => line.startsWith('https:')).sort(), expected);
+    assert.deepEqual(Array.from(mail.html.matchAll(/href="([^"]+)"/g), match => match[1]).sort(), expected);
     assert.doesNotMatch(mail.html, /<ASK-1>/);
   }
   await raw.projectProductOwner.deleteMany();
@@ -151,6 +161,39 @@ test('do not retry an unconfirmed handoff', async () => {
   await sweep(now);
   await sweep(at(10));
   assert.equal(sent.length, 1);
+});
+
+test('drop a seat ask reassigned during composition', async () => {
+  await stop('ASK-1', 'named');
+  afterRead = async () => raw.issue.update({ where: { id: 'ASK-1' }, data: { assigneeId: 'second' } });
+  await sweep(now);
+  assert.equal(sent.length, 0);
+});
+
+test('defer the full summary on a transient permission error', async () => {
+  await issue('ONE-1', 'owner');
+  await issue('TWO-2', 'owner', 'other');
+  permissionFailure = 'other';
+  await sweep(now);
+  assert.equal(sent.length, 0);
+  permissionFailure = null;
+  await sweep(at(10));
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /work\/issues\/ONE-1/);
+  assert.match(sent[0].text, /other\/issues\/TWO-2/);
+});
+
+test('batch existing claims and still deliver to new recipients', async () => {
+  await issue('ONE-1', 'owner');
+  await issue('TWO-2', 'second');
+  await sweep(now);
+  assert.equal(sent.length, 2);
+  await issue('THREE-3', 'named');
+  claimReads = 0;
+  await sweep(at(10));
+  assert.equal(sent.length, 3);
+  assert.equal(sent[2].to, 'named@example.test');
+  assert.equal(claimReads, 1);
 });
 
 test('recheck workspace permission after loading Home', async () => {
