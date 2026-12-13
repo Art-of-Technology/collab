@@ -8,6 +8,7 @@ const at = minutes => new Date(+now + minutes * 60_000);
 const env = { NEXT_PUBLIC_APP_URL: 'https://app.example.test', RESEND_API_KEY: 'fake' };
 const globals = { URL, Date, console, process: { env } };
 const sent = [];
+const homeReads = [];
 let db, raw, sweep, afterRead, confirmed, permissionFailure, claimReads;
 
 before(async () => {
@@ -48,6 +49,7 @@ before(async () => {
   const heartbeat = load('src/lib/agent-heartbeat.ts', { ...deps, '@/lib/agent-heartbeat-summary': summary }, globals);
   const home = load('src/lib/dashboard/needs-you.ts', { ...deps, '@/lib/agent-heartbeat': heartbeat }, globals);
   deps['@/lib/dashboard/needs-you'] = { async loadNeedsYou(input) {
+    homeReads.push([input.actorId, input.workspaceId]);
     const result = await home.loadNeedsYou(input);
     if (afterRead && result.kind === 'ready' && result.items.length) await afterRead(input.actorId);
     return result;
@@ -63,6 +65,7 @@ after(() => db?.stop());
 beforeEach(async () => {
   env.COLLAB_HEARTBEAT = 'enabled';
   sent.length = 0;
+  homeReads.length = 0;
   afterRead = null;
   confirmed = true;
   permissionFailure = null;
@@ -181,6 +184,42 @@ test('empty disabled or opted out', async () => {
   await sweep(at(30));
   assert.deepEqual(sent.map(m => m.to), ['named@example.test']);
 });
+
+test('skip Home for opted-out people and workspaces until preferences change', async () => {
+  await issue('ONE-1', 'owner');
+  await issue('TWO-2', 'second');
+  await raw.notificationPreferences.createMany({ data: [
+    { userId: 'owner', workspaceId: null, emailNotificationsEnabled: false },
+    { userId: 'second', workspaceId: 'work', emailNotificationsEnabled: false },
+  ] });
+  await sweep(now);
+  await sweep(at(10));
+  assert.deepEqual(homeReads, []);
+  assert.equal(sent.length, 0);
+  await raw.notificationPreferences.deleteMany();
+  await sweep(at(20));
+  assert.deepEqual(sent.map(m => m.to).sort(), ['owner@example.test', 'second@example.test']);
+});
+
+for (const kind of ['ask', 'stalled']) {
+  test(`drop a superseded ${kind} row without consuming the daily claim`, async () => {
+    if (kind === 'stalled') {
+      await raw.projectProductOwner.create({ data: { projectId: 'work', userId: 'owner', addedById: 'owner' } });
+    }
+    await stop('WAIT-1', kind === 'ask' ? 'named' : null);
+    let restarted = false;
+    afterRead = async () => {
+      afterRead = null;
+      await raw.agentRun.create({ data: { workspaceId: 'work', userId: 'dev', seatId: 'seat', issueId: 'WAIT-1',
+        runner: 'test', generation: 'g2', state: 'running', startedAt: at(-1), reason: 'stalled' } });
+      restarted = true;
+    };
+    await sweep(now);
+    assert.equal(restarted, true);
+    assert.equal(sent.length, 0);
+    assert.equal(await raw.appAuditLog.count({ where: { action: 'agent.heartbeat.summary' } }), 0);
+  });
+}
 
 test('recheck access', async () => {
   await issue('VISIBLE-1', 'owner');
