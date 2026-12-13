@@ -774,7 +774,7 @@ test('more than 20 authorized asks survive sorting and filtering exactly once, w
     const result = await read({ kind });
     assert.deepEqual(result.counts, { question: 23, review: 1, failed: 0, due: 0 });
     assert.equal(result.items.length, 20);
-    const next = await read({ kind, offset: 20, after: result.items.at(-1).id });
+    const next = await read({ kind, offset: 20, prefixHash: result.prefixHash });
     assert.deepEqual(next.counts, result.counts);
     assert.deepEqual([...result.items, ...next.items].map(row => row.issue.id), [...ids, 'restricted-reply', ...(kind ? [] : ['review'])]);
     assert.doesNotMatch(JSON.stringify([result, next]), /private-ask|Private question|REL-53/);
@@ -790,5 +790,16 @@ test('more than 20 authorized asks survive sorting and filtering exactly once, w
 
   const first = await read();
   await raw.issue.update({ where: { id: ids[0] }, data: { statusId: 'foreign-status' } });
-  assert.deepEqual((await read({ offset: 20, after: first.items.at(-1).id })).items, []);
+  assert.deepEqual((await read({ offset: 20, prefixHash: first.prefixHash })).items, []);
+
+  await waiting('replacement', { days: -26 });
+  await seatComment('replacement', 'Reply `yes`.', { createdAt: date(-26) });
+  const fresh = await read();
+  assert.deepEqual(fresh.counts, first.counts);
+  assert.equal(fresh.items.at(-1).id, first.items.at(-1).id);
+  assert.notEqual(fresh.prefixHash, first.prefixHash);
+  assert.deepEqual((await read({ offset: 20, prefixHash: first.prefixHash })).items, []);
+  const last = await read({ offset: 20, prefixHash: fresh.prefixHash });
+  assert.deepEqual([...fresh.items, ...last.items].map(row => row.issue.id),
+    ['replacement', ...ids.slice(1), 'restricted-reply', 'review']);
 });

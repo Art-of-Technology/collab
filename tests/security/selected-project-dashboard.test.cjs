@@ -215,14 +215,16 @@ test('Show more keeps the validated workspace and filters and rechecks the Home 
   const f = fixture();
   const node = await f.renderSearch({ scope: 'mine', kind: 'question' });
   const more = node.props.loadMoreAction;
-  await more(20, 'question:later');
+  const prefixHash = 'a'.repeat(64);
+  await more(20, prefixHash);
   assert.deepEqual(JSON.parse(JSON.stringify(f.state.overviewReads.at(-1))), ['needs-you', {
-    actorId: 'actor', workspaceId: 'ws', scope: 'mine', kind: 'question', offset: 20, after: 'question:later',
+    actorId: 'actor', workspaceId: 'ws', scope: 'mine', kind: 'question', offset: 20, prefixHash,
   }]);
   const reads = f.state.overviewReads.length;
-  for (const offset of [-1, '20', 1.5, Infinity]) assert.equal((await more(offset, 'question:later')).kind, 'denied');
+  for (const offset of [-1, '20', 1.5, Infinity]) assert.equal((await more(offset, prefixHash)).kind, 'denied');
+  assert.equal((await more(20, 'invalid')).kind, 'denied');
   f.state.actorId = 'other';
-  assert.equal((await more(20, 'question:later')).kind, 'denied');
+  assert.equal((await more(20, prefixHash)).kind, 'denied');
   assert.equal(f.state.overviewReads.length, reads);
 });
 test('invalid dashboard filters are denied before workspace data reads', async () => {

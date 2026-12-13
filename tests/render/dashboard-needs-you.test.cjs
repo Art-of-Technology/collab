@@ -104,10 +104,10 @@ async function interact(items, exercise, respond = async () => Response.json({ a
     const selected = kind ? rows.filter(row => row.kind === kind) : rows;
     root.render(React.createElement(panel.default, {
       workspaceSlug: 'work', now, kind, kindHrefs: { all: '/work/dashboard' },
-      data: { kind: 'ready', counts, items: selected.slice(0, 20) },
-      loadMoreAction: loadMore ?? (async (offset, after) => {
-        pages.push([offset, after]);
-        return { kind: 'ready', counts, items: selected.slice(offset, offset + 20) };
+      data: { kind: 'ready', counts, prefixHash: 'prefix-20', items: selected.slice(0, 20) },
+      loadMoreAction: loadMore ?? (async (offset, prefixHash) => {
+        pages.push([offset, prefixHash]);
+        return { kind: 'ready', counts, prefixHash: `prefix-${offset + 20}`, items: selected.slice(offset, offset + 20) };
       }),
     }));
   };
@@ -460,7 +460,7 @@ test('Show more reaches the newest ask in All and From seats with exact progress
           assert.ok(more);
           more.focus();
           await React.act(async () => more.click());
-          assert.deepEqual(pages.at(-1), [count, expected[count - 1].id]);
+          assert.deepEqual(pages.at(-1), [count, `prefix-${count}`]);
           assert.ok(row(count).contains(document.activeElement));
         }
       }
@@ -470,7 +470,8 @@ test('Show more reaches the newest ask in All and From seats with exact progress
 
 test('Show more allows retry and refreshes a shifted list without appending stale rows', async () => {
   const items = Array.from({ length: 21 }, (_, i) => makeItem('question', `ask-${i}`));
-  await interact(items, async ({ container, render, refreshes }) => {
+  await interact(items, async ({ container, render, refreshes, refreshWith }) => {
+    refreshWith([makeItem('question', 'replacement'), ...items.slice(1)]);
     let attempts = 0;
     await React.act(async () => render(items, undefined, async () => {
       if (!attempts++) throw Error('offline');
@@ -484,5 +485,9 @@ test('Show more allows retry and refreshes a shifted list without appending stal
     await React.act(async () => more.click());
     assert.equal(refreshes(), 1);
     assert.equal(container.querySelectorAll('ul > li').length, 20);
+    await React.act(async () => more.click());
+    assert.match(container.textContent, /Showing 21 of 21/);
+    assert.match(container.textContent, /replacement/);
+    assert.doesNotMatch(container.textContent, /ask-0/);
   });
 });
