@@ -2,15 +2,16 @@
 
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
-import type { NeedsYouItem, NeedsYouKind, NeedsYouOverview } from '@/types/workspace-dashboard';
+import type { NeedsYouFilter, NeedsYouItem, NeedsYouKind, NeedsYouOverview } from '@/types/workspace-dashboard';
 
 const chips = [
-  ['all', 'All'], ['question', 'From seats'], ['review', 'Reviews'], ['failed', 'Failed runs'], ['due', 'Due'],
+  ['all', 'All'], ['question', 'From seats'], ['review', 'Reviews'], ['failed', 'Failed runs'], ['due', 'My issues'],
 ] as const;
 const labels = {
   question: { text: 'Question', color: 'text-blue-300' },
   waiting: { text: 'Waiting on you', color: 'text-collab-400' },
   failed: { text: 'Failed run', color: 'text-red-300' },
+  own_issue: { text: 'Assigned to you', color: 'text-blue-300' },
   due: { text: 'Due', color: 'text-amber-300' },
 };
 const focus = 'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400';
@@ -75,14 +76,14 @@ function NeedsYouRow({ item, workspaceSlug, reference, open, onToggle, onComplet
   onToggle: () => void;
   onComplete: (message: string) => void;
 }) {
-  const { issue, seat, pullRequestUrl } = item;
+  const { issue, seat, pullRequestUrl, kind } = item;
   const issueHref = `/${encodeURIComponent(workspaceSlug)}/issues/${encodeURIComponent(issue.issueKey || issue.id)}`;
   const issueApi = `/api/issues/${encodeURIComponent(issue.id)}`;
   const review = item.kind === 'review' && pullRequestUrl;
-  const seatRow = item.kind === 'question' || item.kind === 'review';
-  const label = seatRow ? (item.ask === 'none' ? labels.waiting : labels.question) : item.kind === 'failed' ? labels.failed : labels.due;
+  const seatRow = kind === 'question' || kind === 'review';
+  const label = seatRow ? (item.ask === 'none' ? labels.waiting : labels.question) : labels[kind];
   const replyHref = item.replyOn ? `/${encodeURIComponent(workspaceSlug)}/issues/${encodeURIComponent(item.replyOn.id)}` : null;
-  const timestamp = new Date(item.since);
+  const timestamp = new Date(item.dueDate ?? item.since);
   const utc = Number.isNaN(timestamp.getTime()) ? null : timestamp.toISOString();
 
   const actionId = useId();
@@ -151,9 +152,16 @@ function NeedsYouRow({ item, workspaceSlug, reference, open, onToggle, onComplet
       <p className="mt-1 break-words text-xs text-collab-400">
         {issue.issueKey && <>{issue.issueKey} · </>}{issue.project.name}{seat && <> · from {seat.name}</>}
         {' · '}{utc
-          ? <time dateTime={utc} title={utc}>{rowAge(timestamp.getTime(), reference, item.kind === 'due')}</time>
+          ? <time dateTime={utc} title={utc}>{rowAge(timestamp.getTime(), reference, item.kind === 'due' || !!item.dueDate)}</time>
           : <span>Not recorded</span>}
       </p>
+      {item.waiters?.length ? <div className="mt-1 flex flex-wrap gap-x-2 text-xs text-collab-400">
+        Waiting on this
+        {item.waiters.map(waiter => <a key={waiter.id} className={`break-words text-blue-300 hover:underline ${focus}`}
+          href={`/${encodeURIComponent(workspaceSlug)}/issues/${encodeURIComponent(waiter.issueKey || waiter.id)}`}>
+          {waiter.issueKey && <>{waiter.issueKey} · </>}{waiter.title}
+        </a>)}
+      </div> : null}
     </div>
     <div className="col-start-2 flex flex-wrap gap-2 sm:col-start-auto sm:justify-end">
       {actionable
@@ -218,7 +226,7 @@ function NeedsYouRow({ item, workspaceSlug, reference, open, onToggle, onComplet
 export default function NeedsYouPanel({ data, kind, kindHrefs, workspaceSlug, now }: {
   data: NeedsYouOverview;
   kind?: NeedsYouKind;
-  kindHrefs: Record<NeedsYouKind | 'all', string>;
+  kindHrefs: Record<NeedsYouFilter | 'all', string>;
   workspaceSlug: string;
   now: string;
 }) {
@@ -226,8 +234,8 @@ export default function NeedsYouPanel({ data, kind, kindHrefs, workspaceSlug, no
   const [openRow, setOpenRow] = useState<string | null>(null);
   const [status, setStatus] = useState('');
   const total = data.kind === 'ready' ? Object.values(data.counts).reduce((sum, count) => sum + count, 0) : null;
-  const selected = kind ?? 'all';
-  const visibleTotal = data.kind === 'ready' && kind ? data.counts[kind] : total;
+  const selected = kind === 'own_issue' ? 'due' : kind ?? 'all';
+  const visibleTotal = data.kind === 'ready' && selected !== 'all' ? data.counts[selected] : total;
   const reference = Date.parse(now);
 
   return <section id="needs-you" aria-labelledby="needs-you-title" className="min-w-0 overflow-hidden rounded-xl border border-collab-600 bg-collab-800">
