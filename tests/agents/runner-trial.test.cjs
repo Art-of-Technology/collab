@@ -95,18 +95,41 @@ test('one seat for a company trial', async t => {
   });
 
   await t.test('first use and renewal never widen the runner', async () => {
-    const used = new Date();
-    await prisma.issue.create({ data: { id: 'i', title: 'only', workspaceId: 'w', projectId: 'w', issueKey: 'P-1' } });
-    const data = { workspaceId: 'w', seatId: chosen.id, issueId: 'i', userId: chosen.userId, runner: 'test', generation: 'g', runnerId: runner.id };
-    const run = await prisma.agentRun.create({ data });
-    await prisma.agentRunner.update({ where: { id: runner.id }, data: { trialUsedAt: used } });
+    const { checkout, actOnRun } = load('src/lib/agent-runs.ts', {
+      zod, '@/lib/agent-seats': seats, '@/lib/agent-tokens': tokens, '@/lib/prisma': database,
+      '@/lib/forge/legacy-write-guard': { assertLegacyIssueWriteAllowed: async () => {} },
+      '@/lib/permissions': load('src/lib/permissions.ts', { './prisma': database }, { console }),
+      '@/lib/notification-issue-events': { tellIssueEvent: () => {} }, '@/lib/issue-comment-acks': { recordCommentAcks: async () => {} },
+    }, globals);
+    await prisma.projectStatus.createMany({ data: ['to_do', 'in_progress', 'done'].map((name, order) => ({
+      id: name, name, displayName: name, projectId: 'w', order, isFinal: name === 'done',
+    })) });
+    await prisma.issue.create({ data: { id: 'i', title: 'only', workspaceId: 'w', projectId: 'w', issueKey: 'P-1',
+      statusId: 'to_do', assigneeId: chosen.userId } });
+    // Use the identity returned by seat delivery, including after renewal.
+    const caller = async seat => {
+      const token = await prisma.appToken.findUniqueOrThrow({ where: { id: seat.tokenId },
+        select: { userId: true, runnerId: true, app: { select: { slug: true } } } });
+      assert.equal(token.runnerId, runner.id);
+      assert.equal(token.userId, chosen.userId);
+      return { user: { id: token.userId }, workspace: { id: 'w' }, app: token.app, token: { runnerId: token.runnerId } };
+    };
+    const claim = who => checkout(who, { issue: 'i', generation: 'g', runner: 'test' });
+    const { run } = await claim(await caller((await fetch()).seats[0]));
+    const used = (await row('owner')).trial.usedAt;
+    assert.ok(used);
     await runners.renewRunnerTokens(admin());
     const live = await fetch();
     assert.equal(live.seats[0].id, chosen.id);
     assert.equal(live.runner.trial.usedAt.getTime(), used.getTime());
     assert.equal((await row('owner')).seats, 0);
-    await prisma.agentRun.update({ where: { id: run.id }, data: { state: 'finished', endedAt: new Date() } });
-    const sibling = await prisma.agentRun.create({ data: { ...data, runnerId: null, state: 'finished', endedAt: new Date() } });
+    const renewed = await caller(live.seats[0]);
+    await actOnRun(renewed, run.id, { event: 'renew', generation: 'g' });
+    await assert.rejects(claim(renewed), { code: 'runner_trial_used' });
+    await actOnRun(renewed, run.id, { event: 'finish', generation: 'g', outcome: 'done',
+      note: ['Done', 'Decisions', 'Evidence', 'Next'].map(h => '## ' + h + '\nVerified').join('\n') });
+    const sibling = await prisma.agentRun.create({ data: { workspaceId: 'w', seatId: chosen.id, issueId: 'i', userId: chosen.userId,
+      runner: 'test', generation: 'g', runnerId: null, state: 'finished', endedAt: new Date() } });
     const ended = await fetch([live.seats[0].tokenId], {
       rooms: [room(chosen), room(next)], ended: [run, sibling].map(r => ({ run: r.id, program: 'test' })),
     });
