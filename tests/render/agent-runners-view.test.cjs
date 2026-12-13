@@ -81,3 +81,56 @@ test('the owner connects a runner for someone else, a refusal is shown as it was
     assert.match(document.body.textContent, /No runner is connected yet/);
   } finally { await React.act(async () => root.unmount()); }
 });
+
+const pool = { id: 'r2', name: 'stech-pool-1', state: 'working', seats: 6, lastSeenAt: '2026-12-12T11:00:00Z' };
+const companySection = () => [...document.querySelectorAll('h2')].find(h => h.textContent === 'Company runners')?.closest('section');
+const action = (scope, label) => [...scope.querySelectorAll('button')].find(b => b.textContent === label);
+
+test('Company runners: everyone who opens the tab sees the section; an Admin connects one by its code, and removes or renews it after a confirmation', async () => {
+  const empty = { runners: [mac], company: [], mayManageCompany: true };
+  const connected = { ...empty, company: [pool] };
+  const url = '/api/workspaces/w/agent-runners';
+  const root = await render([], [200, empty]);
+  try {
+    const section = companySection();
+    assert.ok(section);
+    assert.match(section.textContent, /No company runner/);
+    const input = section.querySelector('input');
+    await type(input, 'AAAA-BBBB');
+    answers = [[404, { error: 'No runner is waiting with this code.' }]];
+    await click(action(section, 'Connect'));
+    assert.equal(notices.at(-1).description, 'No runner is waiting with this code.');
+    answers = [[201, { runner: pool, replaced: [] }], [200, connected]];
+    await click(action(section, 'Connect'));
+    assert.deepEqual(calls.slice(-2), [[url, 'POST', { code: 'AAAA-BBBB', kind: 'company' }], [url, 'GET', undefined]]);
+    assert.equal(input.value, '');
+    for (const value of [pool.name, 'working', '6 seats', new Date(pool.lastSeenAt).toLocaleString()]) {
+      assert.ok(section.textContent.includes(value), value);
+    }
+    for (const [label, confirm, path, method, after] of [
+      ['Renew tokens', 'Renew tokens', '/r2/renew', 'POST', connected],
+      ['Remove', 'Remove runner', '/r2', 'DELETE', empty],
+    ]) {
+      const before = calls.length;
+      await click(action(section, label));
+      assert.equal(calls.length, before);
+      const dialog = document.querySelector('[role=dialog]');
+      assert.match(dialog.textContent, /stech-pool-1/);
+      answers = [[200, { revokedTokens: 6 }], [200, after]];
+      await click(action(dialog, confirm));
+      assert.deepEqual(calls.slice(before), [[url + path, method, undefined], [url, 'GET', undefined]]);
+    }
+    assert.doesNotMatch(section.textContent, /stech-pool-1/);
+  } finally { await React.act(async () => root.unmount()); }
+});
+
+test('Company runners: a member sees the list without the connect, remove and renew buttons', async () => {
+  const root = await render([], [200, { runners: [mac], company: [pool], mayManageCompany: false }]);
+  try {
+    const section = companySection();
+    assert.ok(section);
+    assert.match(section.textContent, /stech-pool-1/);
+    assert.equal(section.querySelector('form, input, button'), null);
+    assert.ok(document.querySelector('#runner-code'));
+  } finally { await React.act(async () => root.unmount()); }
+});

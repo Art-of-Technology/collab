@@ -472,3 +472,40 @@ test('a refused save shows which template section is missing', async () => {
     Object.assign(global, savedGlobals);
   }
 });
+
+test("Seats tab: each seat lists every runner that holds its token, with that runner's token state and room, and room stays private where it was withheld", async () => {
+  const rows = ['A', 'B', 'C'].map(id => ({ id, name: 'Seat ' + id, role: 'developer', userId: 'account-' + id,
+    byRunner: true, ownerId: 'ada', owner: { name: 'Ada' }, runs: [], project: null, projectId: null }));
+  const holder = (name, room, tokenState = 'held') => ({ runnerId: name, name, tokenState, kind: name === 'Ada laptop' ? 'person' : 'company',
+    room: { kind: 'room', room, program: 'PrivateProgram', at: new Date() } });
+  const holders = new Map([['A', [holder('Ada laptop', 40), holder('stech-pool-1', 90)]],
+    ['B', [holder('pool-2', 10, 'renewing')]], ['C', [holder('pool-3', 15, 'expired')]]]);
+  const prisma = { workspace: { findFirst: async () => ({ id: 'ws', slug: 'team' }) }, agentSeat: { findMany: async () => rows },
+    project: { findMany: async () => [] }, agentRunner: { findMany: async () => [] } };
+  const { readSeats } = load('src/lib/agents-page.ts', {
+    '@/lib/prisma': { prisma }, '@/lib/post-access': { postWorkspaceAccessWhere: () => ({}) },
+    '@/lib/issue-finder': { issueAccessWhere: () => ({}), issueReadAccessWhere: () => ({}) },
+    '@/lib/agent-runs': { inboxOf: async () => ({ items: [] }) },
+    '@/lib/agent-runners': { fetchedBy: async () => new Map(rows.map(row => [row.userId, { state: holders.get(row.id)[0].tokenState }])),
+      seatRunners: async (db, ids) => { assert.equal(db, prisma); assert.deepEqual([...ids], ['A', 'B', 'C']); return holders; } },
+    '@/lib/agent-seats': { MEMBER_ROLES: [], seatRoom: () => ({ kind: 'no_room', reason: 'no runner is connected' }) },
+    '@/lib/permissions': { Permission: {}, checkUserPermission: async id => ({ hasPermission: id === 'manager' }) },
+    '@/lib/workspace-authority': {},
+  });
+  for (const reader of ['ada', 'manager', 'member']) {
+    const view = await readSeats(reader, 'team');
+    const html = await page({ view }).open();
+    const [a, b, c] = html.match(/<tr\b[^>]*><th scope="row".*?<\/tr>/gs).map(text);
+    assert.match(a, /Seat A .*Ada laptop: held.*stech-pool-1: held/);
+    assert.match(b, /Seat B .*pool-2: renewing/);
+    assert.match(c, /Seat C .*pool-3: expired/);
+    if (reader === 'member') {
+      assert.ok(view.seats.every(seat => seat.room === null && seat.runners.every(runner => runner.room === null)));
+      assert.doesNotMatch(JSON.stringify(view), /PrivateProgram/);
+      assert.doesNotMatch(html, /%|PrivateProgram|percent room/);
+    } else {
+      assert.match(a, /Ada laptop: held.*40%.*stech-pool-1: held.*90%/);
+      assert.doesNotMatch(html, /no runner is connected/);
+    }
+  }
+});
