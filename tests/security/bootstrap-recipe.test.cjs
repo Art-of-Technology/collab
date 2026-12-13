@@ -5,7 +5,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const { createHash } = require('node:crypto');
-const { databaseFromSchema } = require('../agents/seats-db.cjs');
+const { databaseFromSchema, seatsDatabase } = require('../agents/seats-db.cjs');
 const root = path.resolve(__dirname, '../..');
 const schemaSql = 'CREATE TABLE "GeneratedFixture" (id INTEGER);';
 
@@ -110,14 +110,42 @@ test('actual bootstrap CLI emits one guarded schema transaction then ordered nat
   assert.ok(result.calls.slice(2).every(call => call.args[2] === 'resolve' && call.args.at(-2) === '--applied'));
 });
 
-test('fresh bootstrap enforces company runner limits and keeps the trial seat and first use', async t => {
-  const { prisma, stop } = await databaseFromSchema(({ schema, psql }) => {
+function freshRunnerDatabase(t) {
+  return databaseFromSchema(({ schema, psql }) => {
     const result = fixture(t, schema).run();
     assert.equal(result.status, 0, result.stderr);
     const apply = result.calls[1];
     assert.equal(apply.command, 'psql');
     psql(apply.input);
   });
+}
+
+test('empty install matches the migration chain', async t => {
+  const fresh = await freshRunnerDatabase(t);
+  t.after(fresh.stop);
+  const migrated = await seatsDatabase();
+  t.after(migrated.stop);
+  // Compare what PostgreSQL installed, including trigger state and the function it actually calls.
+  const catalog = db => db.prisma.$queryRaw`
+    SELECT 'constraint' AS kind, conname::text AS name, pg_get_constraintdef(oid) AS definition
+      FROM pg_constraint WHERE conrelid = '"AgentRunner"'::regclass
+    UNION ALL
+    SELECT 'trigger', tgname::text, tgenabled::text || ' ' || pg_get_triggerdef(oid)
+      FROM pg_trigger WHERE tgrelid = '"AgentRunner"'::regclass AND NOT tgisinternal
+    UNION ALL
+    SELECT 'function', p.proname::text, pg_get_functiondef(p.oid)
+      FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+      WHERE t.tgrelid = '"AgentRunner"'::regclass AND NOT t.tgisinternal
+    ORDER BY 1, 2, 3`;
+  const expected = await catalog(migrated);
+  for (const [kind, name] of [['constraint', 'AgentRunner_trial_check'], ['trigger', 'guard_runner_trial'], ['function', 'guard_runner_trial']]) {
+    assert.ok(expected.some(row => row.kind === kind && row.name === name), `missing ${kind} ${name} after migration`);
+  }
+  assert.deepEqual(await catalog(fresh), expected);
+});
+
+test('fresh bootstrap enforces company runner limits and keeps the trial seat and first use', async t => {
+  const { prisma, stop } = await freshRunnerDatabase(t);
   t.after(stop);
   await prisma.user.createMany({ data: [{ id: 'owner' }, { id: 'agent' }] });
   await prisma.workspace.createMany({ data: ['w', 'other'].map(id => ({ id, name: id, slug: id, ownerId: 'owner' })) });
