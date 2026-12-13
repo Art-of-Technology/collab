@@ -36,7 +36,7 @@ test('each chip is a link that keeps the scope and shows its exact count', () =>
     workspaceSlug: 'work', scope: 'mine', kind: 'review', q: 'release plans', dormant: true, page: 2, now, updatedAt: now,
     issues: { kind: 'denied' }, repositories: { kind: 'denied' }, agentsNow: null, shipped: null,
     needsYou: { kind: 'ready', counts: { question: 53, review: 24, failed: 0, due: 2 },
-      items: Array.from({ length: 24 }, (_, index) => ({ ...item, id: `review:r${index}`, pullRequestUrl: index ? null : item.pullRequestUrl })), oldestQuestion: null },
+      items: Array.from({ length: 20 }, (_, index) => ({ ...item, id: `review:r${index}`, pullRequestUrl: index ? null : item.pullRequestUrl })), oldestQuestion: null },
   })));
   const section = document.querySelector('#needs-you');
   assert.match(section.querySelector('h2').textContent, /Needs you\s+79/);
@@ -97,12 +97,18 @@ async function interact(items, exercise, respond = async () => Response.json({ a
   const calls = [];
   let refreshes = 0;
   let refreshedItems = items;
-  const render = (rows, kind) => {
+  const pages = [];
+  const render = (rows, kind, loadMore) => {
     const counts = { question: 0, review: 0, failed: 0, due: 0 };
     for (const row of rows) counts[row.kind]++;
+    const selected = kind ? rows.filter(row => row.kind === kind) : rows;
     root.render(React.createElement(panel.default, {
       workspaceSlug: 'work', now, kind, kindHrefs: { all: '/work/dashboard' },
-      data: { kind: 'ready', counts, items: kind ? rows.filter(row => row.kind === kind) : rows },
+      data: { kind: 'ready', counts, items: selected.slice(0, 20) },
+      loadMoreAction: loadMore ?? (async (offset, after) => {
+        pages.push([offset, after]);
+        return { kind: 'ready', counts, items: selected.slice(offset, offset + 20) };
+      }),
     }));
   };
   refresh = () => { refreshes++; render(refreshedItems); };
@@ -122,7 +128,7 @@ async function interact(items, exercise, respond = async () => Response.json({ a
   };
   try {
     await React.act(async () => render(items));
-    await exercise({ container, row, click, type, calls, render, refreshes: () => refreshes, refreshWith: rows => { refreshedItems = rows; } });
+    await exercise({ container, row, click, type, calls, render, pages, refreshes: () => refreshes, refreshWith: rows => { refreshedItems = rows; } });
   } finally {
     await React.act(async () => root.unmount());
     Object.assign(global, previous);
@@ -437,7 +443,7 @@ test('explain each escalation', () => {
 test('Show more reaches the newest ask in All and From seats with exact progress and no duplicates', async () => {
   const asks = Array.from({ length: 41 }, (_, i) => makeItem('question', `ask-${i}`));
   const items = [makeItem('review', 'review'), ...asks];
-  await interact(items, async ({ container, render, row, click }) => {
+  await interact(items, async ({ container, render, row, click, pages }) => {
     for (const kind of [undefined, 'question']) {
       await React.act(async () => render(items, kind));
       const expected = kind ? asks : items;
@@ -454,9 +460,29 @@ test('Show more reaches the newest ask in All and From seats with exact progress
           assert.ok(more);
           more.focus();
           await React.act(async () => more.click());
+          assert.deepEqual(pages.at(-1), [count, expected[count - 1].id]);
           assert.ok(row(count).contains(document.activeElement));
         }
       }
     }
+  });
+});
+
+test('Show more allows retry and refreshes a shifted list without appending stale rows', async () => {
+  const items = Array.from({ length: 21 }, (_, i) => makeItem('question', `ask-${i}`));
+  await interact(items, async ({ container, render, refreshes }) => {
+    let attempts = 0;
+    await React.act(async () => render(items, undefined, async () => {
+      if (!attempts++) throw Error('offline');
+      return { kind: 'ready', counts: { question: 21, review: 0, failed: 0, due: 0 }, items: [] };
+    }));
+    const more = [...container.querySelectorAll('button')].find(button => button.textContent === 'Show more');
+    assert.ok(more);
+    await React.act(async () => more.click());
+    assert.match(container.querySelector('[role="alert"]').textContent, /try again/i);
+    assert.equal(more.disabled, false);
+    await React.act(async () => more.click());
+    assert.equal(refreshes(), 1);
+    assert.equal(container.querySelectorAll('ul > li').length, 20);
   });
 });

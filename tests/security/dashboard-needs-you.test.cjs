@@ -392,9 +392,9 @@ test('filtering keeps exact counts across all kinds', async () => {
   await issue('done', { assigneeId: 'viewer', status: ' Completed ', dueDate: date(1) });
 
   const all = await read();
-  assert.equal(all.items.length, 25);
+  assert.equal(all.items.length, 20);
   assert.deepEqual(all.items.map(item => item.issue.id), [
-    ...Array.from({ length: 21 }, (_, i) => `question-${i}`), 'review', 'state-lost', 'lease-expired', 'soon',
+    ...Array.from({ length: 20 }, (_, i) => `question-${i}`),
   ]);
   assert.deepEqual(all.counts, { question: 21, review: 1, failed: 2, due: 1 });
   assert.deepEqual(all.byProject, { project: 23, dormant: 2 });
@@ -775,9 +775,12 @@ test('more than 20 authorized asks survive sorting and filtering exactly once, w
   for (const kind of [undefined, 'question']) {
     const result = await read({ kind });
     assert.deepEqual(result.counts, { question: 23, review: 1, failed: 0, due: 0 });
-    assert.deepEqual(result.items.map(row => row.issue.id), [...ids, 'restricted-reply', ...(kind ? [] : ['review'])]);
-    assert.doesNotMatch(JSON.stringify(result), /private-ask|Private question|REL-53/);
-    const [linked, newest, restricted] = result.items.slice(20);
+    assert.equal(result.items.length, 20);
+    const next = await read({ kind, offset: 20, after: result.items.at(-1).id });
+    assert.deepEqual(next.counts, result.counts);
+    assert.deepEqual([...result.items, ...next.items].map(row => row.issue.id), [...ids, 'restricted-reply', ...(kind ? [] : ['review'])]);
+    assert.doesNotMatch(JSON.stringify([result, next]), /private-ask|Private question|REL-53/);
+    const [linked, newest, restricted] = next.items;
     assert.equal(linked.ask, 'elsewhere');
     assert.deepEqual(linked.replyOn, { id: 'visible-target', issueKey: 'REL-52' });
     assert.equal(newest.canAct, true);
@@ -786,4 +789,8 @@ test('more than 20 authorized asks survive sorting and filtering exactly once, w
     assert.equal(restricted.replyOn, null);
     assert.deepEqual(restricted.options, []);
   }
+
+  const first = await read();
+  await raw.issue.update({ where: { id: ids[0] }, data: { statusId: 'foreign-status' } });
+  assert.deepEqual((await read({ offset: 20, after: first.items.at(-1).id })).items, []);
 });

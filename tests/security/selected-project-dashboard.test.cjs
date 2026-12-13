@@ -211,6 +211,20 @@ test('Home passes validated filters and a stable actor to its loaders', async ()
     ['shipped', { actorId: 'actor', workspaceId: 'ws' }],
   ]);
 });
+test('Show more keeps the validated workspace and filters and rechecks the Home viewer', async () => {
+  const f = fixture();
+  const node = await f.renderSearch({ scope: 'mine', kind: 'question' });
+  const more = node.props.loadMoreAction;
+  await more(20, 'question:later');
+  assert.deepEqual(JSON.parse(JSON.stringify(f.state.overviewReads.at(-1))), ['needs-you', {
+    actorId: 'actor', workspaceId: 'ws', scope: 'mine', kind: 'question', offset: 20, after: 'question:later',
+  }]);
+  const reads = f.state.overviewReads.length;
+  for (const offset of [-1, '20', 1.5, Infinity]) assert.equal((await more(offset, 'question:later')).kind, 'denied');
+  f.state.actorId = 'other';
+  assert.equal((await more(20, 'question:later')).kind, 'denied');
+  assert.equal(f.state.overviewReads.length, reads);
+});
 test('invalid dashboard filters are denied before workspace data reads', async () => {
   for (const search of [{ scope: ['mine'] }, { scope: 'admin' }, { q: ['secret'] }, { q: 'x'.repeat(101) }, { page: '0' }, { page: '1.5' }, { page: '10000' }, { kind: ['due'] }, { kind: 'all' }, { dormant: ['1'] }, { dormant: '0' }]) {
     const f = fixture(); await assert.rejects(f.renderSearch(search), { message: 'not-found' }); assert.deepEqual(f.state.reads, []);
