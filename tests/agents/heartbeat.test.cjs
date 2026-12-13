@@ -166,3 +166,42 @@ test('completion and cap', async () => {
   await sweepHeartbeat(at(10));
   assert.deepEqual(await wakes(), ['bypass', 'capped']);
 });
+
+test('a role changed before locking cannot wake a lead waiting on a child', async () => {
+  await issue('epic', { type: 'EPIC' });
+  await run('epic', 'assigned', -150);
+  await issue('child', { parentId: 'epic', assigneeId: 'owner' });
+  const prisma = modules['@/lib/prisma'].prisma.$extends({ query: { agentSeat: {
+    async findMany({ args, query }) {
+      const seats = await query(args);
+      await raw.agentSeat.update({ where: { id: 'seat' }, data: { role: 'lead' } });
+      return seats;
+    },
+  } } });
+  const worker = load('src/lib/agent-heartbeat.ts', { ...modules, '@/lib/prisma': { prisma } },
+    { Date, process: { env: { COLLAB_HEARTBEAT: 'enabled' } } });
+  try {
+    await worker.sweepHeartbeat(now);
+    assert.equal((await raw.agentSeat.findUnique({ where: { id: 'seat' } })).role, 'lead');
+    assert.deepEqual(await wakes(), []);
+  } finally {
+    await raw.agentSeat.update({ where: { id: 'seat' }, data: { role: 'developer' } });
+  }
+});
+
+test('one insert for a backlog of quiet issues on a seat', async () => {
+  await raw.issue.createMany({ data: Array.from({ length: 100 }, (_, i) => ({
+    id: 'quiet-' + i, title: 'Quiet', workspaceId: 'w', projectId: 'p', assigneeId: 'dev', createdAt: at(-90), updatedAt: at(-90),
+  })) });
+  // Count statements at PostgreSQL, independently of which Prisma API performed the insert.
+  db.psql(`CREATE TABLE wake_writes (stamp timestamp DEFAULT now());
+    CREATE FUNCTION count_writes() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN INSERT INTO wake_writes DEFAULT VALUES; RETURN NULL; END $$;
+    CREATE TRIGGER count_writes AFTER INSERT ON "AgentWake" FOR EACH STATEMENT EXECUTE FUNCTION count_writes();`);
+  const { sweepHeartbeat } = heartbeat();
+  await sweepHeartbeat(now);
+  await sweepHeartbeat(at(1));
+  assert.equal(await raw.agentWake.count(), 100);
+  const [writes] = await raw.$queryRaw`SELECT count(*)::int AS total FROM wake_writes`;
+  assert.equal(writes.total, 1);
+});

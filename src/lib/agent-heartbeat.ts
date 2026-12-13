@@ -43,7 +43,8 @@ async function sweepSeat(tx: Prisma.TransactionClient, workspaceId: string,
 
   // As at checkout, lock the seat before the issue. Busy work can wait for the next tick.
   const held = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "AgentSeat" WHERE "workspaceId" = ${workspaceId}
-    AND "userId" = ${userId} AND "retiredAt" IS NULL AND "projectId" IS NOT DISTINCT FROM ${projectId} FOR SHARE SKIP LOCKED`;
+    AND "userId" = ${userId} AND "retiredAt" IS NULL AND "projectId" IS NOT DISTINCT FROM ${projectId}
+    AND "role" = ${seat.role} FOR SHARE SKIP LOCKED`;
   if (!held.length) return;
   const locked = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "Issue" WHERE "workspaceId" = ${workspaceId}
     AND id = ANY(${candidates.map(row => row.id)}::text[]) ORDER BY id FOR UPDATE SKIP LOCKED`;
@@ -82,6 +83,7 @@ async function sweepSeat(tx: Prisma.TransactionClient, workspaceId: string,
     startedAt: { gt: new Date(+now - 24 * HOUR), lte: now }, reason: { notIn: ['assigned', 'reply', 'resume'] } } });
   const capped = new Set(starts.filter(row => row._count >= 3).map(row => row.issueId));
 
+  const pending: string[] = [];
   for (const issue of issues) {
     if (isStopIssueDone(issue) || capped.has(issue.id)) continue;
     const assigned = lastAssigned(issue);
@@ -106,8 +108,17 @@ async function sweepSeat(tx: Prisma.TransactionClient, workspaceId: string,
       heldChild: issue.children.some(child => child.projectId === issue.projectId && !isStopIssueDone(child)),
     });
     if (wait.kind !== 'nobody' || (reason && reason !== 'assigned')) continue;
-    await tx.agentWake.create({ data: { workspaceId, issueId: issue.id, userId, reason: 'stalled', createdAt: now } });
+    pending.push(issue.id);
   }
+
+  // The visibility extension rejects createMany for issue links. Insert from the already locked,
+  // access-checked issues in one statement, enforcing the live parent and assignment again here.
+  if (pending.length) await tx.$executeRaw`
+    INSERT INTO "AgentWake" ("id", "workspaceId", "issueId", "userId", "reason", "createdAt")
+    SELECT gen_random_uuid()::text, "workspaceId", "id", "assigneeId", 'stalled', ${now}
+    FROM "Issue" WHERE "id" = ANY(${pending}::text[]) AND "deletedAt" IS NULL
+      AND "workspaceId" = ${workspaceId} AND "assigneeId" = ${userId}
+      AND (${projectId}::text IS NULL OR "projectId" = ${projectId})`;
 }
 
 export async function sweepHeartbeat(now = new Date()) {
