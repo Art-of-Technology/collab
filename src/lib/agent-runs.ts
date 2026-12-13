@@ -430,13 +430,14 @@ const trialScope = () => new HandoffError('runner_trial_scope', 'This trial allo
 
 // Runner reports take the runner before the seat. Lock only a scoped runner, in that same order.
 // Admission fixes the scope for life, so an ordinary runner cannot become a trial between reads.
-async function lockRunnerTrial(tx: Prisma.TransactionClient, context: Caller) {
+async function lockRunnerTrial(tx: Prisma.TransactionClient, context: Caller, projectId: string) {
   const runnerId = context.token?.runnerId;
   if (!runnerId) return;
   const trial = await tx.agentRunner.findUnique({ where: { id: runnerId }, select: { id: true, workspaceId: true, trialSeatId: true } });
   if (!trial?.trialSeatId) return;
   if (trial.workspaceId !== context.workspace.id) throw trialScope();
   await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${context.user.id} FOR KEY SHARE`;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext(${`agent-seat:${projectId}`}))`;
   const [state] = await tx.$queryRaw<{ trialUsedAt: Date | null; removedAt: Date | null }[]>`
     SELECT "trialUsedAt", "removedAt" FROM "AgentRunner" WHERE "id" = ${runnerId} FOR UPDATE`;
   if (!state || state.removedAt) throw trialScope();
@@ -454,7 +455,7 @@ async function lockRunnerTrial(tx: Prisma.TransactionClient, context: Caller) {
 export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 'token'>, input: z.infer<typeof checkoutSchema>) {
   const me = context.user.id;
   await markLost(context.workspace.id);
-  const found = await prisma.issue.findFirst({ where: { workspaceId: context.workspace.id, OR: [{ id: input.issue }, { issueKey: input.issue }] }, select: { id: true } });
+  const found = await prisma.issue.findFirst({ where: { workspaceId: context.workspace.id, OR: [{ id: input.issue }, { issueKey: input.issue }] }, select: { id: true, projectId: true } });
   if (!found) throw new HandoffError('not_found', 'Issue not found', 404);
   // As on every other issue write: a Forge-connected project's issues change through its Forge board.
   await forgeGuard(found.id);
@@ -466,7 +467,7 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
     const started = await prisma.$transaction(async tx => {
       seatStarted = false;
       moved = null;
-      const trial = await lockRunnerTrial(tx, context);
+      const trial = await lockRunnerTrial(tx, context, found.projectId);
       let trialExpiresAt: Date | undefined;
       // The seat's row, then the issue: the order retiring a seat takes them in. Held to the end, so a seat is not
       // retired and an issue is not reassigned between these checks and the run.
@@ -478,6 +479,7 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
       const issue = await tx.issue.findFirst({ where: { id: found.id, workspaceId: context.workspace.id },
         select: { id: true, projectId: true, assigneeId: true, statusId: true, firstStartedAt: true, projectStatus: { select: { name: true, ...statusSelect.select } } } });
       if (!issue) throw new HandoffError('not_found', 'Issue not found', 404);
+      if (trial && issue.projectId !== found.projectId) throw trialScope();
       await seatWriteGuard(tx, context, issue.projectId);
       if (issue.assigneeId !== me) throw new HandoffError('not_assigned', 'Only the assignee of an issue starts a run on it', 403);
       const seat = await seatFor(tx, context);
