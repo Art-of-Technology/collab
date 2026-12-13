@@ -1,3 +1,4 @@
+const assert = require('node:assert/strict');
 const { Prisma } = require('@prisma/client');
 const { seatsDatabase } = require('../agents/seats-db.cjs');
 const { load } = require('../security/helpers.cjs');
@@ -115,7 +116,7 @@ function services(raw) {
     }, { process: { env: timeout ? { QDRANT_URL: 'mock', EMBEDDING_API_URL: 'mock' } : {} } });
     return load('src/lib/agent-search.ts', {
       ...deps, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'),
-      '@/lib/html-sanitizer': { stripHtmlToPlainText: text => text.replace(/<[^>]*>/g, '') },
+      '@/lib/html-sanitizer': load('src/lib/html-sanitizer.ts'),
       './agent-search-query': query, './agent-search-lexical': lexical, './agent-search-vectors': vectors,
     }, { Buffer });
   };
@@ -163,4 +164,36 @@ async function measure(width, phase, reset, request) {
   };
 }
 
-module.exports = { seed, recordCounts, queryCases, expectedIds, accessMatrix, concurrency, p95Ms, workload, services, measure, controlAfter, related };
+async function checkedSearch(search, request, provider) {
+  const page = await search(request, provider);
+  // No vectors are configured in this workload. A resolved semantic page is unexpected.
+  assert.notEqual(request.mode, 'semantic');
+  assert.equal(page.requestedMode, request.mode);
+  if (request.mode === 'fuzzy') {
+    assert.deepEqual(Array.from(page.results, row => row.id), expectedIds.typo);
+  } else {
+    assert.equal(page.results[0]?.id, expectedIds.phrase[0]);
+  }
+  if (request.mode === 'hybrid') {
+    assert.equal(page.mode, 'keyword');
+    const fallback = page.metadata.fallback;
+    assert.equal(fallback?.from, 'hybrid');
+    assert.equal(fallback.to, 'keyword');
+    assert.equal(fallback.reason, provider === 'timeout' ? 'provider_unavailable' : 'not_configured');
+  } else {
+    assert.equal(page.mode, request.mode);
+  }
+  return page;
+}
+
+async function measureWarm(request) {
+  let warmupFailed = false;
+  try {
+    await request();
+  } catch {
+    warmupFailed = true;
+  }
+  return { warmupFailed, ...await measure(1, 'warm', null, request) };
+}
+
+module.exports = { checkedSearch, measureWarm, seed, recordCounts, queryCases, expectedIds, accessMatrix, concurrency, p95Ms, workload, services, measure, controlAfter, related };

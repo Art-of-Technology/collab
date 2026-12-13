@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { seed, recordCounts, expectedIds, queryCases, accessMatrix, services, measure, workload, concurrency, p95Ms, controlAfter, related } = require('./workspace-fixture.cjs');
+const { seed, recordCounts, expectedIds, queryCases, accessMatrix, services, measure, workload, concurrency, p95Ms, controlAfter, related, checkedSearch, measureWarm } = require('./workspace-fixture.cjs');
 
 test('Given 60000 synthetic readable records plus hidden controls across three projects, when seeded twice, then counts, expected IDs and ranks reproduce', async () => {
   assert.equal(Object.values(recordCounts).reduce((a, b) => a + b), 60000);
@@ -98,7 +98,10 @@ test('Given a simulated timeout and the CLB-500 phrase, when recording results, 
   try {
     const { search } = services(db.prisma);
     const request = { ...workload.find(r => r.mode === 'hybrid'), after: controlAfter };
-    const page = await search(request, 'timeout');
+    for (const probe of workload.filter(w => w.mode !== 'semantic')) {
+      await checkedSearch(search, { ...probe, after: controlAfter });
+    }
+    const page = await checkedSearch(search, request, 'timeout');
     assert.equal(page.mode, 'keyword');
     assert.equal(page.metadata.fallback.reason, 'provider_unavailable');
     assert.equal(page.results[0].id, 'i1');
@@ -109,23 +112,49 @@ test('Given a simulated timeout and the CLB-500 phrase, when recording results, 
   } finally { await db.stop(); }
 });
 
+test('fast empty, misranked and unlabelled pages cannot pass the workspace target', async () => {
+  for (const [mode, ids] of [['keyword', []], ['exact', ['wrong']], ['fuzzy', [...expectedIds.typo].reverse()], ['hybrid', ['i1']]]) {
+    const request = workload.find(w => w.mode === mode);
+    const search = async () => ({ requestedMode: mode, mode: mode === 'hybrid' ? 'keyword' : mode,
+      results: ids.map(id => ({ id })), metadata: {} });
+    const stats = await measure(1, 'warm', null, () => checkedSearch(search, request));
+    assert.equal(stats.errors, 100, mode);
+    assert.equal(stats.p95Ms, null);
+    assert.equal(stats.meetsTarget, false);
+  }
+});
+
+test('failed warm-up leaves both the timed samples and later measurements intact', async () => {
+  let calls = 0;
+  const first = await measureWarm(async () => {
+    if (++calls === 1) throw new Error('warm-up failed');
+  });
+  const second = await measureWarm(async () => { calls++; });
+  assert.equal(first.warmupFailed, true);
+  assert.equal(second.warmupFailed, false);
+  assert.equal(calls, 202);
+  for (const stats of [first, second]) {
+    assert.equal(stats.samples, 100);
+    assert.equal(stats.errors, 0);
+  }
+});
+
 // Opt in to the full local timing run. CI exercises the protocol without thousands of large scans.
 if (process.env.WORKSPACE_BENCHMARK === '1') test('record local workspace baseline', async () => {
   const db = await seed();
   try {
     const { search, web, run } = services(db.prisma);
     const reset = () => db.prisma.$disconnect();
-    for (const [mode, request] of Object.entries({ web, run, providerTimeout: () => search({
+    for (const [mode, request] of Object.entries({ web, run, providerTimeout: () => checkedSearch(search, {
       ...workload.find(w => w.mode === 'hybrid'), after: controlAfter,
     }, 'timeout') })) {
-      await request();
-      console.log(JSON.stringify({ mode, width: 1, phase: 'warm', ...await measure(1, 'warm', reset, request) }));
+      console.log(JSON.stringify({ mode, width: 1, phase: 'warm', ...await measureWarm(request) }));
     }
     for (const scope of ['control', 'workspace']) {
       for (const request of workload) {
         const page = scope === 'control' ? { ...request, after: controlAfter } : request;
         for (const width of concurrency) for (const phase of ['cold', 'warm']) {
-          const stats = await measure(width, phase, reset, () => search(page));
+          const stats = await measure(width, phase, reset, () => checkedSearch(search, page));
           console.log(JSON.stringify({ scope, mode: request.mode, width, phase, ...stats }));
         }
       }

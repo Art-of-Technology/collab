@@ -247,10 +247,12 @@ cluster created by `seed()` in `tests/search/workspace-fixture.cjs`. Always call
   Warm immediately reuses the pool. PostgreSQL and OS caches stay intact.
   Time query validation through service completion with performance.now(),
   including authorization predicates, retrieval, hydration and budget checks.
-  Session identity and HTML cleanup are local fixtures. Exclude HTTP, CLI,
+  Session identity is a local fixture. Exclude HTTP, CLI,
   browser rendering and module load.
 - Report nearest-rank p50 and p95 separately for successes and failures,
-  counting every thrown error including 422 and request timeouts. A provider
+  counting every thrown error including 422 and request timeouts. Count wrong
+  leading IDs, wrong fuzzy order and missing or incorrect hybrid fallback as
+  failures. Report separate warm-up failures without dropping timed calls. A provider
   timeout that yields a valid labelled fallback is a successful page. Semantic
   unavailable is a diagnostic. For each supported whole-workspace lexical
   and fallback cell require 100 successes and **p95 < 1,000 ms** (`p95Ms`),
@@ -261,11 +263,15 @@ cluster created by `seed()` in `tests/search/workspace-fixture.cjs`. Always call
 
 ### Baseline before tuning
 
-Measured 13 December 2026 on application revision `ffd7924a`, Linux x86-64
+Measured 13 December 2026 with fixture revision `213e6d18` on application revision `ffd7924a`, Linux x86-64
 KVM, Xeon Platinum 8280L at 2.70 GHz (16 visible CPUs, quota 12, 24 GiB
 memory limit), Node 22.24.0, Prisma 6.19.3, PostgreSQL 17.12. The helper
 creates the current schema, disables fsync and runs ANALYZE after seeding.
 Synthetic repetition and local sockets limit comparisons with deployed latency.
+These observations predate the per-call result assertions, warm-up error
+reporting and switch from a plain-text fixture to the application HTML helper.
+The timed hits were plain text. The regular tests check the control results
+against the same data with the updated harness.
 
 Each timing cell is p50 / p95 in ms for 100 calls. Errors and 422s are counts
 **per cell**, with 422 included in errors. Where all 100 failed, times describe
