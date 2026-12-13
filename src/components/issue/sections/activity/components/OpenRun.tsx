@@ -4,9 +4,13 @@ import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { formatDistanceToNow } from "date-fns";
 import { Button } from "@/components/ui/button";
+import type { RunnerInfo } from "../types/activity";
 
 interface Question { id: string; text: string }
-interface Run { id: string; state: string; startedAt: string; by: string | null; clearable: boolean; question?: Question }
+interface Run {
+  id: string; state: string; startedAt: string; by: string | null; clearable: boolean; question?: Question;
+  runner: RunnerInfo | null; account: string | null;
+}
 interface Review { requestKey: string; state: string; reviewed?: string; by?: string | null }
 
 const reviewState: Record<string, string> = { open: "open", passed: "passed", failed: "failed", closed: "closed without a verdict" };
@@ -109,6 +113,11 @@ export function OpenRun({ issueId, onAnswered }: { issueId: string; onAnswered?:
           {run.state === "lost" ? " and stopped answering. The issue is not offered again until this run is cleared." : "."}
           {run.state === "waiting" && " Waiting for the seat owner to answer."}
         </span>
+        {run.runner && (
+          <span className="break-all">
+            {run.runner.kind === "company" ? "Company runner" : "Runner"} &quot;{run.runner.name}&quot;{run.account && ` · account ${run.account}`}
+          </span>
+        )}
         {run.clearable && <Button variant="outline" size="sm" onClick={clear}>Session has stopped: clear run</Button>}
         {failed && <span role="alert" className="text-red-400">The run was not cleared. Reload the page and try again.</span>}
       </div>
