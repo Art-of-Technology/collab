@@ -85,7 +85,8 @@ For both seat kinds, the unfinished issue must still be assigned to the user of 
 - **All work** shows all eligible rows. **My work** keeps those where the viewer is the named person, owns the row's seat, or is the issue's assignee. `due` rows are the viewer's own in both and link to the issue.
 - Only `due` rows are held to the active-project rule. A seat that asks, or a run that is lost, is itself the sign that the project is being worked on.
 - `waitingSeats` ignores the scope. It covers every seat row the viewer may read, including in My work, so a seat waiting on somebody else still appears as waiting.
-- The shell takes the selected chip from the request. The All link omits `kind`. From seats, Reviews, Failed runs and Due set it to `question`, `review`, `failed` or `due`. Each link keeps `scope` and shows its exact count. When more than 20 rows match, “Showing 20 of N” and “Show more” appear under the first page. Each press rechecks the viewer and access, appends up to 20 rows and moves focus to the first new row. The count updates and the button disappears at the end. If the identities or order of any previously loaded rows change, or counts change, refresh the list.
+- The shell takes the selected chip from the request. The All link omits `kind`. From seats, Reviews, Failed runs and Due set it to `question`, `review`, `failed` or `due`. Each link keeps `scope` and shows its exact count. When more than 20 rows match, “Showing 20 of N” and “Show more” appear under the first page. Each press rechecks the viewer and access, appends up to 20 rows and moves focus to the first new row. The count updates and the button disappears at the end.
+- “Show more” sends the number of rows already displayed and the last `prefixHash`. The server recomputes the hash over the same number of authorized rows for the current chip, using each row’s ID, run ID, `since` timestamp and due date in display order. If the hash differs, the server returns no items. The panel refreshes the list on an empty page or changed counts.
 
 - Only viewers with the permission to assign issues see "Session has stopped: clear run", the label the issue page already uses. A missed lease alone does not prove that the old process stopped, and clearing lets another session take the issue. So pressing the button first asks, in the row, for the person's confirmation that they checked the session is gone; only then is `POST /api/issues/:issueId/runs/:runId/clear` called. The route checks the permission and the run's state again. On success the page reloads its rows and counts.
 
@@ -170,6 +171,7 @@ type NeedsYouOverview = Panel<{
   generatedAt: string;
   oldestQuestion: { seatName: string; since: string } | null;
   items: NeedsYouItem[];                       // at most 20, of the chosen kind
+  prefixHash: string;                          // hex SHA-256 of ordered row identities through this page
   counts: Record<NeedsYouKind, number>;        // every matching row of the scope, whatever chip is chosen
   byProject: Record<string, number>;           // the same rows by project id
   waitingSeats: Array<{ seatId: string; issueKey: string | null }>; // every seat with a readable question or review, one issue each, in both scopes
