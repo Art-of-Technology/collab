@@ -1,6 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { load } = require('../security/helpers.cjs');
+const { Prisma } = require('@prisma/client');
 const { seatsDatabase } = require('./seats-db.cjs');
 
 test('the company trial allows one checkout on its selected seat', async t => {
@@ -8,6 +9,9 @@ test('the company trial allows one checkout on its selected seat', async t => {
     await prisma.user.createMany({ data: ['owner', 'member', 'dev', 'release'].map(id => ({ id, name: id })) });
     await prisma.workspace.create({ data: { id: 'w', name: 'w', slug: 'w', ownerId: 'owner' } });
     await prisma.workspaceMember.create({ data: { id: 'membership', workspaceId: 'w', userId: 'member' } });
+    await prisma.workspaceMember.createMany({ data: ['dev', 'release'].map(id => ({ id, workspaceId: 'w', userId: id })) });
+    await prisma.app.create({ data: { id: 'agent', name: 'agent', slug: 'collab-agent', publisherId: 'system',
+      status: 'PUBLISHED', visibility: 'PRIVATE', isSystemApp: true } });
     await prisma.project.create({ data: { id: 'p', workspaceId: 'w', name: 'p', slug: 'p', issuePrefix: 'P' } });
     await prisma.projectStatus.createMany({ data: ['to_do', 'in_progress', 'done'].map((name, order) => ({
       id: name, name, displayName: name, projectId: 'p', order, isFinal: name === 'done',
@@ -18,7 +22,21 @@ test('the company trial allows one checkout on its selected seat', async t => {
   t.afterEach(() => prisma.agentRun.deleteMany());
   const tokens = { AGENT_APP_SLUG: 'collab-agent' };
   const zod = require('zod');
-  const database = { prisma };
+  // The production client filters runs on issues in Trash, even through a relation.
+  const visible = prisma.$extends(load('src/lib/issue-visibility.ts').issueVisibilityExtension(Prisma.dmmf.datamodel.models));
+  let hideAtBatch, hidden = 0;
+  const database = { prisma: visible.$extends({ query: { agentRunner: {
+    async findFirst({ args, query }) {
+      if (!hideAtBatch) return query(args);
+      const change = deletedAt => prisma.issue.update({ where: { id: hideAtBatch.issueId }, data: { deletedAt } });
+      await change(new Date());
+      try {
+        assert.equal(await visible.agentRun.findFirst({ where: { id: hideAtBatch.id } }), null);
+        hidden++;
+        return await query(args);
+      } finally { await change(null); }
+    },
+  } } }) };
   const handoffs = load('src/lib/agent-handoffs.ts', { 'node:crypto': require('node:crypto'), 'node:buffer': require('node:buffer'), zod,
     '@/lib/prisma': database, '@/lib/issue-finder': load('src/lib/issue-finder.ts', { '@/lib/prisma': database }), '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts') }, { Date });
   const seats = load('src/lib/agent-seats.ts', { '@/lib/prisma': database, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens,
@@ -33,11 +51,18 @@ test('the company trial allows one checkout on its selected seat', async t => {
     id, workspaceId: 'w', projectId: 'p', role: id === 'dev' ? 'developer' : 'release',
     userId: id, name: id, byRunner: true, ownerId: id === 'dev' ? 'member' : 'owner',
   })) });
-  const trial = (id, trialSeatId) => prisma.agentRunner.create({ data: {
-    id, name: id, workspaceId: 'w', credentialHash: 'synthetic-' + id, admittedAt: new Date(), kind: 'company', trialSeatId,
-  } });
+  const future = new Date(Date.now() + 3_600_000);
+  const trial = async (id, trialSeatId) => {
+    await prisma.agentRunner.create({ data: {
+      id, name: id, workspaceId: 'w', credentialHash: 'synthetic-' + id, admittedAt: new Date(), kind: 'company', trialSeatId,
+    } });
+    if (trialSeatId) await prisma.appToken.create({ data: {
+      id, appId: 'agent', userId: trialSeatId, workspaceId: 'w', runnerId: id, accessToken: 'example-' + id, scopes: [], tokenExpiresAt: future,
+    } });
+  };
   const used = async id => (await prisma.agentRunner.findUniqueOrThrow({ where: { id } })).trialUsedAt;
-  const caller = (id, runnerId) => ({ user: { id }, app: { slug: 'collab-agent' }, workspace: { id: 'w' }, token: { runnerId } });
+  const caller = (id, runnerId) => ({ user: { id }, app: { id: 'agent', slug: 'collab-agent' }, workspace: { id: 'w' },
+    installation: { id: 'system_' + runnerId }, token: { runnerId } });
   const issue = (id, assigneeId) => prisma.issue.create({ data: {
     id, title: id, workspaceId: 'w', projectId: 'p', assigneeId, statusId: 'to_do', issueKey: 'P-' + id,
   } });
@@ -74,6 +99,28 @@ test('the company trial allows one checkout on its selected seat', async t => {
         assert.equal(await used('revoked'), null);
       } finally { await change(restored); }
     }
+  });
+
+  await t.test('checkout rechecks membership and the authorizing token after waits', async () => {
+    await trial('checked', 'dev');
+    await issue('20', 'dev');
+    const who = caller('dev', 'checked');
+    for (const installation of [undefined, { id: 'checked' }, { id: 'system_revoked' }]) {
+      await assert.rejects(start({ ...who, installation }, '20'), scope);
+    }
+    for (const [table, id, field, invalid, restored] of [
+      ['workspaceMember', 'dev', 'status', false, true],
+      ['appToken', 'checked', 'isRevoked', true, false],
+      ['appToken', 'checked', 'tokenExpiresAt', new Date(0), future],
+    ]) {
+      const change = value => prisma[table].update({ where: { id }, data: { [field]: value } });
+      await change(invalid);
+      try {
+        await assert.rejects(start(who, '20'), scope);
+        assert.equal(await used('checked'), null);
+      } finally { await change(restored); }
+    }
+    assert.equal((await start(who, '20')).run.issueId, '20');
   });
 
   await t.test('one concurrent checkout commits and a failed transaction spends nothing', async () => {
@@ -121,6 +168,22 @@ test('the company trial allows one checkout on its selected seat', async t => {
     await issue('7', 'release');
     await assert.rejects(start(other, '7'), spent);
     assert.equal((await prisma.agentRun.findUniqueOrThrow({ where: { id: active.id } })).state, 'lost');
+  });
+
+  await t.test('a visibility change never clears the original trial restriction', async () => {
+    await trial('scoped', 'release');
+    await trial('regular', null);
+    await issue('21', 'release');
+    await issue('22', 'release');
+    const who = caller('release', 'scoped'), other = caller('release', 'regular');
+    const { run } = await start(who, '21');
+    hideAtBatch = run;
+    try {
+      await assert.rejects(act(other, run, 'finish', { ...done, alsoFinish: ['22'] }), scope);
+    } finally { hideAtBatch = null; }
+    assert.equal(hidden, 1);
+    assert.equal(await prisma.agentRun.count({ where: { issueId: '22' } }), 0);
+    await act(who, run, 'finish', done);
   });
 
   await t.test('a trial cannot batch a run started by an ordinary company runner or an unlinked token', async () => {

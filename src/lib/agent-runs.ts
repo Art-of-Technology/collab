@@ -23,7 +23,7 @@ export const LEASE_MS = 60_000;
 export const CHILD_IDLE_MS = 2 * 60 * 60_000;
 /** The states of a run whose session is taken to be alive. */
 const LIVE = ['running', 'waiting'];
-type Caller = Pick<AppAuthContext, 'user' | 'workspace'> & Partial<Pick<AppAuthContext, 'token'>>;
+type Caller = Pick<AppAuthContext, 'user' | 'workspace'> & Partial<Pick<AppAuthContext, 'token' | 'installation'>>;
 type DB = Prisma.TransactionClient | typeof prisma;
 const PRIORITIES = ['urgent', 'high', 'medium', 'low'];
 /** Inbox order: issues to resume, in review with something new, blocked with something new, then the rest. */
@@ -467,10 +467,14 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
       seatStarted = false;
       moved = null;
       const trial = await lockRunnerTrial(tx, context);
+      let trialExpiresAt: Date | undefined;
       // The seat's row, then the issue: the order retiring a seat takes them in. Held to the end, so a seat is not
       // retired and an issue is not reassigned between these checks and the run.
       await tx.$queryRaw`SELECT "id" FROM "AgentSeat" WHERE "userId" = ${me} FOR SHARE`;
-      await tx.$queryRaw`SELECT "id" FROM "Issue" WHERE "id" = ${found.id} FOR UPDATE`;
+      // Child creation may hold the project while referencing this parent. Keep that
+      // key share compatible while preventing reassignment of the issue under checkout.
+      if (trial) await tx.$queryRaw`SELECT "id" FROM "Issue" WHERE "id" = ${found.id} FOR NO KEY UPDATE`;
+      else await tx.$queryRaw`SELECT "id" FROM "Issue" WHERE "id" = ${found.id} FOR UPDATE`;
       const issue = await tx.issue.findFirst({ where: { id: found.id, workspaceId: context.workspace.id },
         select: { id: true, projectId: true, assigneeId: true, statusId: true, firstStartedAt: true, projectStatus: { select: { name: true, ...statusSelect.select } } } });
       if (!issue) throw new HandoffError('not_found', 'Issue not found', 404);
@@ -489,6 +493,18 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
                 AND m."userId" = ${seat.ownerId} AND m.status FOR SHARE
             )) FOR SHARE OF p, w`;
         if (!eligible.length) throw trialScope();
+        // System app authentication names the presented AppToken record. Lock it and the
+        // seat account's membership after waiting for any concurrent revocation.
+        const installation = context.installation?.id;
+        if (context.app.slug !== AGENT_APP_SLUG || !installation?.startsWith('system_')) throw trialScope();
+        const [access] = await tx.$queryRaw<{ tokenExpiresAt: Date | null }[]>`
+          SELECT a."tokenExpiresAt" FROM "AppToken" a
+          JOIN "WorkspaceMember" m ON m."workspaceId" = a."workspaceId" AND m."userId" = a."userId"
+          WHERE a.id = ${installation.slice('system_'.length)} AND a."appId" = ${context.app.id}
+            AND a."workspaceId" = ${trial.workspaceId} AND a."runnerId" = ${trial.id} AND a."userId" = ${me}
+            AND NOT a."isRevoked" AND m.status FOR SHARE OF a, m`;
+        if (!access?.tokenExpiresAt || access.tokenExpiresAt <= new Date()) throw trialScope();
+        trialExpiresAt = access.tokenExpiresAt;
       }
       // Runs are for seats and people; an agent without a seat would hold a run without a lease.
       if (!seat && context.app.slug === AGENT_APP_SLUG) throw new HandoffError('seat_required', 'An agent token takes an issue only as a seat', 403);
@@ -514,7 +530,10 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
       const reason = items[0]?.reason;
       if (!reason && capped(issue.id)) throw new HandoffError('automatic_run_limit', 'Three automatic runs already started in the last 24 hours', 409);
       const now = new Date();
-      if (trial) await tx.agentRunner.update({ where: { id: trial.id }, data: { trialUsedAt: now } });
+      if (trial) {
+        if (!trialExpiresAt || trialExpiresAt <= now) throw trialScope();
+        await tx.agentRunner.update({ where: { id: trial.id }, data: { trialUsedAt: now } });
+      }
       const run = await tx.agentRun.create({ data: { workspaceId: context.workspace.id, issueId: issue.id, seatId: seat?.id, userId: me, reason,
         runner: input.runner, runnerId: context.token?.runnerId ?? null, account: input.account, generation: input.generation,
         leaseUntil: seat ? new Date(now.getTime() + LEASE_MS) : null }, select: RUN });
@@ -782,12 +801,14 @@ async function finish(context: Caller, run: { id: string; issueId: string; seatI
   if (input.alsoFinish && input.outcome !== 'done') throw incomplete('exit_state_required', 'Other issues are finished with a run only when it is done', ['alsoFinish']);
 
   const also = input.alsoFinish ?? [];
-  // A batch inserts a separate run for each extra issue. Check both the runner that
-  // started this run and the one finishing it, since a seat can use several runners.
-  const runnerId = context.token?.runnerId;
-  if (also.length && (run.runnerId || runnerId) && await prisma.agentRunner.findFirst({ where: {
-    trialSeatId: { not: null }, OR: [{ runs: { some: { id: run.id } } }, ...(runnerId ? [{ id: runnerId }] : [])],
-  }, select: { id: true } })) throw trialScope();
+  // Each extra issue creates another run. Keep both runner identities even if the
+  // original issue moves through Trash between the two reads.
+  if (also.length) {
+    const ids = [run.runnerId, context.token?.runnerId].filter((id): id is string => !!id);
+    if (ids.length && await prisma.agentRunner.findFirst({
+      where: { id: { in: ids }, trialSeatId: { not: null } }, select: { id: true },
+    })) throw trialScope();
+  }
   const extras = also.length ? await prisma.issue.findMany({ where: { workspaceId, OR: [{ id: { in: also } }, { issueKey: { in: also } }] }, select: { id: true } }) : [];
   if (extras.length !== also.length) throw new HandoffError('not_found', 'alsoFinish names an issue that is not in this workspace, or one issue twice', 404);
   const issueIds = [run.issueId, ...extras.map(extra => extra.id)];
