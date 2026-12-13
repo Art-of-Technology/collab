@@ -43,29 +43,34 @@ export async function sendEmail({
     if (!response.ok) {
       // Resend's own reason for the refusal, when its body carries one. Resend may repeat what it was sent, whole or in
       // part, so its reply is not logged as it arrived.
-      // A piece is four letters or digits in a row, whatever the case. From the message, each whole value sent is cut out
-      // first. Then each word is cut out as a whole when one of its pieces occurs in the key, the recipient, the subject
-      // or a body, so a piece inside a longer word goes with it. That takes an ordinary word too when it shares a piece
-      // with the email: the more an email says, the less of the reply can be shown. A piece Resend rewrites, as by
-      // escaping or encoding it, is not recognised.
-      // The sender address is configuration, not correspondence, so a piece it holds is kept.
+      // A whole value that was sent is cut out of the message first, whatever its case. The name is left out when it
+      // holds one.
+      // A piece is four letters or digits in a row, whatever the case. Then each word of the message is cut out as a
+      // whole when one of its pieces occurs in the key, the recipient, the subject or a body, so a piece inside a longer
+      // word goes with it. That takes an ordinary word too when it shares a piece with the email: the more an email says,
+      // the less of the reply can be shown. A piece Resend rewrites, as by escaping or encoding it, is not recognised.
+      // The sender address is configuration, not correspondence, so a piece it holds is kept in what is left.
       // The name is logged as it is when it is one Resend documents for an error. Another name is logged only when it is
       // an error name, lowercase letters, digits and underscores, and holds no piece of what was sent. Any other reads
       // [removed].
       // A body that is not JSON, or that cannot be read, leaves the line as the status alone.
       const refusal = await response.json().catch(() => null);
       const sent = [apiKey, to, subject, text, html].filter((part): part is string => Boolean(part));
+      // Each whole value sent, as a pattern that finds it whatever its case.
+      const whole = sent.map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+      // Whether the text holds a whole value that was sent.
+      const holdsWhole = (text: string) => whole.some(part => new RegExp(part, 'iu').test(text));
       const folded = sent.map(part => part.toLowerCase());
       const sender = from.toLowerCase();
       const repeats = (piece: string) => !sender.includes(piece) && folded.some(part => part.includes(piece));
       // Whether any piece of the text occurs in what was sent.
       const holdsPiece = (text: string) => Array.from(text.matchAll(/[\p{L}\p{N}]+/giu), ([run]) => run.toLowerCase())
         .some(run => Array.from({ length: run.length - PIECE + 1 }, (_, at) => run.slice(at, at + PIECE)).some(repeats));
-      const without = (value: string) => sent
-        .reduce((left, part) => left.split(part).join('[removed]'), value)
+      const without = (value: string) => whole
+        .reduce((left, part) => left.replace(new RegExp(part, 'giu'), '[removed]'), value)
         .replace(/\S+/g, word => (holdsPiece(word) ? '[removed]' : word));
       const explained = typeof refusal?.name === 'string' && typeof refusal?.message === 'string';
-      const name = explained && (RESEND_ERROR_NAMES.has(refusal.name)
+      const name = explained && !holdsWhole(refusal.name) && (RESEND_ERROR_NAMES.has(refusal.name)
         || (/^[a-z][a-z0-9_]*$/.test(refusal.name) && !holdsPiece(refusal.name))) ? refusal.name : '[removed]';
       console.error('Resend email request failed', explained
         ? { status: response.status, name, message: without(refusal.message) }

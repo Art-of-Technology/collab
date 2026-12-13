@@ -162,9 +162,10 @@ test('a refusal that repeats a fragment of what was sent inside a longer word is
     ['validation_error', 'validation_error', 'The token xx7f3c9a51e2dyy is not allowed.', 'The token [removed] is not allowed.'],
     ['xx7f3c9a51e2dyy', '[removed]', 'Not allowed.', 'Not allowed.'],
     // The key, the recipient, the subject and a body, each inside a longer word and in another case. What is glued to
-    // the word goes with it.
+    // the word goes with it. The key, the recipient and the subject are whole values, which are cut out whatever their
+    // case, so the letters glued to their ends stay, as they did before in the same case.
     ['validation_error', 'validation_error', 'Key XTEST-RESEND-KEYX, to xRECIPIENT@EXAMPLE.TESTx, about NOTIFICATIONS, from ACCEPTED.',
-      'Key [removed] to [removed] about [removed] from [removed]'],
+      'Key X[removed]X, to x[removed]x, about [removed]S, from [removed]'],
   ]) {
     const f = fixture({ response: new Response(JSON.stringify({ statusCode: 422, name, message }), { status: 422 }) });
     const result = await f.sendEmail(email);
@@ -260,6 +261,59 @@ test('a refusal that names the sender domain keeps it', async () => {
       'Resend email request failed', { status: 403, name: 'validation_error', message },
     ]]);
   }
+});
+
+test("a refusal that repeats a whole value in another case is logged with that removed, even when it is made of the sender's words", async () => {
+  // Found in review: the subject "weezboo.com" was cut out only while Resend repeated it exactly. In capitals it stayed
+  // on the line, since each of its words is a word of the sender address and a piece the sender holds is kept. A whole
+  // value is now cut out whatever its case, before the rule for pieces applies, in the name as in the message.
+  for (const [env, email, name, message, logged] of [
+    // The review's case: the subject, in capitals.
+    [{}, { to: 'recipient@example.test', subject: 'weezboo.com', html: '<p>Private body</p>', text: 'Private text' },
+      'validation_error', 'Subject WEEZBOO.COM is not allowed.', { name: 'validation_error', message: 'Subject [removed] is not allowed.' }],
+    // The recipient, when it is the sender's own address.
+    [{}, { to: 'collab@updates.weezboo.com', subject: 'Notification', html: '<p>Private body</p>', text: 'Private text' },
+      'validation_error', 'To COLLAB@UPDATES.WEEZBOO.COM refused.', { name: 'validation_error', message: 'To [removed] refused.' }],
+    // The key.
+    [{ RESEND_API_KEY: 'collab_updates_weezboo' }, { to: 'recipient@example.test', subject: 'Notification', html: '<p>Private body</p>', text: 'Private text' },
+      'validation_error', 'Key COLLAB_UPDATES_WEEZBOO refused.', { name: 'validation_error', message: 'Key [removed] refused.' }],
+    // Both bodies, and the subject as the name.
+    [{}, { to: 'recipient@example.test', subject: 'Weezboo', html: '<p>Collab updates</p>', text: 'Updates for Collab' },
+      'weezboo', 'Text UPDATES FOR COLLAB and body <P>COLLAB UPDATES</P> refused.', { name: '[removed]', message: 'Text [removed] and body [removed] refused.' }],
+  ]) {
+    const f = fixture({ env, response: new Response(JSON.stringify({ statusCode: 422, name, message }), { status: 422 }) });
+    const result = await f.sendEmail(email);
+    assert.equal(result.success, false);
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.logs.map(([line, fields]) => [line, { ...fields }]), [[
+      'Resend email request failed', { status: 422, ...logged },
+    ]], message);
+  }
+});
+
+test('no whole value of what was sent stays on the line, whatever its case', async () => {
+  // Each whole value sent, built only of words of the sender address so that the rule for pieces alone would keep it.
+  // Resend repeats it as it was sent, in capitals, in small letters and with the case of every letter swapped, alone,
+  // with text glued to it and as the name. Checked on the line that is written, not against one expected wording.
+  const email = { to: 'collab@updates.weezboo.com', subject: 'Collab updates weezboo.com', html: '<p>Collab updates</p>', text: 'Updates for weezboo.com' };
+  const swap = value => value.replace(/\p{L}/gu, letter => (letter === letter.toUpperCase() ? letter.toLowerCase() : letter.toUpperCase()));
+  const refusals = [];
+  for (const value of ['collab_updates_weezboo', email.to, email.subject, email.html, email.text]) {
+    for (const repeated of [value, value.toUpperCase(), value.toLowerCase(), swap(value)]) {
+      refusals.push({ value, name: 'validation_error', message: `Refused ${repeated}.` });
+      refusals.push({ value, name: 'validation_error', message: `Refused xx${repeated}xx.` });
+      refusals.push({ value, name: repeated.toLowerCase(), message: 'Refused.' });
+    }
+  }
+  assert.equal(refusals.length, 60);
+  const f = fixture({ env: { RESEND_API_KEY: 'collab_updates_weezboo' }, response: () => new Response(JSON.stringify(refusals.shift()), { status: 422 }) });
+  for (const { value, message } of [...refusals]) {
+    assert.equal((await f.sendEmail(email)).success, false);
+    const [line, fields] = f.logs.at(-1);
+    assert.deepEqual([line, fields.status], ['Resend email request failed', 422], message);
+    assert.doesNotMatch(JSON.stringify(fields), new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'), message);
+  }
+  assert.equal(f.calls.length, 60);
 });
 
 test('unsuccessful headers report rejection without leaking provider details or retrying', async () => {
