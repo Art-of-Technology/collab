@@ -35,7 +35,7 @@ before(async () => {
   ] });
   const comment = (id, issueId, parentId = null) => ({ id, issueId, parentId, authorId: 'owner', content: id });
   await raw.issueComment.createMany({ data: [comment('c1', 'i1'), comment('c2', 'i2'), comment('c3', 'i3'), comment('hidden-comment', 'hidden-trash')] });
-  await raw.issueComment.createMany({ data: [comment('r1', 'i1', 'c1'), comment('reply-across', 'i1', 'c2'), comment('hidden-reply-trash', 'hidden-trash', 'hidden-comment')] });
+  await raw.issueComment.createMany({ data: [comment('r1', 'i1', 'c1'), comment('hidden-reply-across', 'i1', 'c2'), comment('hidden-reply-trash', 'hidden-trash', 'hidden-comment')] });
   const run = (id, issueId, extra = {}) => ({ id, issueId, workspaceId: 'w', userId: 'reader', runner: 'local', generation: id,
     state: 'finished', note: 'Handoff', startedAt: new Date('2026-01-02'), endedAt: new Date('2026-01-03'), ...extra });
   await raw.agentRun.createMany({ data: [
@@ -74,7 +74,7 @@ const scopeFor = (caller, request = {}) => scopeModule.resolveSearchScope(db.app
 // Every candidate a scope lets ranking see, by source kind; activity is checked against its authorized parents.
 async function candidates(scope) {
   const app = db.app;
-  const parents = await app.issue.findMany({ where: scope.where.parent, select: { id: true, projectId: true } });
+  const parents = scope.where.parent ? await app.issue.findMany({ where: scope.where.parent, select: { id: true, projectId: true } }) : [];
   const [issue, note, activity, comment, exitNote] = await Promise.all([
     scope.where.issue ? app.issue.findMany({ where: scope.where.issue, select: { id: true } }) : [],
     scope.where.note ? app.note.findMany({ where: scope.where.note, select: { id: true } }) : [],
@@ -119,8 +119,7 @@ test('Given a project token, when another project or workspace matches, then no 
     assert.equal(scope.allowedProjects, null);
     assert.deepEqual(await candidates(scope), {
       issue: ['i1', 'i1b', 'i2', 'i3'], note: ['n1', 'n2', 'n3', 'nw'], activity: ['a1', 'a1null', 'a2', 'a3'],
-      // A reply under a comment of another issue can be ranked, since the caller may read both issues; display drops it (5).
-      comment: ['c1', 'c2', 'c3', 'r1', 'reply-across'], exitNote: ['run1', 'run2'],
+      comment: ['c1', 'c2', 'c3', 'r1'], exitNote: ['run1', 'run2'],
     });
   }
   // Parity with the canonical issue reader: every issue the scope admits, findIssueByIdOrKey returns, and no other.
@@ -174,6 +173,14 @@ test('Given missing token scopes, when requesting all types, then return 403 (4)
   // The scope a single type needs is enough for it.
   assert.deepEqual((await scopeFor(token('reader', ['issues:read']), { type: 'issue' })).types.join(), 'issue');
   assert.deepEqual((await scopeFor(token('reader', ['context:read']), { type: 'note' })).types.join(), 'note');
+  // An issue-only scope gives no way to rank activity, even with the issues passed as parents.
+  const issueOnly = await scopeFor(token('reader', ['issues:read']), { type: 'issue' });
+  assert.equal(issueOnly.where.parent, null);
+  assert.equal(issueOnly.where.comment, null);
+  assert.equal(issueOnly.where.exitNote, null);
+  const issues = await db.app.issue.findMany({ where: issueOnly.where.issue, select: { id: true, projectId: true } });
+  assert.equal(issues.length, 4);
+  assert.equal(await db.app.issueActivity.count({ where: issueOnly.activityWhere(issues) }), 0);
   // An app context maps to a token caller with its own scopes.
   const caller = scopeModule.searchCallerFromAppContext({ user: { id: 'reader' }, workspace: { id: 'w' }, token: { scopes: ['issues:read'] } });
   assert.equal(JSON.stringify(caller), JSON.stringify({ kind: 'token', userId: 'reader', workspaceId: 'w', scopes: ['issues:read'] }));
@@ -186,7 +193,7 @@ test('Given a deleted or mismatched parent, when evaluating children, then no ch
   const children = [
     'hidden-orphan', 'hidden-mismatch', 'hidden-deleted', 'hidden-foreign-activity',
   ].map(id => ({ type: 'activity', id })).concat(
-    ['hidden-comment', 'reply-across', 'hidden-reply-trash'].map(id => ({ type: 'comment', id })),
+    ['hidden-comment', 'hidden-reply-across', 'hidden-reply-trash'].map(id => ({ type: 'comment', id })),
     ['hidden-run', 'hidden-run-workspace', 'hidden-run-open', 'hidden-run-empty'].map(id => ({ type: 'exitNote', id })),
   );
   assert.deepEqual([...await scope.recheck(children)], []);

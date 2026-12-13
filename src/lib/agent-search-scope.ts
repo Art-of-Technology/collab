@@ -29,7 +29,7 @@ export type SearchPredicates = {
   /** The issues whose children may be ranked: the issue rule and filters without the date, which applies to the child. */
   parent: Prisma.IssueWhereInput | null;
   note: Prisma.NoteWhereInput | null;
-  /** Comments and replies on authorized parents. A reply's parent must be on the same issue; `recheck` enforces that. */
+  /** Comments and replies on authorized parents. A reply under a comment of another issue never qualifies. */
   comment: Prisma.IssueCommentWhereInput | null;
   /** Finished runs with a note, of the same workspace, on authorized parents. */
   exitNote: Prisma.AgentRunWhereInput | null;
@@ -75,7 +75,15 @@ async function currentAccess(db: DB, caller: SearchCaller) {
   return { allowedProjects: seat?.projectId ? [seat.projectId] : null };
 }
 
-function predicates(caller: SearchCaller, types: SearchType[], filters: SearchScopeFilters, allowedProjects: string[] | null): SearchPredicates {
+/** Replies in the workspace whose parent comment is on another issue. Prisma cannot compare columns across a relation. */
+async function crossedReplies(db: DB, workspaceId: string) {
+  const rows = await db.$queryRaw<{ id: string }[]>`SELECT r.id FROM "IssueComment" r
+    JOIN "IssueComment" p ON p.id = r."parentId" JOIN "Issue" i ON i.id = r."issueId"
+    WHERE i."workspaceId" = ${workspaceId} AND p."issueId" <> r."issueId"`;
+  return rows.map(row => row.id);
+}
+
+function predicates(caller: SearchCaller, types: SearchType[], filters: SearchScopeFilters, allowedProjects: string[] | null, crossed: string[] = []): SearchPredicates {
   const { userId, workspaceId } = caller;
   const dates = dateRange(filters);
   const projects = [...(allowedProjects ? [{ projectId: { in: allowedProjects } }] : []), ...(filters.projectId ? [{ projectId: filters.projectId }] : [])];
@@ -90,13 +98,14 @@ function predicates(caller: SearchCaller, types: SearchType[], filters: SearchSc
   const hasActivity = types.includes('activity');
   return {
     issue: types.includes('issue') ? { AND: [parent, { updatedAt: dates }] } : null,
-    parent: hasActivity || types.includes('issue') ? parent : null,
+    parent: hasActivity ? parent : null,
     note: types.includes('note') ? { AND: [
       noteWorkspaceWhere(workspaceId), { OR: [{ projectId: null }, { project: { workspaceId } }] }, noteAccessWhere(userId),
       { scope: { in: ['WORKSPACE', 'PROJECT', 'PUBLIC'] }, type: { notIn: [...SECRET_NOTE_TYPES] }, isEncrypted: false, updatedAt: dates },
       ...projects,
     ] } : null,
-    comment: hasActivity ? { AND: [{ issue: parent }, { updatedAt: dates }, { OR: [{ parentId: null }, { parent: { issue: parent } }] }] } : null,
+    comment: hasActivity ? { AND: [{ issue: parent }, { updatedAt: dates }, { OR: [{ parentId: null }, { parent: { issue: parent } }] },
+      ...(crossed.length ? [{ id: { notIn: crossed } }] : [])] } : null,
     exitNote: hasActivity ? { AND: [
       { workspaceId, issue: parent, state: 'finished', endedAt: { not: null, ...dates }, note: { not: null } }, { NOT: { note: '' } },
     ] } : null,
@@ -106,7 +115,11 @@ function predicates(caller: SearchCaller, types: SearchType[], filters: SearchSc
 function activityWhereFor(caller: SearchCaller, filters: SearchScopeFilters, parents: ReadonlyArray<{ id: string; projectId: string }>): Prisma.IssueActivityWhereInput {
   if (!parents.length) return NONE;
   const byProject = new Map<string, string[]>();
-  for (const parent of parents) byProject.set(parent.projectId, [...(byProject.get(parent.projectId) || []), parent.id]);
+  for (const parent of parents) {
+    const ids = byProject.get(parent.projectId);
+    if (ids) ids.push(parent.id);
+    else byProject.set(parent.projectId, [parent.id]);
+  }
   return { AND: [{ workspaceId: caller.workspaceId, itemType: 'ISSUE', createdAt: dateRange(filters) }],
     // An event names its project when it has one; it must be its parent's current project.
     OR: [...byProject].map(([projectId, ids]) => ({ itemId: { in: ids }, OR: [{ projectId }, { projectId: null }] })) };
@@ -136,6 +149,7 @@ export async function resolveSearchScope(db: DB, caller: SearchCaller, request: 
     || !await db.project.findFirst({ where: { id: filters.projectId, workspaceId: caller.workspaceId }, select: { id: true } }))) {
     throw new SearchError('project_not_found', 'Project not found or access denied', 404);
   }
+  const crossed = types.includes('activity') ? await crossedReplies(db, caller.workspaceId) : [];
   const scopes = Object.values(SCOPE_OF).filter((scope, i, list) => list.indexOf(scope) === i && (caller.kind === 'session' || hasScope(scope, [...caller.scopes])));
 
   async function recheck(sources: readonly SearchSource[]) {
@@ -171,8 +185,8 @@ export async function resolveSearchScope(db: DB, caller: SearchCaller, request: 
 
   return {
     userId: caller.userId, workspaceId: caller.workspaceId, allowedProjects: access.allowedProjects, scopes, types, filters,
-    where: predicates(caller, types, filters, access.allowedProjects),
-    activityWhere: parents => activityWhereFor(caller, filters, parents),
+    where: predicates(caller, types, filters, access.allowedProjects, crossed),
+    activityWhere: parents => types.includes('activity') ? activityWhereFor(caller, filters, parents) : NONE,
     recheck,
   };
 }
