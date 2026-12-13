@@ -78,9 +78,10 @@ async function sweepSeat(tx: Prisma.TransactionClient, workspaceId: string,
       if (typeof facts?.askedUser === 'string') asked.set(facts.runId, facts.askedUser);
     } catch { /* Historical entries without exit facts. */ }
   }
-  // Historical null reasons predate automatic start accounting.
+  // NOT IN alone would also exempt historical runs with a null reason.
   const starts = await tx.agentRun.groupBy({ by: ['issueId'], _count: true, where: { workspaceId, issueId: { in: ids },
-    startedAt: { gt: new Date(+now - 24 * HOUR), lte: now }, reason: { notIn: ['assigned', 'reply', 'resume'] } } });
+    startedAt: { gt: new Date(+now - 24 * HOUR), lte: now },
+    OR: [{ reason: null }, { reason: { notIn: ['assigned', 'reply', 'resume'] } }] } });
   const capped = new Set(starts.filter(row => row._count >= 3).map(row => row.issueId));
 
   const pending: string[] = [];
