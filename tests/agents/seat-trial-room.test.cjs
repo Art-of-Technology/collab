@@ -58,12 +58,37 @@ test('a company trial contributes only the capacity it can use', async t => {
     assert.equal(await prisma.appToken.count({ where: { runnerId: 'trial', isRevoked: false } }), 2);
   });
 
-  await t.test('only the selected seat waits 10 or 30 minutes from checkout to move work', async () => {
+  await t.test('checkout bounds the selected seat while unrelated removal deadlines stay unchanged', async () => {
     assert.deepEqual(await due('a'), new Date(now.getTime() + 10 * 60_000));
     assert.deepEqual(await due('a', seats.STARTED_MOVE_MS), new Date(now.getTime() + 30 * 60_000));
     await admit('removed', { trialSeatId: 'a', removedAt: now });
     await prisma.agentSeatRoom.create({ data: { runnerId: 'removed', seatId: 'b', room: 90, at: createdAt } });
-    assert.deepEqual(await due('b'), new Date(createdAt.getTime() + 10 * 60_000));
+    assert.deepEqual(await due('b'), new Date(now.getTime() + 10 * 60_000));
+    // Only A's deadline moved to checkout. A stale report for B retains its old removal deadline.
+    const removedAt = new Date(now.getTime() + 60_000);
+    await admit('removed-other-spent', { trialSeatId: 'a', trialUsedAt: now, removedAt });
+    await prisma.agentSeatRoom.create({ data: { runnerId: 'removed-other-spent', seatId: 'b', room: 90, at: createdAt } });
+    assert.deepEqual(await due('b'), new Date(removedAt.getTime() + 10 * 60_000));
+    assert.deepEqual(await due('b', seats.STARTED_MOVE_MS), new Date(removedAt.getTime() + 30 * 60_000));
+    assert.deepEqual(await due('a'), new Date(now.getTime() + 10 * 60_000));
+  });
+
+  await t.test('removing a spent trial does not restart either wait', async () => {
+    const at = minutes => new Date(now.getTime() + minutes * 60_000);
+    await prisma.user.create({ data: { id: 'timing', name: 'timing' } });
+    const { id: workspaceId } = await prisma.workspace.create({ data: { name: 'timing', slug: 'timing', ownerId: 'owner' } });
+    const seat = await prisma.agentSeat.create({ data: { id: 'timing', name: 'timing', workspaceId,
+      userId: 'timing', ownerId: 'owner', role: 'developer', byRunner: true, createdAt } });
+    const remove = async (id, minute, trialUsedAt) => {
+      await admit(id, { workspaceId, trialSeatId: seat.id, trialUsedAt, removedAt: at(minute) });
+      await prisma.agentSeatRoom.create({ data: { runnerId: id, seatId: seat.id, room: 80, at: createdAt } });
+    };
+    await remove('removed-spent', 20, now);
+    assert.deepEqual(await seats.noRoomDue(prisma, seat, at(21)), at(10));
+    assert.deepEqual(await seats.noRoomDue(prisma, seat, at(21), seats.STARTED_MOVE_MS), at(30));
+    await remove('removed-unused', 22, null);
+    assert.deepEqual(await seats.noRoomDue(prisma, seat, at(23)), at(32));
+    assert.deepEqual(await seats.noRoomDue(prisma, seat, at(23), seats.STARTED_MOVE_MS), at(52));
   });
 
   await t.test('the Seats page shows the holder instead of attributing cached trial room to the owner', async () => {
@@ -90,6 +115,23 @@ test('a company trial contributes only the capacity it can use', async t => {
     assert.doesNotMatch(html, /80% room|95% room|No runner yet/);
   });
 
+  await t.test('losing the last trial starts a fresh no-room interval', async () => {
+    // A paused runner may poll for tokens only. No later report opens a no-room spell.
+    const state = state => prisma.agentRunner.update({ where: { id: 'personal' }, data: { state } });
+    try {
+      for (const value of ['paused', 'disk_full']) {
+        await state(value);
+        assert.deepEqual(await due('a'), new Date(now.getTime() + 10 * 60_000));
+        assert.deepEqual(await due('a', seats.STARTED_MOVE_MS), new Date(now.getTime() + 30 * 60_000));
+      }
+      const recovered = await prisma.appAuditLog.create({ data: {
+        workspaceId: 'w', actorId: 'a', action: 'agent_seat.room_back', createdAt: new Date(now.getTime() + 60_000),
+      } });
+      try { assert.equal(await due('a'), null); }
+      finally { await prisma.appAuditLog.delete({ where: { id: recovered.id } }); }
+    } finally { await state('working'); }
+  });
+
   await t.test('other runners keep their own figures', async () => {
     await admit('company');
     await report('company', 'a', 40);
@@ -111,5 +153,42 @@ test('a company trial contributes only the capacity it can use', async t => {
     assert.deepEqual(await due('a', seats.STARTED_MOVE_MS), new Date(now.getTime() + 30 * 60_000));
     await prisma.appAuditLog.update({ where: { id: spell.id }, data: { createdAt: new Date(now.getTime() + 60_000) } });
     assert.deepEqual(await due('a'), new Date(now.getTime() + 11 * 60_000));
+  });
+
+  await t.test('retiring the seat ends its trial even if its name is reused', async () => {
+    const scopes = ['issues:read', 'issues:write', 'user:read'];
+    await prisma.app.create({ data: { id: 'agent', name: 'agent', slug: 'collab-agent', publisherId: 'system', status: 'PUBLISHED',
+      visibility: 'PRIVATE', isSystemApp: true, scopes: { create: scopes.map(scope => ({ scope })) } } });
+    for (const id of ['old', 'new']) {
+      await prisma.project.create({ data: { id, name: id, slug: id, workspaceId: 'w', issuePrefix: id.toUpperCase() } });
+    }
+    const database = { prisma }, crypto = require('node:crypto');
+    const handoffs = load('src/lib/agent-handoffs.ts', { 'node:crypto': crypto, 'node:buffer': require('node:buffer'), zod: require('zod'),
+      '@/lib/prisma': database, '@/lib/issue-finder': load('src/lib/issue-finder.ts', { '@/lib/prisma': database }),
+      '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts') }, { Date });
+    const tokens = load('src/lib/agent-tokens.ts', { crypto, '@/lib/prisma': database,
+      '@/lib/apps/crypto': { getEncryptionKey: () => {}, encryptToken: async value => Buffer.from(value) } }, { Date, Buffer });
+    const life = load('src/lib/agent-seats.ts', { '@/lib/prisma': database, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens,
+      '@/lib/issue-assignee': load('src/lib/issue-assignee.ts', { './agent-handoffs': handoffs }) }, { Date });
+    const create = async projectId => (await life.createSeat({ workspaceId: 'w', projectId, actorId: 'owner', ownerId: 'owner',
+      name: 'same name', role: 'developer', byRunner: true, expiresInDays: 30 })).seat;
+    const original = await create('old');
+    await admit('pending', { trialSeatId: original.id });
+    await admit('consumed', { trialSeatId: original.id, trialUsedAt: now });
+    await admit('independent', { trialSeatId: 'b' });
+    const read = id => prisma.agentRunner.findUniqueOrThrow({ where: { id } });
+    assert.equal((await create('old')).id, original.id);
+    assert.equal((await read('pending')).removedAt, null);
+    await life.retireSeat({ workspaceId: 'w', actorId: 'owner', seatId: original.id });
+    const other = await create('new');
+    assert.equal(other.id, original.id);
+    assert.equal(other.projectId, 'new');
+    for (const id of ['pending', 'consumed']) {
+      const saved = await read(id);
+      assert.ok(saved.removedAt);
+      assert.equal(saved.trialSeatId, original.id);
+      assert.deepEqual(saved.trialUsedAt, id === 'pending' ? null : now);
+    }
+    for (const id of ['independent', 'personal', 'company']) assert.equal((await read(id)).removedAt, null);
   });
 });

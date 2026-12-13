@@ -200,6 +200,12 @@ async function writeSeatRow(tx: Prisma.TransactionClient, input: SeatInput, role
     where: { ...among, role: input.role, retiredAt: null, userId: { not: account.id } }, select: { id: true, isDefault: true },
   });
   if (role.maxPerProject !== null && others.length >= role.maxPerProject) throw new HandoffError(`${role.id}_seat_exists`, full(role.maxPerProject), 409);
+  // Reusing a retired account also reuses its seat ID. End the old seat's trials
+  // before publishing the replacement. The seat-account lock precedes runner locks.
+  if (existing?.retiredAt) await tx.agentRunner.updateMany({
+    where: { workspaceId: existing.workspaceId, trialSeatId: existing.id, removedAt: null },
+    data: { removedAt: new Date() },
+  });
   const isDefault = same ? existing.isDefault : !!input.isDefault || !others.some(seat => seat.isDefault);
   if (!same && isDefault) await tx.agentSeat.updateMany({ where: { id: { in: others.filter(seat => seat.isDefault).map(seat => seat.id) } }, data: { isDefault: false } });
   // A seat made again starts with no figure: the one it kept was reported for the seat it was, perhaps for someone else's runner.
@@ -413,7 +419,8 @@ export async function markNoRoom(tx: Prisma.TransactionClient, workspaceId: stri
  * `STARTED_MOVE_MS` for started work. Return null if Collab cannot establish a period without room.
  * With no eligible runner, count from seat creation or the last runner removal affecting this seat, whichever
  * came later. If all eligible runners are offline, the silence since the last call counts toward both `IDLE_MS` and
- * the wait. Otherwise use the open spell from `markNoRoom`, or return null if there is none.
+ * the wait. Otherwise use the open interval from `markNoRoom` or a later trial checkout that
+ * exhausted the seat's capacity, unless a subsequent recovery ended the interval.
  * A trial may have supplied room in the meantime. Allow the full wait after this seat's latest trial checkout
  * even if the runner's token has since been revoked.
  */
@@ -428,8 +435,10 @@ export async function noRoomDue(db: DB, seat: { id: string; userId: string; work
   });
   const due = (since: number, delay = wait) => new Date(Math.max(since + delay, (trialUsedAt?.getTime() ?? 0) + wait));
   if (!connected.length) {
+    // For the selected seat, checkout already ended the trial's capacity. Keep other seats' removal dates.
     const removed = await db.agentRunner.findFirst({ where: { workspaceId: seat.workspaceId, removedAt: { not: null },
-      OR: [{ ownerId: seat.ownerId, kind: 'person' }, { rooms: { some: { seatId: seat.id } }, OR: [{ trialSeatId: null }, { trialSeatId: seat.id }] }] },
+      NOT: { trialSeatId: seat.id, trialUsedAt: { not: null } },
+      OR: [{ ownerId: seat.ownerId, kind: 'person' }, { rooms: { some: { seatId: seat.id } } }] },
       orderBy: { removedAt: 'desc' }, select: { removedAt: true } });
     return due(Math.max(seat.createdAt.getTime(), removed?.removedAt?.getTime() ?? 0));
   }
@@ -439,7 +448,10 @@ export async function noRoomDue(db: DB, seat: { id: string; userId: string; work
   }
   const last = await db.appAuditLog.findFirst({ where: { actorId: seat.userId, action: { in: [NO_ROOM, ROOM_BACK] } }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     select: { action: true, createdAt: true } });
-  return last?.action === NO_ROOM ? due(last.createdAt.getTime()) : null;
+  if (last?.action === NO_ROOM) return due(last.createdAt.getTime());
+  // A connected runner can be paused or full and make only token requests. The
+  // checkout itself dates this loss of capacity unless a later report ended it.
+  return trialUsedAt && (!last || last.createdAt < trialUsedAt) ? due(trialUsedAt.getTime()) : null;
 }
 
 /**
