@@ -64,7 +64,7 @@ export type Panel<T> = { kind: 'denied' | 'unavailable' } | ({ kind: 'ready' } &
 
 // The existing due filter groups personal assignments, including ones with no deadline.
 export type NeedsYouFilter = 'question' | 'review' | 'failed' | 'due';
-export type NeedsYouKind = NeedsYouFilter | 'own_issue';
+export type NeedsYouKind = NeedsYouFilter | 'own_issue' | 'stalled' | 'over_cap';
 
 export type NeedsYouItem = {
   id: string; // `${kind}:${issueId}`
