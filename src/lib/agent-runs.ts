@@ -23,7 +23,7 @@ export const LEASE_MS = 60_000;
 export const CHILD_IDLE_MS = 2 * 60 * 60_000;
 /** The states of a run whose session is taken to be alive. */
 const LIVE = ['running', 'waiting'];
-type Caller = Pick<AppAuthContext, 'user' | 'workspace'>;
+type Caller = Pick<AppAuthContext, 'user' | 'workspace'> & Partial<Pick<AppAuthContext, 'token'>>;
 type DB = Prisma.TransactionClient | typeof prisma;
 const PRIORITIES = ['urgent', 'high', 'medium', 'low'];
 /** Inbox order: issues to resume, in review with something new, blocked with something new, then the rest. */
@@ -426,6 +426,21 @@ async function markLost(workspaceId: string) {
   }
 }
 
+const trialScope = () => new HandoffError('runner_trial_scope', 'This trial allows one run for the selected seat only', 403);
+
+// Runner reports take the runner before the seat. Lock only a scoped runner, in that same order.
+// Admission fixes the scope for life, so an ordinary runner cannot become a trial between reads.
+async function lockRunnerTrial(tx: Prisma.TransactionClient, workspaceId: string, runnerId?: string | null) {
+  if (!runnerId) return;
+  const [trial] = await tx.$queryRaw<{ id: string; workspaceId: string; trialSeatId: string; trialUsedAt: Date | null; removedAt: Date | null }[]>`
+    SELECT "id", "workspaceId", "trialSeatId", "trialUsedAt", "removedAt"
+    FROM "AgentRunner" WHERE "id" = ${runnerId} AND "trialSeatId" IS NOT NULL FOR UPDATE`;
+  if (!trial) return;
+  if (trial.workspaceId !== workspaceId || trial.removedAt) throw trialScope();
+  if (trial.trialUsedAt) throw new HandoffError('runner_trial_used', 'This runner has already started its trial run', 409);
+  return trial;
+}
+
 /**
  * Rule 4: take an issue. One run is open per issue, and only its assignee starts one: a seat on an issue of its
  * project, with a 60 second lease, or a person, with none. An agent token that is not a seat starts none. The issue
@@ -447,16 +462,30 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
     const started = await prisma.$transaction(async tx => {
       seatStarted = false;
       moved = null;
+      const trial = await lockRunnerTrial(tx, context.workspace.id, context.token?.runnerId);
       // The seat's row, then the issue: the order retiring a seat takes them in. Held to the end, so a seat is not
       // retired and an issue is not reassigned between these checks and the run.
       await tx.$queryRaw`SELECT "id" FROM "AgentSeat" WHERE "userId" = ${me} FOR SHARE`;
       await tx.$queryRaw`SELECT "id" FROM "Issue" WHERE "id" = ${found.id} FOR UPDATE`;
-      const issue = await tx.issue.findFirst({ where: { id: found.id },
+      const issue = await tx.issue.findFirst({ where: { id: found.id, workspaceId: context.workspace.id },
         select: { id: true, projectId: true, assigneeId: true, statusId: true, firstStartedAt: true, projectStatus: { select: { name: true, ...statusSelect.select } } } });
       if (!issue) throw new HandoffError('not_found', 'Issue not found', 404);
       await seatWriteGuard(tx, context, issue.projectId);
       if (issue.assigneeId !== me) throw new HandoffError('not_assigned', 'Only the assignee of an issue starts a run on it', 403);
       const seat = await seatFor(tx, context);
+      if (trial) {
+        if (!seat?.byRunner || !seat.ownerId || seat.id !== trial.trialSeatId || seat.workspaceId !== trial.workspaceId) throw trialScope();
+        // A seat token can outlive a change in eligibility. Keep the project and the owner's
+        // authority stable through the insert, including for seats of the whole workspace.
+        const eligible = await tx.$queryRaw<{ id: string }[]>`
+          SELECT p.id FROM "Project" p JOIN "Workspace" w ON p."workspaceId" = w.id
+          WHERE p.id = ${issue.projectId} AND w.id = ${trial.workspaceId} AND p."isArchived" IS NOT TRUE
+            AND (w."ownerId" = ${seat.ownerId} OR EXISTS (
+              SELECT 1 FROM "WorkspaceMember" m WHERE m."workspaceId" = w.id
+                AND m."userId" = ${seat.ownerId} AND m.status FOR SHARE
+            )) FOR SHARE OF p, w`;
+        if (!eligible.length) throw trialScope();
+      }
       // Runs are for seats and people; an agent without a seat would hold a run without a lease.
       if (!seat && context.app.slug === AGENT_APP_SLUG) throw new HandoffError('seat_required', 'An agent token takes an issue only as a seat', 403);
       const open = await tx.agentRun.findFirst({ where: { issueId: issue.id, endedAt: null }, select: { ...RUN, userId: true } });
@@ -481,6 +510,7 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
       const reason = items[0]?.reason;
       if (!reason && capped(issue.id)) throw new HandoffError('automatic_run_limit', 'Three automatic runs already started in the last 24 hours', 409);
       const now = new Date();
+      if (trial) await tx.agentRunner.update({ where: { id: trial.id }, data: { trialUsedAt: now } });
       const run = await tx.agentRun.create({ data: { workspaceId: context.workspace.id, issueId: issue.id, seatId: seat?.id, userId: me, reason,
         runner: input.runner, runnerId: context.token?.runnerId ?? null, account: input.account, generation: input.generation,
         leaseUntil: seat ? new Date(now.getTime() + LEASE_MS) : null }, select: RUN });
@@ -748,6 +778,12 @@ async function finish(context: Caller, run: { id: string; issueId: string; seatI
   if (input.alsoFinish && input.outcome !== 'done') throw incomplete('exit_state_required', 'Other issues are finished with a run only when it is done', ['alsoFinish']);
 
   const also = input.alsoFinish ?? [];
+  // A batch inserts a separate run for each extra issue. Check both the runner that
+  // started this run and the one finishing it, since a seat can use several runners.
+  const runnerId = context.token?.runnerId;
+  if (also.length && await prisma.agentRunner.findFirst({ where: {
+    trialSeatId: { not: null }, OR: [{ runs: { some: { id: run.id } } }, ...(runnerId ? [{ id: runnerId }] : [])],
+  }, select: { id: true } })) throw trialScope();
   const extras = also.length ? await prisma.issue.findMany({ where: { workspaceId, OR: [{ id: { in: also } }, { issueKey: { in: also } }] }, select: { id: true } }) : [];
   if (extras.length !== also.length) throw new HandoffError('not_found', 'alsoFinish names an issue that is not in this workspace, or one issue twice', 404);
   const issueIds = [run.issueId, ...extras.map(extra => extra.id)];

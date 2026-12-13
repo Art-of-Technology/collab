@@ -374,29 +374,30 @@ test('runs: checkout, the lease, lost runs and who may clear them', async t => {
     assert.equal((await checkout(personToken, target))[0], 200);
   });
 
-  await t.test('a checkout waits for a reassignment or a retirement that is under way and then sees it', async () => {
-    /** Holds `change` open in a transaction, starts a checkout, shows it waits on `lock`, then lets the change commit. */
-    const during = async (change, lock, target, by) => {
-      let release, ready;
-      const held = new Promise(resolve => { release = resolve; }), locked = new Promise(resolve => { ready = resolve; });
-      const competing = raw.$transaction(async tx => { await change(tx); ready(); await held; }, { timeout: 15000 });
-      await locked;
-      const taking = checkout(by.token, target);
-      try {
-        const deadline = Date.now() + 5000;
-        let blocked = false;
-        while (!blocked && Date.now() < deadline) {
-          const rows = await raw.$queryRaw`SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE ${`%${lock}%`} AND pid <> pg_backend_pid()`;
-          blocked = rows.length > 0;
-          if (!blocked) await new Promise(resolve => setTimeout(resolve, 20));
-        }
-        assert.ok(blocked, `the checkout waits on ${lock}`);
-      } finally {
-        release();
-        await competing;
+  /** Holds `change` open in a transaction, starts a checkout, shows it waits on `lock`, then lets the change commit. */
+  const during = async (change, lock, target, by) => {
+    let release, ready;
+    const held = new Promise(resolve => { release = resolve; }), locked = new Promise(resolve => { ready = resolve; });
+    const competing = raw.$transaction(async tx => { await change(tx); ready(); await held; }, { timeout: 15000 });
+    await locked;
+    const taking = checkout(by.token, target);
+    try {
+      const deadline = Date.now() + 5000;
+      let blocked = false;
+      while (!blocked && Date.now() < deadline) {
+        const rows = await raw.$queryRaw`SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE ${`%${lock}%`} AND pid <> pg_backend_pid()`;
+        blocked = rows.length > 0;
+        if (!blocked) await new Promise(resolve => setTimeout(resolve, 20));
       }
-      return taking;
-    };
+      assert.ok(blocked, `the checkout waits on ${lock}`);
+    } finally {
+      release();
+      await competing;
+    }
+    return taking;
+  };
+
+  await t.test('a checkout waits for a reassignment or a retirement that is under way and then sees it', async () => {
     const reassigned = await issue(devA);
     await refused(during(tx => tx.issue.update({ where: { id: reassigned.id }, data: { assigneeId: person } }), '"Issue"%FOR UPDATE', reassigned, devA), 403, 'not_assigned');
     // Retiring a seat locks its row first, as here, and a retired seat takes nothing.
@@ -556,8 +557,8 @@ test('runs: checkout, the lease, lost runs and who may clear them', async t => {
 
   const { seat: shared } = await seats.createSeat({ workspaceId: 'w', actorId: owner, projectId: A, role: 'developer',
     ownerId: person, name: 'shared', byRunner: true, expiresInDays: 30 });
-  const runnerToken = async (name, kind, ownerId) => {
-    const runner = await raw.agentRunner.create({ data: { workspaceId: 'w', name, kind, ownerId, credentialHash: name, admittedAt: new Date() },
+  const runnerToken = async (name, kind, ownerId, trialSeatId) => {
+    const runner = await raw.agentRunner.create({ data: { workspaceId: 'w', name, kind, ownerId, trialSeatId, credentialHash: name, admittedAt: new Date() },
       select: { id: true, name: true, kind: true } });
     const token = 'collab_' + name;
     await raw.appToken.create({ data: { appId: 'agent-app', workspaceId: 'w', userId: shared.userId, runnerId: runner.id,
@@ -567,7 +568,36 @@ test('runs: checkout, the lease, lost runs and who may clear them', async t => {
   const local = await runnerToken('local', 'person', person);
   const pool = await runnerToken('stech-pool-1', 'company', null);
 
-  await t.test('a second run of a seat that has a running or waiting run is refused as seat_running', async () => {
+  await t.test('a trial waits for the owner leaving, then refuses the checkout without spending it', async () => {
+    const trial = await runnerToken('owner-leaving', 'company', null, shared.id);
+    const target = await issue(shared);
+    const change = (db, status) => db.workspaceMember.updateMany({ where: { workspaceId: 'w', userId: person }, data: { status } });
+    try {
+      await refused(during(tx => change(tx, false), '"WorkspaceMember"%FOR SHARE', target, trial), 403, 'runner_trial_scope');
+      assert.equal((await raw.agentRunner.findUniqueOrThrow({ where: { id: trial.runner.id } })).trialUsedAt, null);
+      assert.equal(await raw.agentRun.count({ where: { issueId: target.id } }), 0);
+    } finally { await change(raw, true); }
+  });
+
+  await t.test('only the authenticated runner spends its trial when three runners share a seat', async () => {
+    const trial = await runnerToken('one-run', 'company', null, shared.id);
+    const x = await issue(shared), y = await issue(shared);
+    const used = async () => (await raw.agentRunner.findUniqueOrThrow({ where: { id: trial.runner.id } })).trialUsedAt;
+    const open = (await checkout(local.token, x))[1].run;
+    await refused(checkout(trial.token, y), 409, 'seat_running');
+    assert.equal(await used(), null);
+    assert.equal((await act(local.token, open.id, 'close'))[0], 200);
+    const [status, { run }] = await call(runs.POST, trial.token, { body: { issue: y.issueKey, generation: 'g1', runner: pool.runner.name } });
+    assert.equal(status, 200);
+    assert.equal((await stored(run.id)).runnerId, trial.runner.id);
+    assert.ok(await used());
+    assert.equal((await act(trial.token, run.id, 'renew'))[0], 200);
+    assert.equal((await act(trial.token, run.id, 'close'))[0], 200);
+    await refused(checkout(trial.token, x), 409, 'runner_trial_used');
+    assert.equal((await checkout(pool.token, x))[0], 200);
+  });
+
+  await t.test('ordinary checkouts still work and a running or waiting seat is refused as seat_running', async () => {
     const x = await issue(shared), y = await issue(shared);
     const { run } = (await checkout(local.token, x))[1];
     await refused(checkout(pool.token, y), 409, 'seat_running');
@@ -576,6 +606,7 @@ test('runs: checkout, the lease, lost runs and who may clear them', async t => {
     assert.equal(await raw.agentRun.count({ where: { issueId: y.id } }), 0);
     assert.equal((await act(local.token, run.id, 'close'))[0], 200);
     assert.equal((await checkout(pool.token, y))[0], 200);
+    assert.equal((await raw.agentRunner.findUniqueOrThrow({ where: { id: pool.runner.id } })).trialUsedAt, null);
   });
 
   await t.test('a lost run does not hold its seat, and a hand-run seat is held like any other', async () => {
