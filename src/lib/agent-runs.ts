@@ -449,6 +449,7 @@ async function lockRunnerTrial(tx: Prisma.TransactionClient, context: Caller) {
  * project, with a 60 second lease, or a person, with none. An agent token that is not a seat starts none. The issue
  * moves to its project's first "in progress" status unless it is in one or the project has none. The reply names the
  * repository of the issue's project, so the runner needs none of its own, or null where Collab works none out.
+ * The runner identified by the token spends its trial only when the run commits. A lost lease never restores it.
  */
 export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 'token'>, input: z.infer<typeof checkoutSchema>) {
   const me = context.user.id;
@@ -556,7 +557,7 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
     }
     return started;
   } catch (error) {
-    // Different issues lock different rows, so two checkouts can pass the seat check together.
+    // The trial lock serializes one runner's checkouts. Different runners can still race for the same seat on different issues.
     const { code, meta } = error as Prisma.PrismaClientKnownRequestError;
     if (code === 'P2002') {
       if (Array.isArray(meta?.target) && meta.target.includes('seatId')) throw seatRunning();
