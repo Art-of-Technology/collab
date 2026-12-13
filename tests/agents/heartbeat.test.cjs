@@ -167,6 +167,20 @@ test('completion and cap', async () => {
   assert.deepEqual(await wakes(), ['bypass', 'capped']);
 });
 
+test('historical null reasons count toward the rolling cap until they expire', async () => {
+  const { sweepHeartbeat } = heartbeat();
+  for (const id of ['historical', 'mixed']) {
+    await issue(id);
+    await run(id, null, -1430);
+    await run(id, null, -180);
+    await run(id, id === 'mixed' ? 'child_done' : null, -120);
+  }
+  await sweepHeartbeat(now);
+  assert.deepEqual(await wakes(), []);
+  await sweepHeartbeat(at(10));
+  assert.deepEqual(await wakes(), ['historical', 'mixed']);
+});
+
 test('a role changed before locking cannot wake a lead waiting on a child', async () => {
   await issue('epic', { type: 'EPIC' });
   await run('epic', 'assigned', -150);
