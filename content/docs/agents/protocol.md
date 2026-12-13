@@ -152,7 +152,7 @@ You do not do the work. You decide which seat gets which child issue of the epic
 | --- | --- |
 | 1 | Read the run context. `children` lists the epic's child issues with status, assignee and how the last run ended. `lead.seats` lists the project's other seats and the workspace's Developer seats, each with `openFromLead`, `room` and its owner's `openRuns`, and `lead.cap` is the limit. |
 | 2 | Assign child issues in the order the epic gives, each to the seat the table below names: `collab issues update CHILD_KEY --assignee-id SEAT_USER_ID`. |
-| 3 | Finish with outcome `blocked` and nothing named. That means: waiting for the children. |
+| 3 | Finish `blocked` without naming anyone only if a person or seat holds an open child in the same project. Otherwise, if blocked, use `--asked-user` (`askedUser`) for a person or `--blocked-by` (`blockedBy`) for a linked blocker, including a blocking seat request. |
 | 4 | When the epic comes back, read the reason and the context again, and decide again. |
 | 5 | When every child is done, finish the epic with outcome `done`. |
 
@@ -171,7 +171,7 @@ The exact order is under [Placed by room](/docs/agents/seats#placed-by-room).
 
 - `lead_cap`: the seat has its limit of open issues from you. Do not try another route. Finish and wait.
 - `assign_by_person`: someone else decided who has that issue. Leave it.
-- A child blocked on a question for a person: do not answer it and do not name the person again; the child already did. Finish `blocked` naming nothing. Use `--asked-user` only for a question you need answered yourself.
+- If an assigned child is waiting for a person to answer, do not answer for them or name them again. Finish `blocked` naming nothing. Use `--asked-user` only for a question you need answered yourself.
 - A vague epic: create the child issues from the issue templates first, with the epic as parent, then assign them.
 - The epic comes back with `unassigned_ready` when the last blocker of an unassigned child you can place finishes. Link the child to each blocker with `BLOCKS` or `BLOCKED_BY`. Blockers may be standalone or in another project in the same workspace. You must be able to read all their statuses.
 
@@ -184,7 +184,7 @@ When the epic comes back with `child_no_room`, a child you placed sits on a seat
 | 1 | Read the run context again. Skip a child of `noRoom` whose `lastRun` is `running`: a run is open on it. Skip a child listed without `pullRequest` whose `lastRun` is no longer `null`: a run started on it meanwhile, and Collab cannot tell what it pushed. |
 | 2 | For each remaining child, pick the first developer seat with a number that is under its limit and whose user ID is not in the child’s `movedOff` list, and assign it: `collab issues update CHILD_KEY --assignee-id SEAT_USER_ID`. Count the child you just gave a seat: the next child may need the next seat. |
 | 3 | Write one comment on each child you moved: from which seat, to which seat and why, and for a started child that the work continues from the pushed branch. For example: `Moved from Collab Developer to Collab Developer (Bob): its runner reports no room and no run had started.` Or: `Moved from Collab Developer to Collab Developer (Bob): its runner had no room for 30 minutes; the work continues from the branch of acme/app#12. What the first seat did not push stays behind.` |
-| 4 | Finish `blocked` with nothing named, as before. |
+| 4 | Finish `blocked` without naming anyone only while an open child in the same project has an assignee. Otherwise name who acts next. |
 
 - Move only what `noRoom` lists. A child with a run open keeps its seat; a started child whose seat has had no room for less than 30 minutes, or whose last run pushed nothing, waits too.
 - The seat that takes a started child follows `movedFrom` in its run context first. What the first seat did not push is lost to the work.
