@@ -230,7 +230,7 @@ function NeedsYouRow({ item, workspaceSlug, reference, open, onToggle, onComplet
   </li>;
 }
 
-export type LoadMoreAction = (offset: number, after: string) => Promise<NeedsYouOverview>;
+export type LoadMoreAction = (offset: number, prefixHash: string) => Promise<NeedsYouOverview>;
 
 type PanelProps = {
   data: NeedsYouOverview;
@@ -246,7 +246,7 @@ export default function NeedsYouPanel(props: PanelProps) {
 }
 
 function Panel({ data, loadMoreAction, kind, kindHrefs, workspaceSlug, now }: PanelProps) {
-  const [page, setPage] = useState<{ source: NeedsYouOverview; items: NeedsYouItem[]; start: number } | null>(null);
+  const [page, setPage] = useState<{ source: NeedsYouOverview; items: NeedsYouItem[]; prefixHash: string; start: number } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const list = useRef<HTMLUListElement>(null);
@@ -268,7 +268,7 @@ function Panel({ data, loadMoreAction, kind, kindHrefs, workspaceSlug, now }: Pa
     setLoading(true);
     setError('');
     try {
-      const next = await loadMoreAction(visible.length, visible[visible.length - 1].id);
+      const next = await loadMoreAction(visible.length, page?.source === data ? page.prefixHash : data.prefixHash);
       if (next.kind === 'unavailable') {
         setError('Could not load more rows. Try again.');
       } else if (next.kind !== 'ready' || !next.items.length
@@ -277,7 +277,7 @@ function Panel({ data, loadMoreAction, kind, kindHrefs, workspaceSlug, now }: Pa
         setStatus('Needs you changed. Showing the first page again.');
         router.refresh();
       } else {
-        setPage({ source: data, items: [...visible, ...next.items], start: visible.length });
+        setPage({ source: data, prefixHash: next.prefixHash, items: [...visible, ...next.items], start: visible.length });
       }
     } catch {
       setError('Could not load more rows. Try again.');

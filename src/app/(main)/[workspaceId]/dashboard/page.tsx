@@ -63,14 +63,15 @@ async function loadOverview(workspaceSelector: string, search: OverviewSearch): 
       const dormant = search.dormant === "1";
       const viewer = { actorId, workspaceId: workspace.id };
       const selection = { ...viewer, scope, kind } as const;
-      async function loadMoreAction(offset: number, after: string) {
+      async function loadMoreAction(offset: number, prefixHash: string) {
         "use server";
-        if (!Number.isSafeInteger(offset) || offset <= 0 || offset % 20 !== 0 || typeof after !== "string" || !after) {
+        if (!Number.isSafeInteger(offset) || offset <= 0 || offset % 20 !== 0 ||
+          typeof prefixHash !== "string" || !/^[a-f0-9]{64}$/.test(prefixHash)) {
           return { kind: "denied" as const };
         }
         const current = await getAuthSession();
         if (current?.user?.id !== selection.actorId) return { kind: "denied" as const };
-        return loadNeedsYou({ ...selection, offset, after });
+        return loadNeedsYou({ ...selection, offset, prefixHash });
       }
       const startedAt = new Date();
       const unavailable = { kind: "unavailable" as const };

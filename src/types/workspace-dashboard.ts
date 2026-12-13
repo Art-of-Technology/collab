@@ -90,6 +90,7 @@ export type NeedsYouOverview = Panel<{
   generatedAt: string;
   oldestQuestion: { seatName: string; since: string } | null;
   items: NeedsYouItem[];
+  prefixHash: string; // Ordered row identities through this page, for detecting changes on Show more.
   counts: Record<NeedsYouFilter, number>;
   byProject: Record<string, number>;
   waitingSeats: Array<{ seatId: string; issueKey: string | null }>;
