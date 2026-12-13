@@ -350,7 +350,7 @@ export async function fetchSeats(credential: string, have: string[],
   const held = seats.length ? await prisma.appToken.findMany({ where: { runnerId: runner.id, userId: { in: seats.map(seat => seat.userId) }, isRevoked: false, tokenExpiresAt: { gt: now } },
     orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, tokenExpiresAt: true, createdAt: true } }) : [];
   const renewFrom = new Date(now.getTime() + RUNNER_RENEW_DAYS * 86_400_000);
-  const answer = [];
+  let answer = [];
   for (const { userId, ownerId: seatOwner, ...seat } of seats) {
     if (!seatOwner) continue;
     // The newest of the seat's tokens that the runner says it holds.
@@ -395,6 +395,18 @@ export async function fetchSeats(credential: string, have: string[],
       if (!(error instanceof HandoffError) || error.code === 'runner_refused') throw error;
       if (error.code !== 'owner_inactive') answer.push({ ...holding, problem: error.code });
     }
+  }
+  // A runner keeping a token skips the mint checks. Recheck the whole company response in one read
+  // so an owner leaving during this ask also drops held tokens and any fallback answers.
+  if (company && answer.length) {
+    const current = await prisma.agentSeat.findMany({ where: { ...mine, id: { in: answer.map(row => row.id) } },
+      select: { id: true, ownerId: true, userId: true } });
+    const original = new Map(seats.map(seat => [seat.id, seat]));
+    const eligible = new Set(current.filter(row => {
+      const seat = original.get(row.id);
+      return seat && seat.ownerId === row.ownerId && seat.userId === row.userId;
+    }).map(row => row.id));
+    answer = answer.filter(row => eligible.has(row.id));
   }
   return { runner: { id: runner.id, name: runner.name, workspaceId, ownerId }, seats: answer, ...(notStored.length > 0 && (company ? { notStored } : { refused: notStored })),
     ...(runsNotStored.length > 0 && { refusedRuns: runsNotStored }) };
