@@ -334,7 +334,11 @@ export async function fetchedBy(db: DB, userIds: string[]): Promise<Map<string, 
 /** All non-revoked token holders for each seat, with each runner's own reading. */
 export async function seatRunners(db: DB, seatIds: string[]) {
   const now = new Date();
-  const sources = await runnerRooms(db, seatIds, now);
+  return seatRunnerHolders(await runnerRooms(db, seatIds, now), now);
+}
+
+/** Use the same readings for a seat's capacity and its list of token holders. */
+export function seatRunnerHolders(sources: Awaited<ReturnType<typeof runnerRooms>>, now: Date) {
   return new Map(Array.from(sources, ([seatId, rows]) => [seatId, rows.filter(row => row.tokens).map(row => ({
     runnerId: row.id, name: row.name, kind: row.kind,
     tokenState: !row.usable ? 'expired' as const : row.usable > 1 ? 'renewing' as const : 'held' as const,
