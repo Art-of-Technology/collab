@@ -183,7 +183,7 @@ async function heartbeatCandidates(workspaceId: string, readableIssues: Prisma.I
       helpers: { select: { userId: true, approvedAt: true, assignedAt: true } },
       comments: { orderBy: { createdAt: 'desc' }, take: 1, select: { createdAt: true } },
       agentRuns: { orderBy: [{ startedAt: 'desc' }, { id: 'desc' }], take: 1, select: {
-        id: true, workspaceId: true, userId: true, outcome: true, endedAt: true,
+        id: true, workspaceId: true, userId: true, state: true, outcome: true, endedAt: true,
         seat: { select: { id: true, workspaceId: true, projectId: true, userId: true, name: true, role: true, ownerId: true } },
       } },
       agentWakes: { where: { workspaceId, reason: 'stalled' }, orderBy: { createdAt: 'desc' }, take: 1,
@@ -411,6 +411,13 @@ export async function loadNeedsYou({
     for (const row of candidates) {
       const { id, issueKey, title, project, assigneeId } = row;
       const run = row.agentRuns[0];
+      // Finish facts and answers belong to the earlier run snapshot. Defer a changed
+      // stop to the next refresh rather than showing an old ask or escalating a new one.
+      const stop = waiting.get(id);
+      if ((stop || run?.state === 'finished') && stop?.runId !== run?.id) {
+        waiting.delete(id);
+        continue;
+      }
       const seat = run?.seat;
       if (!seat || run.workspaceId !== workspaceId || seat.workspaceId !== workspaceId
         || (seat.projectId && seat.projectId !== project.id) || run.userId !== assigneeId || seat.userId !== assigneeId

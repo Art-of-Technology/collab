@@ -10,7 +10,7 @@ const { JSDOM } = createRequire(require.resolve('isomorphic-dompurify'))('jsdom'
 const now = new Date('2026-11-21T12:00:00Z');
 const date = days => new Date(now.getTime() + days * 86400000);
 const plain = value => JSON.parse(JSON.stringify(value));
-let db, raw, loadNeedsYou, runs;
+let db, raw, loadNeedsYou, runs, beforeHeartbeatRead;
 const env = {};
 const forgeReader = { readForgeBindings: async () => [] };
 
@@ -39,7 +39,12 @@ before(async () => {
   await raw.workspaceMember.createMany({ data: ['owner-a', 'owner-b'].map(userId => ({ workspaceId: 'work', userId, role: 'MEMBER' })) });
   await raw.rolePermission.create({ data: { workspaceId: 'work', role: 'MEMBER', permission: 'VIEW_TASKS' } });
   const visibility = load('src/lib/issue-visibility.ts').issueVisibilityExtension(Prisma.dmmf.datamodel.models);
-  const prisma = raw.$extends(visibility);
+  const prisma = raw.$extends(visibility).$extends({ query: { issue: {
+    async findMany({ args, query }) {
+      if (args.select?.agentWakes && beforeHeartbeatRead) await beforeHeartbeatRead();
+      return query(args);
+    },
+  } } });
   const permissions = load('src/lib/permissions.ts', { './prisma': { prisma } }, { console });
   const deps = { '@/lib/prisma': { prisma }, zod: require('zod'), '@/lib/permissions': permissions, '@/lib/agent-tokens': {} };
   const handoffs = load('src/lib/agent-handoffs.ts', { ...deps, 'node:crypto': require('node:crypto'),
@@ -721,4 +726,32 @@ test('clear stale escalation', async t => {
   t.after(() => raw.agentSeat.update({ where: { id: 'owned-seat' }, data: { projectId: 'project' } }));
   await raw.agentSeat.update({ where: { id: 'owned-seat' }, data: { projectId: null } });
   assert.deepEqual(await reasons(at(1)), [['person', 'question', true]]);
+});
+
+test('a new run between reads cannot inherit an ask or escalate a person wait', async t => {
+  env.COLLAB_HEARTBEAT = 'enabled';
+  t.after(() => {
+    beforeHeartbeatRead = undefined;
+    return raw.project.update({ where: { id: 'project' }, data: { agentMode: 'handoffs' } });
+  });
+  await raw.project.update({ where: { id: 'project' }, data: { agentMode: 'seats' } });
+  const finish = async (issueId, days, askedUser) => {
+    const run = await raw.agentRun.create({ data: { workspaceId: 'work', issueId, userId: 'seat-user', seatId: 'owned-seat',
+      generation: 'test', runner: 'test', reason: 'child_done', startedAt: date(days), endedAt: date(days + 0.01),
+      state: 'finished', outcome: 'blocked' } });
+    await raw.issueActivity.create({ data: { workspaceId: 'work', projectId: 'project', itemId: issueId, userId: 'seat-user',
+      action: 'AGENT_RUN_FINISHED', createdAt: run.endedAt, details: JSON.stringify({ runId: run.id, askedUser }) } });
+  };
+  for (const id of ['new-ask', 'old-ask']) {
+    await issue(id);
+    await finish(id, -0.9);
+    await finish(id, -0.6, id === 'old-ask' ? 'viewer' : undefined);
+  }
+  beforeHeartbeatRead = async () => {
+    beforeHeartbeatRead = undefined;
+    await finish('new-ask', -0.3, 'viewer');
+    await finish('old-ask', -0.3);
+  };
+  assert.deepEqual((await read()).items, []);
+  assert.deepEqual((await read()).items.map(row => [row.issue.id, row.kind]), [['new-ask', 'question'], ['old-ask', 'over_cap']]);
 });
