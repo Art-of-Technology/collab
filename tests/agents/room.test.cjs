@@ -424,6 +424,18 @@ test('room: a runner reports room for its seats, and a read gives a number, no r
     assert.deepEqual([(await listed()).room.room, (await row(lone.id)).room, await seats.noRoomDue(prisma, lone)], [45, 45, null]);
   });
 
+  await t.test("room per runner: an expired company token stays listed without interrupting personal renewal", async () => {
+    await report(personal, 45);
+    await report(company, 90);
+    await prisma.appToken.updateMany({ where: { runnerId: pool.id, userId: lone.userId }, data: { tokenExpiresAt: new Date(0) } });
+    await runners.renewRunnerTokens({ workspaceId: 'w', actorId: owner, runnerId: laptop.id });
+    const holders = (await runners.seatRunners(prisma, [lone.id])).get(lone.id);
+    assert.deepEqual(Array.from(holders, r => [r.runnerId, r.tokenState]), [[pool.id, 'expired']]);
+    const reading = (await listed()).room;
+    assert.deepEqual([reading.room, reading.runner?.id, (await row(lone.id)).room, await seats.noRoomDue(prisma, lone)],
+      [45, laptop.id, 45, null]);
+  });
+
   await t.test("room per runner: the spell opens when no runner has room, and a removed, stale or tokenless runner's figure is not counted", async () => {
     await report(company, 0);
     await report(personal, 0);
