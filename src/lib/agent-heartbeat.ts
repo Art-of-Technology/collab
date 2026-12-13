@@ -139,6 +139,15 @@ export async function sweepHeartbeat(now = new Date()) {
       for (const seat of seats) await sweepSeat(tx, workspaceId, seat, now);
     }, { timeout: 30_000 }).catch(error => errors.push(error));
   }
+  // Home uses waitsOn above. Load the mail path only when due, outside the wake transactions.
+  if (now.getUTCHours() >= 8 && process.env.RESEND_API_KEY?.trim()) {
+    try {
+      const { sendHeartbeatSummaries } = await import('@/lib/agent-heartbeat-summary');
+      await sendHeartbeatSummaries(workspaces.map(row => row.workspaceId), now);
+    } catch {
+      errors.push(new Error('Needs you summary failed'));
+    }
+  }
   if (errors.length) throw new AggregateError(errors, 'Heartbeat failed in one or more workspaces');
 }
 

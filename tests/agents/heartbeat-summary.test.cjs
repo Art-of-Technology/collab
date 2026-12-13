@@ -8,7 +8,7 @@ const at = minutes => new Date(+now + minutes * 60_000);
 const env = { NEXT_PUBLIC_APP_URL: 'https://app.example.test', RESEND_API_KEY: 'fake' };
 const globals = { URL, Date, console, process: { env } };
 const sent = [];
-let db, raw, sweep, afterRead;
+let db, raw, sweep, afterRead, confirmed;
 
 before(async () => {
   db = await seatsDatabase();
@@ -33,7 +33,7 @@ before(async () => {
     '@/lib/forge/reader': { readForgeBindings: async () => [] },
     '@/lib/email': { ...load('src/lib/email.ts', { 'server-only': {} }), sendEmail: async mail => {
       sent.push(mail);
-      return { success: true };
+      return { success: confirmed };
     } },
   };
   deps['@/lib/agent-seats'] = load('src/lib/agent-seats.ts', { ...deps, '@/lib/agent-handoffs': {}, '@/lib/issue-assignee': {} }, globals);
@@ -46,7 +46,7 @@ before(async () => {
     if (afterRead && result.kind === 'ready' && result.items.length) await afterRead(input.actorId);
     return result;
   } };
-  summary.sendHeartbeatSummaries = (...args) => load('src/lib/agent-heartbeat-summary.ts', deps, globals).sendHeartbeatSummaries(...args);
+  Object.assign(summary, load('src/lib/agent-heartbeat-summary.ts', deps, globals));
   sweep = heartbeat.sweepHeartbeat;
 });
 after(() => db?.stop());
@@ -54,6 +54,7 @@ beforeEach(async () => {
   env.COLLAB_HEARTBEAT = 'enabled';
   sent.length = 0;
   afterRead = null;
+  confirmed = true;
   await raw.workspaceMember.updateMany({ data: { status: true } });
   await raw.notificationPreferences.deleteMany();
   await raw.projectProductOwner.deleteMany();
@@ -79,7 +80,16 @@ test('one summary per person per UTC day', async () => {
   await raw.projectProductOwner.createMany({ data: ['owner', 'second'].map(userId => ({ projectId: 'work', userId, addedById: 'owner' })) });
   await stop('ASK-1', 'named');
   await stop('QUIET-2');
+  await stop('CAP-4');
+  for (const minutes of [-120, -110]) await raw.agentRun.create({ data: {
+    workspaceId: 'work', userId: 'dev', seatId: 'seat', issueId: 'CAP-4', runner: 'test', generation: 'g',
+    state: 'finished', outcome: 'blocked', startedAt: at(minutes), endedAt: at(minutes + 1), reason: 'stalled',
+  } });
+  await raw.agentWake.deleteMany({ where: { issueId: 'CAP-4' } });
   await issue('DUE-3', 'owner', 'other');
+  await issue('OWN-5', 'owner');
+  await raw.issue.update({ where: { id: 'OWN-5' }, data: { dueDate: null } });
+  await raw.issueRelation.create({ data: { sourceIssueId: 'OWN-5', targetIssueId: 'ASK-1', relationType: 'BLOCKS' } });
   await sweep(at(-1));
   assert.equal(sent.length, 0);
   await Promise.all([sweep(now), sweep(now)]);
@@ -89,6 +99,8 @@ test('one summary per person per UTC day', async () => {
     for (const body of [mail.text, mail.html]) {
       assert.ok(body.includes('https://app.example.test/work/issues/ASK-1'));
       assert.ok(body.includes('https://app.example.test/work/issues/QUIET-2'));
+      assert.ok(body.includes('https://app.example.test/work/issues/CAP-4'));
+      assert.equal(body.includes('/work/issues/OWN-5'), mail.to === 'owner@example.test');
       assert.equal(body.includes('/other/issues/DUE-3'), mail.to === 'owner@example.test');
     }
     assert.doesNotMatch(mail.html, /<ASK-1>/);
@@ -131,4 +143,24 @@ test('recheck access', async () => {
   assert.deepEqual(sent.map(m => m.to), ['owner@example.test']);
   assert.match(sent[0].text, /work\/issues\/VISIBLE-1/);
   assert.doesNotMatch(JSON.stringify(sent), /PRIVATE|REVOKED|MUTED/);
+});
+
+test('do not retry an unconfirmed handoff', async () => {
+  await issue('DUE-1', 'owner');
+  confirmed = false;
+  await sweep(now);
+  await sweep(at(10));
+  assert.equal(sent.length, 1);
+});
+
+test('recheck workspace permission after loading Home', async () => {
+  await issue('PRIVATE-1', 'second');
+  let revoked = false;
+  afterRead = async () => {
+    await raw.rolePermission.deleteMany({ where: { workspaceId: 'work', permission: 'VIEW_TASKS' } });
+    revoked = true;
+  };
+  await sweep(now);
+  assert.equal(revoked, true);
+  assert.equal(sent.length, 0);
 });
