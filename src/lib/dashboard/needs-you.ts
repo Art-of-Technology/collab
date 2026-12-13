@@ -7,11 +7,13 @@ import { issueReadAccessWhere } from '@/lib/issue-finder';
 import { checkUserPermission, Permission } from '@/lib/permissions';
 import { postWorkspaceAccessWhere } from '@/lib/post-access';
 import { prisma } from '@/lib/prisma';
-import type { DashboardScope, NeedsYouItem, NeedsYouKind, NeedsYouOverview } from '@/types/workspace-dashboard';
+import type { DashboardScope, NeedsYouFilter, NeedsYouItem, NeedsYouKind, NeedsYouOverview } from '@/types/workspace-dashboard';
 
 const day = 86_400_000;
 const projectSelect = { id: true, slug: true, name: true, color: true } as const;
-const kindOrder = { question: 0, review: 0, failed: 1, due: 2 };
+const kindOrder = { question: 0, review: 0, failed: 1, due: 2, own_issue: 2 };
+const filterOf = (kind: NeedsYouKind) => kind === 'own_issue' ? 'due' : kind;
+const statusSelect = { status: true, statusValue: true, projectStatus: { select: { category: true, isFinal: true } } } as const;
 const issueKeyPattern = '[A-Z][A-Z0-9]*-\\d+';
 const issueKey = new RegExp(`^${issueKeyPattern}$`, 'i');
 const listItem = /^[ \t]*(?:\d+[.)]|[-*+])[ \t]+/;
@@ -164,7 +166,7 @@ export async function loadNeedsYou({
   actorId: string;
   workspaceId: string;
   scope: DashboardScope;
-  kind?: NeedsYouKind;
+  kind?: NeedsYouFilter;
   now?: Date;
 }): Promise<NeedsYouOverview> {
   if (!actorId || !workspaceId) return { kind: 'denied' };
@@ -201,21 +203,15 @@ export async function loadNeedsYou({
         )
     `;
     const issues = await prisma.issue.findMany({
-      where: {
-        ...readableIssues,
-        OR: [
-          { assigneeId: actorId, dueDate: { lt: dueBefore } },
-          { id: { in: runCandidates.map(row => row.id) } },
-        ],
-      },
+      where: { ...readableIssues, id: { in: runCandidates.map(row => row.id) } },
       select: {
-        id: true, issueKey: true, title: true, project: { select: projectSelect }, assigneeId: true, createdAt: true, dueDate: true,
-        status: true, statusValue: true, projectStatus: { select: { category: true, isFinal: true } },
+        id: true, issueKey: true, title: true, project: { select: projectSelect }, assigneeId: true, createdAt: true, type: true,
+        ...statusSelect,
         helpers: { select: { userId: true, approvedAt: true, assignedAt: true } },
         // An open run is unique per issue and is always the latest. Fetch the latest before testing its outcome.
         agentRuns: { orderBy: [{ startedAt: 'desc' }, { id: 'desc' }], take: 1, select: {
           id: true, workspaceId: true, userId: true, state: true, outcome: true, startedAt: true, endedAt: true, leaseUntil: true,
-          seat: { select: { id: true, name: true, userId: true, ownerId: true, projectId: true, workspaceId: true } },
+          seat: { select: { id: true, role: true, retiredAt: true, name: true, userId: true, ownerId: true, projectId: true, workspaceId: true } },
         } },
       },
     });
@@ -227,6 +223,7 @@ export async function loadNeedsYou({
       startedAt: Date;
       endedAt: Date;
     }>();
+    const leadEpics = new Map<string, NeedsYouItem['issue']>();
     const due: Array<{ issue: NeedsYouItem['issue']; since: Date }> = [];
     const add = (kind: NeedsYouKind, issue: NeedsYouItem['issue'], since: Date, details: Partial<NeedsYouItem> = {}) => {
       rows.push({ kind, id: `${kind}:${issue.id}`, issue, since: since.toISOString(), seat: null,
@@ -234,14 +231,18 @@ export async function loadNeedsYou({
         pullRequestUrl: null, runId: null, canAct: false, ...details });
     };
 
-    for (const { id, issueKey, title, project, assigneeId, createdAt, dueDate, status, statusValue, projectStatus, helpers, agentRuns } of issues) {
+    for (const { id, issueKey, title, project, assigneeId, createdAt, type, status, statusValue, projectStatus, helpers, agentRuns } of issues) {
       const issue = { id, issueKey, title, project };
       const done = isStopIssueDone({ projectStatus, statusValue, status });
-      if (!(projectStatus?.isFinal ?? done) && assigneeId === actorId && dueDate && dueDate < dueBefore) {
-        due.push({ issue, since: dueDate });
-      }
       const run = agentRuns[0];
       if (!run || run.workspaceId !== workspaceId) continue;
+      if (!done && type === 'EPIC' && run.state === 'finished' && run.outcome === 'blocked' && run.endedAt
+        && run.seat?.role === 'lead' && !run.seat.retiredAt && run.seat.workspaceId === workspaceId
+        && (run.seat.projectId === null || run.seat.projectId === project.id)
+        && assigneeId === run.seat.userId && run.userId === assigneeId
+        && run.endedAt >= lastAssigned({ assigneeId, createdAt, helpers })) {
+        leadEpics.set(id, issue);
+      }
       const seat = run.seat?.workspaceId === workspaceId && run.seat.projectId === project.id ? run.seat : null;
       if (!run.endedAt && (run.state === 'lost' || (run.leaseUntil && run.leaseUntil < now))) {
         if (scope === 'all' || assigneeId === actorId || seat?.ownerId === actorId) {
@@ -253,6 +254,67 @@ export async function loadNeedsYou({
         || !run.endedAt || (run.outcome !== 'blocked' && run.outcome !== 'in_review')) continue;
       if (run.endedAt >= lastAssigned({ assigneeId, createdAt, helpers })) {
         waiting.set(id, { issue, seat, runId: run.id, startedAt: run.startedAt, endedAt: run.endedAt });
+      }
+    }
+
+    // Read only link endpoints here. An unreadable blocker cannot establish readiness,
+    // and an unreadable waiter must neither appear nor cause an assignment to appear.
+    const assignments = await prisma.issue.findMany({
+      where: {
+        ...readableIssues, assigneeId: actorId,
+        OR: [
+          { dueDate: { lt: dueBefore } },
+          { parentId: { in: [...leadEpics.keys()] } },
+          { sourceRelations: { some: { relationType: 'BLOCKS' } } },
+          { targetRelations: { some: { relationType: 'BLOCKED_BY' } } },
+        ],
+      },
+      select: {
+        id: true, issueKey: true, title: true, project: { select: projectSelect }, parentId: true, dueDate: true,
+        ...statusSelect, assigneeId: true, createdAt: true,
+        helpers: { where: { userId: actorId }, select: { userId: true, approvedAt: true, assignedAt: true } },
+        sourceRelations: { where: { relationType: { in: ['BLOCKS', 'BLOCKED_BY'] } }, select: { relationType: true, targetIssueId: true } },
+        targetRelations: { where: { relationType: { in: ['BLOCKS', 'BLOCKED_BY'] } }, select: { relationType: true, sourceIssueId: true } },
+      },
+    });
+    const personal = assignments.filter(row => !isStopIssueDone(row) && !row.projectStatus?.isFinal).map(row => {
+      const blockers = new Set<string>();
+      const waiters = new Set<string>();
+      for (const link of row.sourceRelations) (link.relationType === 'BLOCKS' ? waiters : blockers).add(link.targetIssueId);
+      for (const link of row.targetRelations) (link.relationType === 'BLOCKED_BY' ? waiters : blockers).add(link.sourceIssueId);
+      return { row, blockers, waiters };
+    });
+    const linkedIds = [...new Set(personal.flatMap(({ blockers, waiters }) => [...blockers, ...waiters]))];
+    const linked = linkedIds.length ? await prisma.issue.findMany({
+      where: { ...readableIssues, id: { in: linkedIds } },
+      select: {
+        id: true, issueKey: true, title: true, projectId: true, ...statusSelect,
+        assignee: { select: { agentSeat: { select: { workspaceId: true, projectId: true, retiredAt: true } } } },
+      },
+    }) : [];
+    const byId = new Map(linked.map(row => [row.id, row]));
+    for (const { row, blockers, waiters } of personal) {
+      if ([...blockers].some(id => {
+        const blocker = byId.get(id);
+        return !blocker || !isStopIssueDone(blocker);
+      })) continue;
+      const { id, issueKey, title, project, parentId, dueDate } = row;
+      const issue = { id, issueKey, title, project };
+      const visible: NonNullable<NeedsYouItem['waiters']> = [];
+      const epic = parentId && leadEpics.get(parentId);
+      if (epic && epic.project.id === project.id) visible.push({ id: epic.id, issueKey: epic.issueKey, title: epic.title });
+      for (const waiterId of waiters) {
+        const waiter = byId.get(waiterId);
+        const seat = waiter?.assignee?.agentSeat;
+        if (!waiter || !seat || seat.retiredAt || seat.workspaceId !== workspaceId || (seat.projectId && seat.projectId !== waiter.projectId)
+          || isStopIssueDone(waiter) || (epic && epic.id === waiterId)) continue;
+        visible.push({ id: waiter.id, issueKey: waiter.issueKey, title: waiter.title });
+      }
+      if (visible.length) {
+        visible.sort((a, b) => (a.issueKey ?? a.id).localeCompare(b.issueKey ?? b.id));
+        add('own_issue', issue, lastAssigned(row), { waiters: visible, dueDate: dueDate?.toISOString() ?? null });
+      } else if (dueDate && dueDate < dueBefore) {
+        due.push({ issue, since: dueDate });
       }
     }
 
@@ -383,14 +445,14 @@ export async function loadNeedsYou({
     const counts = { question: 0, review: 0, failed: 0, due: 0 };
     const byProject = new Map<string, number>();
     for (const row of rows) {
-      counts[row.kind]++;
+      counts[filterOf(row.kind)]++;
       const projectId = row.issue.project.id;
       byProject.set(projectId, (byProject.get(projectId) ?? 0) + 1);
     }
     const oldest = rows.find(row => row.ask !== 'none');
-    const items = rows.filter(row => !kind || row.kind === kind)
+    const items = rows.filter(row => !kind || filterOf(row.kind) === kind)
       .sort((a, b) => kindOrder[a.kind] - kindOrder[b.kind] || Number(a.ask === 'none') - Number(b.ask === 'none')
-        || a.since.localeCompare(b.since) || a.id.localeCompare(b.id)).slice(0, 20);
+        || (a.dueDate ?? a.since).localeCompare(b.dueDate ?? b.since) || a.id.localeCompare(b.id)).slice(0, 20);
     const reviewProjects = [...new Set(items.filter(item => item.kind === 'review').map(item => item.issue.project.id))];
     const repoProjects = { ...projectWhere, id: { in: reviewProjects } } satisfies Prisma.ProjectWhereInput;
     const [connections, github, assign, forgeBindings] = await Promise.all([

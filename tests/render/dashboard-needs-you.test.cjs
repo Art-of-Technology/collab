@@ -41,7 +41,7 @@ test('each chip is a link that keeps the scope and shows its exact count', () =>
   const section = document.querySelector('#needs-you');
   assert.match(section.querySelector('h2').textContent, /Needs you\s+79/);
   const chips = [...section.querySelectorAll('nav a')];
-  assert.deepEqual(chips.map(link => link.textContent.trim()), ['All 79', 'From seats 53', 'Reviews 24', 'Failed runs 0', 'Due 2']);
+  assert.deepEqual(chips.map(link => link.textContent.trim()), ['All 79', 'From seats 53', 'Reviews 24', 'Failed runs 0', 'My issues 2']);
   const urls = chips.map(link => new URL(link.getAttribute('href'), 'https://collab.example.test'));
   assert.deepEqual(urls.map(url => url.searchParams.get('kind')), [null, 'question', 'review', 'failed', 'due']);
   for (const { searchParams } of urls) {
@@ -387,4 +387,35 @@ test('single comments and the next step fallback keep the bounded question previ
       assert.doesNotMatch(row(0).textContent, /outside preview/);
     });
   }
+});
+
+test('one assignment shows who waits', () => {
+  const dueDate = '2026-11-22T00:05:00.000Z';
+  const assignment = makeItem('own_issue', 'rel-1', {
+    seat: null, runId: null, canAct: false, question: null, dueDate,
+    waiters: [{ id: 'one', issueKey: 'REL-2', title: 'Publish' }, { id: 'two', issueKey: 'OPS-3', title: 'Deploy' }],
+  });
+  const document = JSDOM.fragment(renderToStaticMarkup(React.createElement(panel.default, {
+    workspaceSlug: 'work', now, kindHrefs: { all: '?', due: '?kind=due' },
+    data: { kind: 'ready', counts: { question: 0, review: 0, failed: 0, due: 1 }, items: [assignment] },
+  })));
+  assert.equal(document.querySelectorAll('li').length, 1);
+  const row = document.querySelector('li');
+  assert.match(row.textContent, /REL-2.*Publish.*OPS-3.*Deploy/);
+  assert.equal(row.querySelector('time').textContent, 'due tomorrow');
+  assert.deepEqual([...row.querySelectorAll('a')].map(a => a.getAttribute('href')).sort(),
+    ['/work/issues/OPS-3', '/work/issues/REL-1', '/work/issues/REL-2']);
+});
+
+test('an overdue assignment distinguishes its deadline from assignment age', () => {
+  const twoDaysAgo = '2026-11-19T12:00:00.000Z';
+  const fields = { seat: null, runId: null, canAct: false, question: null };
+  const document = JSDOM.fragment(renderToStaticMarkup(React.createElement(panel.default, {
+    workspaceSlug: 'work', now, kindHrefs: { all: '?', due: '?kind=due' },
+    data: { kind: 'ready', counts: { question: 0, review: 0, failed: 0, due: 2 }, items: [
+      makeItem('own_issue', 'late', { ...fields, since: '2026-11-16T12:00:00.000Z', dueDate: twoDaysAgo }),
+      makeItem('own_issue', 'undated', { ...fields, since: twoDaysAgo, dueDate: null }),
+    ] },
+  })));
+  assert.deepEqual([...document.querySelectorAll('time')].map(time => time.textContent), ['Due 2 d ago', '2 d ago']);
 });
