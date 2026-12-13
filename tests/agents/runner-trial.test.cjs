@@ -77,13 +77,24 @@ test('one seat for a company trial', async t => {
     assert.equal((await row('member')).trial.seatId, undefined);
     const first = await fetch([], { rooms: [room(chosen), room(next)], state: 'working' });
     assert.deepEqual(Array.from(first.seats, seat => seat.id), [chosen.id]);
+    assert.equal(first.runner.kind, 'company');
+    assert.equal(first.runner.ownerId, null);
+    assert.equal(first.seats[0].ownerId, 'member');
     assert.ok(first.seats[0].token);
     assert.deepEqual(Array.from(first.refused), [next.id]);
     const held = [first.seats[0].tokenId];
     assert.deepEqual((await prisma.agentSeatRoom.findMany()).map(r => r.seatId), [chosen.id]);
     const kept = await fetch(held);
     assert.deepEqual(Array.from(kept.seats, seat => seat.id), [chosen.id]);
+    assert.equal(kept.seats[0].ownerId, 'member');
     assert.equal(kept.seats[0].token, undefined);
+    const where = { userId_workspaceId: { userId: chosen.userId, workspaceId: 'w' } };
+    await prisma.workspaceMember.update({ where, data: { status: false } });
+    try {
+      const paused = await fetch();
+      assert.deepEqual(Array.from(paused.seats, seat => [seat.id, seat.ownerId, seat.problem, seat.token]),
+        [[chosen.id, 'member', 'paused', undefined]]);
+    } finally { await prisma.workspaceMember.update({ where, data: { status: true } }); }
     await status(false);
     try {
       assert.equal((await fetch(held)).seats.length, 0);
@@ -135,6 +146,8 @@ test('one seat for a company trial', async t => {
       rooms: [room(chosen), room(next)], ended: [run, sibling].map(r => ({ run: r.id, program: 'test' })),
     });
     assert.equal(ended.seats.length, 0);
+    assert.equal(ended.runner.kind, 'company');
+    assert.equal(ended.runner.ownerId, null);
     assert.deepEqual(Array.from(ended.refused), [chosen.id, next.id]);
     assert.deepEqual(Array.from(ended.refusedRuns), [sibling.id]);
     assert.equal((await prisma.agentRun.findUniqueOrThrow({ where: { id: run.id } })).program, 'test');

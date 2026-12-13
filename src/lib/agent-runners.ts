@@ -419,8 +419,10 @@ export async function fetchSeats(credential: string, have: string[],
   const renewFrom = new Date(now.getTime() + RUNNER_RENEW_DAYS * 86_400_000);
   let answer = [];
   const deliver = !trialSeatId || (await trialDelivery(prisma, runner.id, trialSeatId)).deliver;
-  for (const { userId, ownerId: seatOwner, ...seat } of deliver ? seats : []) {
+  for (const { userId, ownerId: seatOwner, ...details } of deliver ? seats : []) {
     if (!seatOwner) continue;
+    // A company runner can hold seats owned by different people. A personal runner already names its owner.
+    const seat = company ? { ...details, ownerId: seatOwner } : details;
     // The newest of the seat's tokens that the runner says it holds.
     const kept = held.find(token => token.userId === userId && have.includes(token.id));
     if (kept && kept.tokenExpiresAt && kept.tokenExpiresAt > renewFrom) {
@@ -518,7 +520,8 @@ export async function fetchSeats(credential: string, have: string[],
     answer = answer.filter(row => eligible.has(row.id));
   }
   const trial = trialSeatId ? await trialDelivery(prisma, runner.id, trialSeatId) : null;
-  return { runner: { id: runner.id, name: runner.name, workspaceId, ownerId, ...(trial && { trial: { seatId: trialSeatId, usedAt: trial.usedAt } }) },
+  return { runner: { id: runner.id, name: runner.name, workspaceId, ownerId, ...(company && { kind: 'company' as const }),
+    ...(trial && { trial: { seatId: trialSeatId, usedAt: trial.usedAt } }) },
     seats: trial && !trial.deliver ? [] : answer, ...(notStored.length > 0 && { refused: notStored }),
     ...(runsNotStored.length > 0 && { refusedRuns: runsNotStored }) };
 }
