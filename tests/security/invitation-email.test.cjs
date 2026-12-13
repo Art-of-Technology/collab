@@ -86,24 +86,26 @@ test('Swarm service forwards the Resend key and leaves the default sender to the
   assert.equal(JSON.parse(f.calls[0][1].body).from, DEFAULT_SENDER);
 });
 
+// A refused send: Resend's answer, what was sent, and the one line it must leave.
+const token = '7f3c9a51e2d84b06a5c7';
+const url = `https://collab.example.test/workspace-invitation/${token}`;
+const email = { to: 'recipient@example.test', subject: 'Private subject', html: `<p>Accept: ${url}</p>`, text: 'Private text' };
+const refused = 'The email service did not accept the message. Please retry from workspace invitations.';
+const lines = f => f.logs.map(([line, fields]) => [line, { ...fields }]);
+const send = async (status, answer, logged, sent = email, env = {}) => {
+  const f = fixture({ env, response: answer instanceof Response ? answer : new Response(answer, { status }) });
+  const result = await f.sendEmail(sent);
+  assert.equal(result.success, false, answer);
+  assert.equal(result.error, refused, answer);
+  assert.equal(f.calls.length, 1, 'no automatic resend after rejection');
+  // One line, with these fields and no other.
+  assert.deepEqual(lines(f), [['Resend email request failed', logged]], String(answer));
+};
+
 test("a refused send logs the status and Resend's error name, never its message", async () => {
   // Resend's message is free text. It may repeat what it was sent, such as the subject, the token of a link or the
   // recipient, in another case and inside a longer word. So it is never logged, and nor is any other part of the answer.
-  // The name is logged only when it is a short code of lower-case letters and underscores, and is not a value that was sent.
-  const token = '7f3c9a51e2d84b06a5c7';
-  const url = `https://collab.example.test/workspace-invitation/${token}`;
-  const email = { to: 'recipient@example.test', subject: 'Private subject', html: `<p>Accept: ${url}</p>`, text: 'Private text' };
-  const refused = 'The email service did not accept the message. Please retry from workspace invitations.';
-  const lines = f => f.logs.map(([line, fields]) => [line, { ...fields }]);
-  const send = async (status, answer, logged, sent = email, env = {}) => {
-    const f = fixture({ env, response: answer instanceof Response ? answer : new Response(answer, { status }) });
-    const result = await f.sendEmail(sent);
-    assert.equal(result.success, false, answer);
-    assert.equal(result.error, refused, answer);
-    assert.equal(f.calls.length, 1, 'no automatic resend after rejection');
-    // One line, with these fields and no other.
-    assert.deepEqual(lines(f), [['Resend email request failed', logged]], String(answer));
-  };
+  // The name is logged only when it is a short code of lower-case letters and underscores, and holds no value that was sent.
   // A name that is logged: with a message and without one, whatever else the answer holds.
   for (const [status, answer, name] of [
     // What Resend answers when the sender's domain is not verified.
@@ -141,6 +143,62 @@ test("a refused send logs the status and Resend's error name, never its message"
   ]) {
     await send(status, answer, { status }, sent, env);
   }
+});
+
+test('a name that holds a value that was sent is not logged, whatever its case or what stands between its letters', async () => {
+  // A code can hold a whole value that was sent inside a longer name, such as the subject `daily_summary` in
+  // `refused_daily_summary`. The value is then on the line, and criterion 2 says it never is. So a name is left out when
+  // the letters of the key, the recipient, the subject or a body are in it in the same order, whatever their case and
+  // whatever else either has between them.
+  for (const [answer, sent = email, env = {}] of [
+    // The subject: as the name, inside a longer name, in another case, with spaces for underscores, and with nothing.
+    ['{"name":"daily_summary"}', { ...email, subject: 'Daily Summary' }],
+    ['{"name":"refused_daily_summary"}', { ...email, subject: 'Daily Summary' }],
+    ['{"name":"daily_summary_refused"}', { ...email, subject: 'daily summary' }],
+    ['{"name":"refused_daily_summary_x"}', { ...email, subject: 'Daily, summary!' }],
+    ['{"name":"refuseddailysummary"}', { ...email, subject: 'DaIlY sUmMaRy' }],
+    // The key with its digits left out, the recipient, and both bodies. The letters of an HTML tag are letters too.
+    ['{"name":"re_test_resend_key"}', email, { RESEND_API_KEY: 're_Test_Resend_Key_7351' }],
+    ['{"name":"x_re_test_resend_key_x"}', email, { RESEND_API_KEY: 're_Test_Resend_Key_7351' }],
+    ['{"name":"refused_recipient_example_test"}'],
+    ['{"name":"refusedrecipientexampletest"}'],
+    ['{"name":"refused_private_text"}'],
+    ['{"name":"refusedprivatetext"}'],
+    ['{"name":"refused_pprivatewordsp"}', { ...email, html: '<p>Private words</p>' }],
+    ['{"name":"pprivatewordsp_refused"}', { ...email, html: '<p>Private words</p>' }],
+    // A short value that a name Resend documents happens to hold.
+    ['{"name":"validation_error"}', { ...email, subject: 'Error' }],
+  ]) {
+    await send(422, answer, { status: 422 }, sent, env);
+  }
+  // The names Resend documents are logged for the emails Collab sends: no value of theirs has its letters in one.
+  const link = 'https://collab.weez.boo/weezboo/issues/CLB-1575';
+  const label = 'CLB-1575: Collab email is refused by Resend: sender domain weezboo.com is not verified';
+  for (const sent of [
+    // The daily summary.
+    { to: 'person@weezboo.com', subject: '1 issue in Collab is waiting for you',
+      text: `Open the issue below to see what it needs from you.\n\n${label}\n${link}`,
+      html: `<p>Open the issue below to see what it needs from you.</p><ul><li><a href="${link}">${label}</a></li></ul>` },
+    { to: 'person@weezboo.com', subject: '11 issues in Collab are waiting for you', text: `Open each issue below to see what it needs from you.\n\n${label}\n${link}`, html: '<p>Open each issue below to see what it needs from you.</p>' },
+    // The notice that a seat stopped.
+    { to: 'person@weezboo.com', subject: 'CLB-1575: Collab Developer Key GLM is waiting for you to do something',
+      text: `The run stopped. The next step is one only you can take.\n\n1. Open the issue.\n\nSee the issue: ${link}`,
+      html: `<div style="font-family: Arial, sans-serif;"><p>The run stopped. The next step is one only you can take.</p><p>1. Open the issue.<a href="${link}">${link}</a></p></div>` },
+    // An invitation, and an email without a plain text body.
+    { to: 'person@weezboo.com', subject: 'Jo Bloggs invited you to join Acme',
+      text: `Jo Bloggs invited you to join Acme on Collab.\n\nAccept invitation: ${url}\n\nThis invitation expires in 7 days.`,
+      html: `<div style="font-family: Arial, sans-serif;"><h2>You've been invited to join Acme</h2><p>Jo Bloggs has invited you to collaborate on Collab.</p><p>Or copy and paste this URL into your browser:</p><a href="${url}">${url}</a></div>` },
+    { to: 'person@weezboo.com', subject: 'Ready', html: '<p>Ready</p>' },
+  ]) {
+    for (const [status, name] of [
+      [403, 'validation_error'], [401, 'missing_api_key'], [401, 'restricted_api_key'], [403, 'suspended_api_key'],
+      [429, 'rate_limit_exceeded'], [500, 'application_error'], [503, 'service_unavailable'],
+    ]) {
+      await send(status, `{"name":"${name}","message":"private provider detail"}`, { status, name }, sent);
+    }
+  }
+  // A value with no letters, such as a body of numbers, has nothing a name can hold.
+  await send(403, '{"name":"validation_error"}', { status: 403, name: 'validation_error' }, { ...email, text: '123 456' });
 });
 
 test('unsuccessful headers report rejection without leaking provider details or retrying', async () => {

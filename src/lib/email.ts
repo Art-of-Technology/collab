@@ -29,13 +29,17 @@ export async function sendEmail({
     });
     if (!response.ok) {
       // Resend's own name for the refusal (https://resend.com/docs/api-reference/errors). It is logged only when the
-      // body is JSON whose name is a code of at most 64 lower-case letters and underscores, and not a value that was sent.
+      // body is JSON whose name is a code of at most 64 lower-case letters and underscores, and holds no value that was
+      // sent. A name holds one when the letters of the key, the recipient, the subject or a body are in it in the same
+      // order, whatever their case and whatever else either has between them, such as spaces, digits or underscores.
       // Nothing else of the answer is logged: the message is free text and may repeat what was sent, the key, the
       // recipient, the subject or a body, whole or in part, and the same goes for any other field.
       // A body that is not JSON, or that cannot be read, leaves the line as the status alone.
       const refusal = await response.json().catch(() => null);
       const name = typeof refusal?.name === 'string' ? refusal.name : '';
-      const isErrorName = /^[a-z_]{1,64}$/.test(name) && ![apiKey, to, subject, html, text].some(part => part?.toLowerCase() === name);
+      const letters = (value: string) => value.toLowerCase().replace(/[^a-z]/g, '');
+      const sent = [apiKey, to, subject, html, text].map(part => part ? letters(part) : '');
+      const isErrorName = /^[a-z_]{1,64}$/.test(name) && !sent.some(part => part && letters(name).includes(part));
       console.error('Resend email request failed', isErrorName ? { status: response.status, name } : { status: response.status });
       return { success: false, error: 'The email service did not accept the message. Please retry from workspace invitations.' };
     }
