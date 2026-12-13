@@ -121,6 +121,49 @@ test('one summary per person per UTC day', async () => {
   assert.match(sent.find(m => m.to === 'named@example.test').text, /work\/issues\/ASK-1/);
 });
 
+test('a later sweep wins the daily claim while the first is composing', async () => {
+  await issue('DUE-1', 'owner');
+  let deliveriesBeforeResume;
+  afterRead = async () => {
+    afterRead = null;
+    await sweep(at(10));
+    deliveriesBeforeResume = sent.length;
+  };
+  await sweep(now);
+  assert.equal(deliveriesBeforeResume, 1);
+  assert.equal(sent.length, 1);
+});
+
+test('a named person with personal work gets no seat asks routed to product owners', async () => {
+  await raw.projectProductOwner.create({ data: { projectId: 'work', userId: 'owner', addedById: 'owner' } });
+  await stop('ASK-1', 'named');
+  await issue('DUE-2', 'named');
+  await sweep(now);
+  assert.deepEqual(sent.map(m => m.to).sort(), ['named@example.test', 'owner@example.test']);
+  assert.match(sent.find(m => m.to === 'owner@example.test').text, /work\/issues\/ASK-1/);
+  const personal = sent.find(m => m.to === 'named@example.test');
+  assert.match(personal.text, /work\/issues\/DUE-2/);
+  assert.doesNotMatch(JSON.stringify(personal), /ASK-1/);
+});
+
+test('the summary counts visible issues and explains the daily email', async () => {
+  await issue('ONE-1', 'owner');
+  await issue('TWO-2', 'owner');
+  await issue('THREE-3', 'second');
+  await sweep(now);
+  assert.deepEqual(sent.map(m => m.subject).sort(), [
+    '1 issue in Collab is waiting for you',
+    '2 issues in Collab are waiting for you',
+  ]);
+  for (const mail of sent) {
+    for (const body of [mail.text, mail.html]) {
+      assert.match(body, /answer, review or take action/);
+      assert.match(body, /once a day/);
+      assert.match(body, /turn off email notifications/);
+    }
+  }
+});
+
 test('empty disabled or opted out', async () => {
   await sweep(now);
   await issue('DUE-1', 'owner');
