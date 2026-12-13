@@ -134,6 +134,15 @@ test('workspace member writes', async t => {
       assert.deepEqual(await read('bob', tx), { role: 'OWNER', status: false });
       assert.deepEqual(await read('carol', tx), { role: 'MEMBER', status: true });
     });
+
+    // A promotion that commits first also makes newly authorized changes possible.
+    actorId = 'sam';
+    const promote = tx => tx.workspaceMember.update({ where: { id: 'm-sam' }, data: { role: 'ADMIN' } });
+    const switched = await pending(promote, () => patch('carol', false));
+    assert.equal(switched.status, 200);
+    await prisma.$transaction(async tx => {
+      assert.deepEqual(await read('carol', tx), { role: 'MEMBER', status: false });
+    });
   });
   await t.test('rank change stops stale writes', async t => {
     actorId = 'admin';
@@ -215,5 +224,14 @@ test('workspace member writes', async t => {
     }
     await assert.rejects(action('agent', true), { message });
     assert.equal((await read('agent')).status, false);
+
+    // Once the only shared membership is gone, none of the paths should identify an agent.
+    await prisma.workspaceMember.delete({ where: { id: 'm-agent' } });
+    for (const handler of [patch, byUser]) {
+      assert.equal((await handler('agent', true)).status, 404);
+    }
+    await assert.rejects(action('agent', true), { message: 'Member not found' });
+    assert.equal(await read('agent'), null);
+    assert.equal(await prisma.appAuditLog.count(), 0);
   });
 });
