@@ -55,6 +55,7 @@ import { isValidNewIssuePrefix } from "@/lib/shared-issue-key-utils";
 import { GitConnections } from "@/components/git-providers/GitConnections";
 import { GitHubOAuthConnection } from "@/components/github/GitHubOAuthConnection";
 import { IssueTrash } from "@/components/issues/IssueTrash";
+import { ProductOwnersField } from "@/components/agents/ProductOwnersField";
 import { AgentModeSettings } from "@/components/agents/AgentModeSettings";
 
 interface ProjectSettingsClientProps {
@@ -790,7 +791,12 @@ export default function ProjectSettingsClient({
             </div>
           )}
 
-          {activeTab === "agents" && <AgentModeSettings workspaceId={currentWorkspace?.id ?? project.workspaceId ?? workspaceId} projectSlug={projectSlug} />}
+          {activeTab === "agents" && (
+            <div className="space-y-8">
+              <AgentModeSettings workspaceId={currentWorkspace?.id ?? project.workspaceId ?? workspaceId} projectSlug={projectSlug} />
+              <ProductOwnersField key={`${workspaceId}/${projectSlug}`} workspaceId={workspaceId} projectSlug={projectSlug} />
+            </div>
+          )}
 
           {activeTab === "trash" && <IssueTrash workspaceId={currentWorkspace?.id ?? project.workspaceId ?? workspaceId} projectId={project.id} />}
 
