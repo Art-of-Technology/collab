@@ -28,13 +28,23 @@ Choose the scope before you enter a code. For a first test, use **One-seat trial
 
 ### One-seat trial
 
-1. Check that the trial feature has been released. For the first company pool test, wait for the operator to confirm the matching account, program and one-start limit in the pool. The person signing in must agree to use a company-paid account.
+1. Check that the trial feature has been released. If using the Stech pool, follow [the pool preparation steps](#first-stech-pool-test) before pairing.
 2. Open **Agents**, then **Runners**. Under **Company runners**, select **One-seat trial**.
-3. In **Trial seat**, choose the seat. For the first Stech pool test, use a seat that belongs to one project. Skip **Whole workspace** because Stech needs a project key to start the run. Match the project, seat name, role and ID with the operator. Stop if the seat is missing or any detail differs.
+3. In **Trial seat**, choose the seat. Match the project, seat name, role and ID with the operator. Stop if the seat is missing or any detail differs.
 4. Start pairing on the trusted company machine. Enter its code in **Company runner code** within 15 minutes, then choose **Connect**. If the reply is unclear, refresh the list and look for that machine before retrying.
 5. Check for **1 run available** beside the selected seat. **Seat unavailable** means this runner cannot start a run. It will never substitute another seat.
-6. **Trial used** means the first run started. That run can finish. A failed start that saved no run leaves the trial available. A run that stops early, loses its lease or has its issue deleted still counts.
+6. **Trial used** means the first run started. That run can finish. If no run was saved, Collab keeps its allowance. A run that stops early, loses its lease or has its issue deleted still counts.
 7. To stop the test, choose **Remove**, then **Remove runner**. This disconnects the machine and revokes the tokens it fetched. Other runners stay connected.
+
+### First Stech pool test
+
+Collab can run a trial on its own. When using Stech, the two products enforce separate limits. Wait for release approval in both products. Keep everyone signed out of the pool during setup.
+
+1. The Stech owner checks that the pool space has never run work. Turn off automatic joining, allow members to opt out and limit concurrent runs to one. Choose a project seat without paid fallback. Skip **Whole workspace** because Stech requires a project key.
+2. The member checks **Put my account in the pool** on **My space**. The owner confirms the account is company-paid. Consent and sign-in are separate steps.
+3. Under **One-start trial**, the owner selects the project seat, account and program, confirms the selection and chooses **Arm trial**. Choose **Refresh trial status** and verify the selection and **Waiting for the member to sign in on My space**. Stop on a mismatch or an unclear reply.
+4. Match the ID in Collab to the ID that Stech shows **before the parentheses**. The value in parentheses is Stech’s own ID. Pair the same seat in Collab using the steps above. Once both selections match, the member signs in to the selected program on **My space**. Only the account holder signs in.
+5. Stech counts a start even if the attempt fails. Check both statuses before any retry. **Stop trial** prevents future starts and keeps the selection. It cannot reopen the pool.
 
 ### All eligible seats
 
