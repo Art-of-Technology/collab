@@ -33,7 +33,7 @@ curl -H "Authorization: Bearer $COLLAB_TOKEN" https://collab.example.com/api/app
 ## The loop
 
 1. Read the inbox. If it is empty, wait and read again. Nothing is pushed to a runner.
-2. Check out the first issue. On `409`, do not retry it: try the next issue of the same read. The exception is `repository_required`: keep that issue and try it again at the next read of the inbox after a seat pick or project default resolves.
+2. Check out the first issue. On `409 seat_running`, stop checking out issues for this seat and read its inbox again later. On `409 repository_required`, keep the issue and try again after a seat pick or project default resolves. For other `409` replies, try the next issue of the same read.
 3. Start a fresh session for the issue. Give it the issue key, the run id, the generation and the repository the checkout named. Put the [instructions](#the-instructions) from the run context at its start, in their order.
 4. Renew the lease while the session lives. A lease lasts 60 seconds from each renewal; renew well inside that.
 5. The session reads the run context, does the work and finishes the run with an exit note.
@@ -82,13 +82,14 @@ Reading the inbox also tells Collab the seat is alive. A release seat that has n
 
 ## Check an issue out: POST runs
 
-Needs `issues:write`. All three fields are required.
+Needs `issues:write`. The first three fields are required.
 
 | Field | Type | What it is |
 | --- | --- | --- |
 | `issue` | text, up to 128 | The issue's key or id. |
 | `generation` | text, up to 128 | A value the runner makes up for this run, such as a UUID. Every later call on the run repeats it. |
 | `runner` | text, up to 64 | The name of the program that runs the session. It is stored with the run. |
+| `account` | optional plain text, up to 64 characters | A label for the account used for this run, such as `ops-3`. People can see it on the run. Never send credentials or secrets. |
 
 ```json
 { "issue": "AA-12", "generation": "5b1f0c1e-6f0a-4a57-9a43-2f1f6f1f0a11", "runner": "my-runner 1.0" }
@@ -116,6 +117,7 @@ The checkout moves the issue to the project's first active "in progress" status.
 | 403 | `not_assigned` | The issue is assigned to someone else. |
 | 403 | `seat_required` | The token is an agent token that is not a seat. |
 | 409 | `repository_required` | Several repositories are connected and neither the seat's pick nor the project default resolves. Ask an administrator to choose a default in Project settings. The checkout can be repeated once a pick or default resolves, and `collab seat run` 0.14.3 and later waits for the issue rather than leaving it alone. |
+| 409 | `seat_running` | This seat already has a running or waiting run, possibly on another runner. Wait and check the inbox later. A lost run holds only its own issue. |
 | 409 | `already_running` | A run is open on the issue. Take the next issue; do not retry. |
 | 409 | `needs_person` | The open run on the issue is lost. The runner that holds it closes it, or a person clears it. |
 
@@ -598,22 +600,22 @@ Room is the percent of allowance a seat has left on the program it would run nex
 
 Both `state` and `rooms` are optional. In an entry of `rooms`, all three fields are required.
 
-- **Only percentages and program names are sent.** No login, account, plan or billing detail is ever sent: a runner has no field to put one in, and any other key is refused.
+- **Room reports carry only the seat ID, percentage and program name.** Keep the optional account label on checkout. Collab refuses extra keys in a room report.
 - Collab stores a figure with the time it arrived, by its own clock. Send the figures with every call: a figure at least 15 minutes old counts as unknown.
-- A seat that is retired and made again, or given another project, role or owner, starts with no figure. A figure stays when its person's runner is replaced, because it is the same person's allowance: send the figures with your first call after pairing.
+- A seat that is retired and made again, or given another project, role or owner, starts with no figure. Send the figures with your first call after pairing.
 - A call without `state` and `rooms` stores no state and no figure, and is answered exactly as before.
 - A value outside the table is `400 invalid_request`, and a body over 64 KiB is `413 body_too_large`. Nothing of that call is stored and no seats are answered.
 - A figure for a seat that this call's answer does not list is not stored. The call is still answered, and the answer names those seats' ids under `refused`. That happens when a seat was retired since your last call: stop running it, as in step 5.
 
-What Collab makes of it:
+Collab keeps reports separately for each runner. When several runners serve a seat, the largest recent figure from a working runner with a usable token counts. Each runner’s reading follows these rules.
 
 | A seat reads as | When |
 | --- | --- |
 | A number | Its figure is newer than 15 minutes and above 0, and its runner called within the last 10 minutes and did not say `paused` or `disk_full`. |
-| No room | No runner is connected for the seat's person, or the runner has not called for 10 minutes (offline), or it said `paused` or `disk_full`, or the seat's fresh figure is `0`. |
+| No room | No runner is connected, or the runner has not called for 10 minutes (offline), or it said `paused` or `disk_full`, or the seat's fresh figure is `0`. |
 | Unknown | The seat is run by hand, or its runner is connected, online and working but no figure was sent or the figure is at least 15 minutes old. |
 
-A runner that never sent a `state` counts as working. What a runner says about itself comes before the figure: the seat of a paused runner has no room, however new its figure is.
+A runner that never sent a `state` counts as working. What a runner says about itself comes before the figure: a paused runner has no room, however new its figure is.
 
 Eligible work can move after a seat has had no room: see [When a seat has had no room for 10 minutes](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes). Keep sending `state` and the figures with every call, also while you are paused or at your cap.
 
@@ -650,7 +652,7 @@ A fetched token lasts 30 days. Once it has a week or less left, your next ask ca
 - Start using the new token. Your first request with it ends the one before, so the seat is never without a valid token.
 - Until you use it, the old token keeps working to its own expiry. A renewal nobody picks up is shown to people as "Renewal not picked up"; it stops nothing.
 - A token also ends when a second newer one is made for the same seat: you hold at most two usable tokens for a seat.
-- A runner that is away for the whole week comes back to an expired token. Ask with what you hold: a seat whose token ran out gets a new one. While it is out, the seat's work waits and whoever files a request for it is told.
+- A runner that is away for the whole week comes back to an expired token. Ask with what you hold: a seat whose token ran out gets a new one. The seat can still run elsewhere if another runner has a usable token.
 
 Nothing is renewed for a seat run by hand. Those tokens keep the expiry they were made with.
 
@@ -674,7 +676,7 @@ curl -X POST -H "Authorization: Bearer $RUNNER_CREDENTIAL" https://collab.exampl
 { "revokedTokens": 2 }
 ```
 
-- Every token this runner fetched is revoked at once, and the credential is refused from then on: `401 runner_refused`. Its seats show no runner until a runner is connected again.
+- Every token this runner fetched is revoked at once, and the credential is refused from then on: `401 runner_refused`. Other runners keep their tokens.
 - Saying it twice, or with an unknown credential, is `401 runner_refused`.
 - A machine that is lost says nothing. Expiry is the backstop for that: its tokens stop within 30 days.
 - A runner that comes back pairs again and is connected again.
