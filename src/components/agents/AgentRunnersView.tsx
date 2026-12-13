@@ -157,7 +157,7 @@ export function AgentRunnersView({ workspaceId, me, people }: Props) {
         : <div className="overflow-x-auto rounded-lg border">
           <table className="w-full text-left text-sm">
             <thead><tr className="border-b">
-              <th className="p-3">Runner</th><th className="p-3">Last seen</th><th className="p-3">State</th><th className="p-3">Seats</th>
+              <th className="p-3">Runner</th><th className="p-3">Last seen</th><th className="p-3">State</th><th className="p-3">Eligible seats</th>
               {list.mayManageCompany && <th className="p-3"><span className="sr-only">Actions</span></th>}
             </tr></thead>
             <tbody>{list.company.map(runner => <tr key={runner.id} className="border-b last:border-0">

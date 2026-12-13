@@ -97,9 +97,9 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
       ...seat, customRole: customRole?.name ?? null, project: project?.name ?? null, noRunner: runner && !fetched.has(account),
       // The name of the runner of the seat's person, for everyone; the room only for who may see it.
       runner: runnerOf(seat.ownerId)?.name ?? null,
-      runners: (holders?.get(seat.id) ?? []).map(({ runnerId, name, tokenState, room }) => ({
+      ...(runner && { runners: (holders?.get(seat.id) ?? []).map(({ runnerId, name, tokenState, room }) => ({
         runnerId, name, tokenState, room: maySeeRoom(seat.ownerId) ? room : null,
-      })),
+      })) }),
       room: maySeeRoom(seat.ownerId) ? seatRoom({ byRunner: runner, room, roomProgram, roomAt }, runnerOf(seat.ownerId), now) : null,
       // The person whose sign-in runs the seat; null when no person's subscription pays for it.
       owner: owner ? owner.name || owner.email || owner.id : null,

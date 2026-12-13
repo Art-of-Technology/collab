@@ -68,7 +68,6 @@ export function AgentSeatsView({ workspace, seats, projects, tab, handoffs, canM
       const one = !byRunner && !!room && new Set(own.map(seat => seat.room && figure(seat.room))).size === 1;
       // Seats that are all unknown differ only in why: the card says "unknown" once and each seat keeps its reason.
       const unknown = !byRunner && !one && own.every(seat => seat.room?.kind === 'unknown');
-      // The heading says who pays for the seats' sessions: the person's own sign-in, or an API key the runner holds.
       return <section key={ownerId ?? ''} aria-label={owner ?? 'No owner (API key)'} className="rounded-lg border">
       <div className="space-y-2 p-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -91,7 +90,7 @@ export function AgentSeatsView({ workspace, seats, projects, tab, handoffs, canM
             </span>)}
             {!seat.runners?.length && !one && seat.room && <span className="block font-normal">{unknown && seat.room.kind === 'unknown'
               ? <span className="text-xs text-muted-foreground">{seat.room.reason}</span> : <Room room={seat.room} />}</span>}
-            {seat.noRunner && <span className="block text-xs font-normal text-amber-600 dark:text-amber-400">No runner yet: its work waits until its owner connects a <Link className="underline" href={`${base}/agents/runners`}>runner</Link></span>}
+            {seat.noRunner && <span className="block text-xs font-normal text-amber-600 dark:text-amber-400">No runner yet. Work waits for a personal or company <Link className="underline" href={`${base}/agents/runners`}>runner</Link></span>}
             {seat.tokenExpired && <span className="block text-xs font-normal text-amber-600 dark:text-amber-400">Token expired: its <Link className="underline" href={`${base}/agents/runners`}>runner</Link> has not asked since, so its work waits</span>}</th>
           <td className="p-3">{seat.project ?? WHOLE_WORKSPACE}</td>
           <td className="space-y-2 p-3">{seat.working.length ? seat.working.map(run => <div key={run.id}>{issue(run.issueId, run.issueKey, run.title)}
