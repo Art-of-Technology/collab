@@ -30,7 +30,7 @@ Choose the scope before you enter a code. For a first test, use **One-seat trial
 
 1. Check that the trial feature has been released. For the first company pool test, wait for the operator to confirm the matching account, program and one-start limit in the pool. The person signing in must agree to use a company-paid account.
 2. Open **Agents**, then **Runners**. Under **Company runners**, select **One-seat trial**.
-3. In **Trial seat**, choose the seat. Check the project, name, role and ID. If the seat is missing, check its eligibility before continuing.
+3. In **Trial seat**, choose the seat. For the first Stech pool test, use a seat that belongs to one project. Skip **Whole workspace** because Stech needs a project key to start the run. Match the project, seat name, role and ID with the operator. Stop if the seat is missing or any detail differs.
 4. Start pairing on the trusted company machine. Enter its code in **Company runner code** within 15 minutes, then choose **Connect**. If the reply is unclear, refresh the list and look for that machine before retrying.
 5. Check for **1 run available** beside the selected seat. **Seat unavailable** means this runner cannot start a run. It will never substitute another seat.
 6. **Trial used** means the first run started. That run can finish. A failed start that saved no run leaves the trial available. A run that stops early, loses its lease or has its issue deleted still counts.

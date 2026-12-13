@@ -529,6 +529,10 @@ A seat's status change, assignment, comment, mention and ack can now reach peopl
 
 ## A runner fetches its seats
 
+A company response sets `runner.kind` to `company` and `runner.ownerId` to null. Use the `ownerId` on each seat, including held seats and responses with a `problem`. Two seats on the same runner can have different owners. A personal response still identifies its owner with `runner.ownerId`.
+
+Collab can return a seat with a null `project` for work across a workspace. A runner that needs a project key must skip that seat. For the first Stech trial, select a seat belonging to one project in both products.
+
 For a [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial), the response adds `runner.trial` with `seatId` and `usedAt`. A null `usedAt` means the allowance is unused. The first committed checkout sets it. A response can contain at most that seat, including on refresh or renewal. An empty list never authorizes a substitute.
 
 After first use, only a running or waiting trial run can still receive its seat. Finish that run alone. A batch with `alsoFinish` is refused with `403 runner_trial_scope` when the trial started the run or submits the batch. The runner can report the program only for its own run. A used trial contributes no capacity to another start. Ordinary company and personal runners omit `runner.trial`.
