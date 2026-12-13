@@ -42,6 +42,11 @@ export function ActivityItem({ activity, itemType = "issue" }: ActivityItemProps
               {activity.allowance.owner}&apos;s allowance{activity.allowance.program && ` · ${activity.allowance.program}`}
             </Badge>
           )}
+          {activity.runner && (
+            <Badge variant="outline" className="min-h-5 max-w-full break-all px-2 text-[10px] font-normal text-collab-400">
+              {activity.runner.kind === "company" ? "Company runner" : "Runner"} &quot;{activity.runner.name}&quot;{activity.account && ` · account ${activity.account}`}
+            </Badge>
+          )}
         </div>
 
         {/* The checked facts of a run's exit note, above the note */}

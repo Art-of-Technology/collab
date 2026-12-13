@@ -92,11 +92,17 @@ export async function GET(
     const isRun = (action: string) => action === 'AGENT_RUN_FINISHED' || action === 'AGENT_RUN_LOST';
     const runIds = parsed.filter(({ activity, details }) => isRun(activity.action) && typeof details?.runId === 'string').map(({ details }) => details.runId as string);
     const runs = runIds.length ? await prisma.agentRun.findMany({ where: { id: { in: runIds }, issueId },
-      select: { id: true, program: true, seat: { select: { owner: { select: { name: true } } } } } }) : [];
-    const allowanceOf = (runId: unknown) => {
+      select: {
+        id: true, program: true, seat: { select: { owner: { select: { name: true } } } },
+        account: true, agentRunner: { select: { name: true, kind: true } },
+      } }) : [];
+    const runDetails = (runId: unknown) => {
       const run = runs.find(found => found.id === runId);
       const owner = run?.seat?.owner?.name?.trim().split(/\s+/)[0];
-      return run && owner ? { owner, program: run.program } : null;
+      return {
+        allowance: run && owner ? { owner, program: run.program } : null,
+        ...(run?.agentRunner && { runner: run.agentRunner, account: run.account }),
+      };
     };
 
     // Transform to expected format
@@ -104,7 +110,7 @@ export async function GET(
       id: activity.id,
       action: activity.action,
       details,
-      ...(isRun(activity.action) && { allowance: allowanceOf(details?.runId) }),
+      ...(isRun(activity.action) && runDetails(details?.runId)),
       createdAt: activity.createdAt.toISOString(),
       fieldName: activity.fieldName,
       oldValue: activity.oldValue,

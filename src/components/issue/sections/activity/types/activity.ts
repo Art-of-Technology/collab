@@ -6,6 +6,8 @@ export interface ActivityStatusRef {
   iconName?: string | null;
 }
 
+export interface RunnerInfo { name: string; kind: string }
+
 export interface IssueActivity {
   id: string;
   action: string;
@@ -17,6 +19,8 @@ export interface IssueActivity {
   // Status change FK relations — proper displayName from DB
   oldStatus?: ActivityStatusRef | null;
   newStatus?: ActivityStatusRef | null;
+  runner?: RunnerInfo;
+  account?: string | null;
   // On a run's entry: whose allowance the run used, and the program when its runner reported one (CLB-779).
   allowance?: { owner: string; program: string | null } | null;
   user: {
