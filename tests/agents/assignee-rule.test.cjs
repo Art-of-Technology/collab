@@ -114,6 +114,18 @@ test('who may be assigned an issue is one rule on every path that sets an assign
     assert.deepEqual(entries.map(row => [row.userId, row.fieldName, row.newValue]), [[planner, 'assignee', lead]]);
   });
 
+  for (const field of ['type', 'parentId']) {
+    await t.test(`planner cannot change ${field} while handing off an epic`, async () => {
+      const before = await planIssue();
+      const change = field === 'type' ? 'TASK' : (await planIssue()).id;
+      const response = await item.PATCH(request('PATCH', { assigneeId: lead, [field]: change }), asPlanner, at(before.id));
+      assert.equal(response.status, 403, await response.text());
+      assert.deepEqual(await stored({ id: before.id }), before);
+      assert.equal(await prisma.issueAssignee.count({ where: { issueId: before.id } }), 0);
+      assert.equal(await prisma.issueActivity.count({ where: { itemId: before.id } }), 0);
+    });
+  }
+
   await t.test('refuse other placements', async () => {
     const parent = await planIssue();
     for (const [data, target] of [
