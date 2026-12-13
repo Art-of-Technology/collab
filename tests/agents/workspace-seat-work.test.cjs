@@ -121,9 +121,6 @@ test('a workspace seat works the issues assigned to it in any project (CLB-615)'
   });
 
   await t.test('it checks out an issue of any project, with that project\'s repository; a project seat is still refused outside its project', async () => {
-    const [status, reply] = await checkout(wsDev, inB);
-    assert.equal(status, 200, JSON.stringify(reply));
-    assert.equal(reply.repository.name, 'acme/Beta');
     const [statusA, replyA] = await checkout(wsDev, inA);
     assert.equal(statusA, 200, JSON.stringify(replyA));
     assert.equal(replyA.repository.name, 'acme/Alpha');
@@ -135,6 +132,9 @@ test('a workspace seat works the issues assigned to it in any project (CLB-615)'
     const [finished, done] = await call(one.PATCH, wsDev.token, { method: 'PATCH', body: { event: 'finish', generation: `g-${inA.issueKey}`, outcome: 'done', note },
       params: { id: replyA.run.id } });
     assert.equal(finished, 200, JSON.stringify(done));
+    const [status, reply] = await checkout(wsDev, inB);
+    assert.equal(status, 200, JSON.stringify(reply));
+    assert.equal(reply.repository.name, 'acme/Beta');
   });
 
   await t.test('it writes in the projects where it works, and nowhere else', async () => {

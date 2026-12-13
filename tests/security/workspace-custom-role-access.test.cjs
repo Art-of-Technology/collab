@@ -14,6 +14,7 @@ function fixture(role = 'OWNER') {
   }
   const update = (table, where, data) => { state.writes.push([table, clone(where), clone(data)]); const rows = state[table].filter(row => match(row, where)); for (const row of rows) Object.assign(row, clone(data)); return { count: rows.length }; };
   const prisma = {
+    $queryRaw: async () => [...state.members, { userId: actor.id }],
     account: { findUnique: async () => state.mapping ? { user: { ...actor, accounts: [{ id: 'mapping' }] } } : null },
     user: { findUnique: async ({ where }) => where.id === actor.id ? { ...actor } : null },
     workspace: { findUnique: async () => ({ ownerId: state.owner ? 'actor' : 'owner' }) },

@@ -123,6 +123,8 @@ test('the repository of the issue\'s project comes with the checkout and the run
     accessToken: Buffer.from(personToken).toString('base64'), scopes } });
 
   const checkout = async (who, target, generation = 'g1') => {
+    // Each repository choice is tried in a fresh session on the same seat.
+    if (who.id) await raw.agentRun.updateMany({ where: { seatId: who.id, issueId: { not: target.id }, endedAt: null, state: 'running' }, data: { state: 'stopped', endedAt: new Date() } });
     const reply = await runs.POST(new Request('https://collab.test/api', { method: 'POST', headers: { Authorization: `Bearer ${who.token ?? who}` },
       body: JSON.stringify({ issue: target.issueKey, generation, runner: 'test' }) }), { params: Promise.resolve({}) });
     return [reply.status, await reply.json()];
