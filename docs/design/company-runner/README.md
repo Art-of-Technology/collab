@@ -52,6 +52,13 @@ Use the runner list and seat data below for the two views in Q8. Gate the manage
 
 ### `schema` to `agent-runners`, `agent-runs`, `issue-run-view`
 
+Decision 25 adds two nullable fields to `AgentRunner` for an optional company trial. Both fields stay null on personal, pending and ordinary company runners.
+
+- `AgentRunner.trialSeatId` is the one selected seat. Admission sets it in the same update as the workspace. It cannot change afterwards. Keep this ID when a seat disappears. Clearing it would allow all eligible seats. Validate the workspace and the seat on admission, fetch and checkout. Retiring and reusing a seat name must never pass a trial to the replacement.
+- `AgentRunner.trialUsedAt` is the time of the first committed checkout. Set it in the transaction that creates the run. A rollback leaves the trial available. Updating or deleting the run, issue or seat cannot clear the time or start another run.
+
+Apply the reviewed migration before sending either field to a shared database. Decision 25 covers pull requests and review only.
+
 The schema in `prisma/schema.prisma` and the migration add `AgentRunner.kind` (`person` or `company`), `AgentRun.runnerId` and `AgentRun.account`. The new table `AgentSeatRoom` holds `seatId`, `runnerId`, `room`, `program` and `at`. The partial index is `AgentRun_one_live_per_seat`. See `tests/agents/seats-schema.test.cjs`.
 
 ### `workspaces-and-access` to `agent-runners`, `agents-ui`
