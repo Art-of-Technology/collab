@@ -435,6 +435,7 @@ model Workspace {
   owner               User                  @relation("WorkspaceOwner", fields: [ownerId], references: [id], onDelete: Cascade)
   invitations         WorkspaceInvitation[]
   members             WorkspaceMember[]
+  transfers           WorkspaceTransfer[]
 
   // New unified Issue system relationships
   projects Project[]
@@ -488,6 +489,19 @@ model WorkspaceMember {
   slackId      String?
 
   @@unique([userId, workspaceId])
+}
+
+// One dated handover of a workspace's primary ownership (CLB-1071). The user IDs are kept as plain text, not
+// relations, so history survives and never blocks an account's deletion; the workspace owns its history.
+model WorkspaceTransfer {
+  id              String    @id @default(cuid())
+  workspaceId     String
+  previousOwnerId String
+  newOwnerId      String
+  createdAt       DateTime  @default(now())
+  workspace       Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, createdAt])
 }
 
 model WorkspaceInvitation {
