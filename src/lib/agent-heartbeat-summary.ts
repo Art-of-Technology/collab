@@ -10,7 +10,7 @@ import type { NeedsYouItem } from '@/types/workspace-dashboard';
 
 const active = { OR: [{ isArchived: false }, { isArchived: null }] };
 const off = { emailNotificationsEnabled: false };
-const footer = 'To stop these emails, turn off email notifications in your Collab settings.';
+const footer = 'You get this email once a day while you have issues waiting for you. To stop these emails, turn off email notifications in your Collab settings.';
 
 // Discover candidates only. Neither a finish nor a product owner record grants issue access.
 async function candidates(workspaceIds: string[]) {
@@ -105,10 +105,13 @@ async function sendSummary(id: string, userId: string, workspaceIds: Set<string>
     id, workspaceId, action: 'agent.heartbeat.summary', createdAt: now,
   }] });
   if (!claim.count) return;
-  const subject = 'Needs you in Collab';
+  const subject = links.length === 1
+    ? '1 issue in Collab is waiting for you'
+    : `${links.length} issues in Collab are waiting for you`;
+  const opening = `Open ${links.length === 1 ? 'the issue' : 'each issue'} below to answer, review or take action.`;
   const { success } = await sendEmail({ to, subject,
-    text: [subject, ...links.map(link => `${link.label}\n${link.url}`), footer].join('\n\n'),
-    html: `<h2>${subject}</h2><ul>${links.map(link => `<li><a href="${escapeHtml(link.url)}">${escapeHtml(link.label)}</a></li>`).join('')}</ul><p>${footer}</p>`,
+    text: [opening, ...links.map(link => `${link.label}\n${link.url}`), footer].join('\n\n'),
+    html: `<p>${opening}</p><ul>${links.map(link => `<li><a href="${escapeHtml(link.url)}">${escapeHtml(link.label)}</a></li>`).join('')}</ul><p>${footer}</p>`,
   });
   if (!success) throw new Error('Summary delivery failed');
 }
