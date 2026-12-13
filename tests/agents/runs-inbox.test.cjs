@@ -65,7 +65,8 @@ test('seat inbox: only what was assigned, in a fixed order, each with its reason
   const middleware = load('src/lib/apps/auth-middleware.ts', { crypto: require('node:crypto'), 'next/server': response,
     '@/lib/apps/crypto': crypto, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'), '@/lib/post-access': load('src/lib/post-access.ts'),
     '@/lib/auth-error-diagnostics': load('src/lib/auth-error-diagnostics.ts'), '@/lib/prisma': { prisma } }, globals);
-  const runs = load('src/lib/agent-runs.ts', { zod, '@/lib/prisma': { prisma }, '@/lib/agent-seats': seats, '@/lib/issue-finder': load('src/lib/issue-finder.ts', { '@/lib/prisma': { prisma } }), '@/lib/permissions': {}, '@/lib/agent-tokens': tokens }, { Date });
+  const env = {};
+  const runs = load('src/lib/agent-runs.ts', { zod, '@/lib/prisma': { prisma }, '@/lib/agent-seats': seats, '@/lib/issue-finder': load('src/lib/issue-finder.ts', { '@/lib/prisma': { prisma } }), '@/lib/permissions': {}, '@/lib/agent-tokens': tokens }, { Date, process: { env }, console });
   const route = load('src/app/api/apps/auth/seats/me/inbox/route.ts', { '@/lib/apps/auth-middleware': middleware,
     '@/lib/agent-handoff-http': load('src/lib/agent-handoff-http.ts', { zod, 'next/server': response, './agent-handoffs': handoffs }, globals),
     '@/lib/agent-runs': runs }, globals);
@@ -108,6 +109,97 @@ test('seat inbox: only what was assigned, in a fixed order, each with its reason
     await run(epic, who, { outcome: 'blocked' });
     return epic;
   };
+
+  const heartbeat = t => {
+    env.COLLAB_HEARTBEAT = 'enabled';
+    t.after(() => { delete env.COLLAB_HEARTBEAT; return clear(); });
+  };
+  const checkout = (target, by = devA) => runs.checkout({ workspace: { id: 'w' }, user: { id: by.userId }, app: { slug: 'collab-agent' } },
+    { issue: target.id, generation: 'g2', runner: 'test' });
+  const wake = (target, by = devA) => raw.agentWake.create({ data: {
+    workspaceId: 'w', issueId: target.id, userId: by.userId, reason: 'stalled', createdAt: ago(5),
+  } });
+  const cap = async target => {
+    const oldest = await run(target, otherA, { ended: 1400, reason: null, outcome: 'blocked' });
+    await run(target, devA, { ended: 120, reason: 'stalled', outcome: 'blocked' });
+    await run(target, devA, { ended: 60, reason: 'child_done', outcome: 'blocked' });
+    return oldest;
+  };
+  const stored = id => raw.agentRun.findUniqueOrThrow({ where: { id } });
+
+  await t.test('claim a pending wake once', async t => {
+    heartbeat(t);
+    const target = await issue(devA);
+    await run(target, devA, { outcome: 'blocked', reason: 'assigned' });
+    const wrong = await wake(target, otherA);
+    assert.equal(await offered(devA.token, target), undefined);
+    const pending = await wake(target);
+    assert.equal((await offered(devA.token, target))?.reason, 'stalled');
+    await assert.rejects(checkout(target, otherA), { code: 'not_assigned' });
+    const results = await Promise.allSettled([checkout(target), checkout(target)]);
+    const wins = results.filter(result => result.status === 'fulfilled');
+    assert.equal(wins.length, 1);
+    assert.equal(results.find(result => result.status === 'rejected').reason.code, 'already_running');
+    const id = wins[0].value.run.id;
+    assert.equal((await stored(id)).reason, 'stalled');
+    assert.equal((await raw.agentWake.findUniqueOrThrow({ where: { id: pending.id } })).runId, id);
+    assert.equal((await raw.agentWake.findUniqueOrThrow({ where: { id: wrong.id } })).runId, null);
+    await raw.agentRun.update({ where: { id }, data: { state: 'finished', endedAt: new Date(), outcome: 'blocked' } });
+    assert.equal(await offered(devA.token, target), undefined);
+
+    const idle = await issue(devA);
+    await wake(idle);
+    assert.equal((await offered(devA.token, idle)).reason, 'stalled');
+  });
+
+  await t.test('three automatic starts in 24 hours', async t => {
+    heartbeat(t);
+    const target = await issue(devA);
+    const oldest = await cap(target);
+    const pending = await wake(target);
+    assert.equal(await offered(devA.token, target), undefined);
+    await assert.rejects(checkout(target), { code: 'automatic_run_limit', status: 409 });
+    assert.equal((await raw.agentWake.findUniqueOrThrow({ where: { id: pending.id } })).runId, null);
+    await link(target, 'BLOCKED_BY', await issue(otherA, { status: 'done', updatedAt: ago(10) }));
+    assert.equal(await offered(devA.token, target), undefined);
+    await assert.rejects(checkout(target), { status: 409 });
+    assert.equal(await raw.agentRun.count({ where: { issueId: target.id } }), 3);
+    await raw.agentRun.update({ where: { id: oldest.id }, data: { startedAt: ago(1440) } });
+    assert.equal((await offered(devA.token, target)).reason, 'blocker_resolved');
+    assert.equal((await stored((await checkout(target)).run.id)).reason, 'blocker_resolved');
+  });
+
+  await t.test('person and resume bypass cap', async t => {
+    heartbeat(t);
+    for (const reason of ['assigned', 'reply', 'resume']) {
+      const target = await issue(devA, { assigned: reason === 'assigned' ? 2 : 600 });
+      await cap(target);
+      const pending = await wake(target);
+      if (reason === 'reply') {
+        await link(target, 'BLOCKED_BY', await issue(otherA, { status: 'done', updatedAt: ago(10) }));
+        await comment(target, person, 1);
+      }
+      if (reason === 'resume') await run(target, devA, { ended: 1, state: 'stopped', reason: 'reply' });
+      assert.equal((await offered(devA.token, target))?.reason, reason);
+      const { run: started } = await checkout(target);
+      assert.equal((await stored(started.id)).reason, reason);
+      assert.equal((await runs.automaticRunCounts(prisma, 'w', [target.id])).get(target.id), 3);
+      assert.equal((await raw.agentWake.findUniqueOrThrow({ where: { id: pending.id } })).runId, null);
+      await raw.agentRun.update({ where: { id: started.id }, data: { state: 'finished', endedAt: new Date(), outcome: 'blocked' } });
+    }
+  });
+
+  await t.test('switch disabled', async t => {
+    t.after(clear);
+    const target = await issue(devA);
+    await cap(target);
+    const pending = await wake(target);
+    assert.equal(await offered(devA.token, target), undefined);
+    await link(target, 'BLOCKED_BY', await issue(otherA, { status: 'done', updatedAt: ago(10) }));
+    assert.equal((await offered(devA.token, target)).reason, 'blocker_resolved');
+    assert.equal((await stored((await checkout(target)).run.id)).reason, 'blocker_resolved');
+    assert.equal((await raw.agentWake.findUniqueOrThrow({ where: { id: pending.id } })).runId, null);
+  });
 
   await t.test('a standalone blocker releases only the waiting epic', async t => {
     t.after(clear);

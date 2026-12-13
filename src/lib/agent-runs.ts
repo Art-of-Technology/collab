@@ -31,7 +31,7 @@ const ORDER: Record<string, number> = { resume: 0, in_review: 1, blocked: 2 };
 
 export interface InboxItem {
   issueId: string; issueKey: string | null; title: string; priority: string; category: string;
-  reason: 'resume' | 'review_returned' | 'reply' | 'blocker_resolved' | 'child_done' | 'child_blocked' | 'child_idle' | 'child_no_room' | 'unassigned_ready' | 'assigned'; lastRunAt: string | null;
+  reason: 'resume' | 'review_returned' | 'reply' | 'blocker_resolved' | 'child_done' | 'child_blocked' | 'child_idle' | 'child_no_room' | 'unassigned_ready' | 'stalled' | 'assigned'; lastRunAt: string | null;
   /**
    * With `child_no_room`: the child issues to move, each with the seat it sits on and why that seat has no room, and for
    * a child a run has started on the pull request its last run pushed (CLB-809).
@@ -75,31 +75,54 @@ export async function seatInbox(context: Caller): Promise<{ items: InboxItem[] }
   return { items: inbox.items.slice(0, INBOX_LIMIT) };
 }
 
+export const AUTOMATIC_RUN_LIMIT = 3;
+
+/** Shared with Home. Count across assignments, including historical starts with no recorded reason. */
+export async function automaticRunCounts(db: DB, workspaceId: string, issueIds: string[], now = new Date()): Promise<Map<string, number>> {
+  const starts = issueIds.length ? await db.agentRun.groupBy({ by: ['issueId'], _count: true, where: {
+    workspaceId, issueId: { in: issueIds }, startedAt: { gt: new Date(+now - 24 * 60 * 60_000), lte: now },
+    OR: [{ reason: null }, { reason: { notIn: ['assigned', 'reply', 'resume'] } }],
+  } }) : [];
+  return new Map(starts.map(row => [row.issueId, row._count]));
+}
+
+type InboxSeat = { projectId: string | null; role: string } | null;
+const pendingWake = (workspaceId: string, userId: string) => ({ workspaceId, userId, reason: 'stalled', runId: null });
+
 /** The read of `seatInbox` alone. It marks no run lost and records no sign of life, so a person's page can ask it for a seat. */
-export async function inboxOf(workspaceId: string, me: string, seat: { projectId: string | null; role: string } | null, db: DB = prisma): Promise<{ items: InboxItem[] }> {
-  const issues = await db.issue.findMany({
+export async function inboxOf(workspaceId: string, me: string, seat: InboxSeat, db: DB = prisma): Promise<{ items: InboxItem[] }> {
+  const { items } = await selectInbox(workspaceId, me, seat, db);
+  return { items };
+}
+
+// Checkout repeats the same selection for just the locked issue. Keep wake IDs internal.
+async function selectInbox(workspaceId: string, me: string, seat: InboxSeat, db: DB, issueId?: string) {
+  const query = {
     where: {
-      workspaceId, assigneeId: me, ...(seat && (seat.projectId === null ? { AND: [issueReadAccessWhere(me)] } : { projectId: seat.projectId })), ...NOT_DONE,
+      workspaceId, ...(issueId && { id: issueId }), assigneeId: me, ...(seat && (seat.projectId === null ? { AND: [issueReadAccessWhere(me)] } : { projectId: seat.projectId })), ...NOT_DONE,
     },
     select: {
-      id: true, issueKey: true, projectId: true, title: true, priority: true, createdAt: true, status: true, statusValue: true, projectStatus: statusSelect,
+      id: true, issueKey: true, projectId: true, title: true, priority: true, createdAt: true, lastProgressAt: true, status: true, statusValue: true, projectStatus: statusSelect,
       project: { select: { name: true, issuePrefix: true } },
       helpers: { where: { userId: me }, select: { assignedAt: true, approvedAt: true } },
       // One run at most is open per issue, and no run starts while it is, so an open run is always the latest.
       agentRuns: { orderBy: { startedAt: 'desc' }, take: 1, select: { id: true, seatId: true, userId: true, outcome: true, startedAt: true, endedAt: true } },
     },
-  });
+  } satisfies Prisma.IssueFindManyArgs;
+  const issues = issueId
+    ? [await db.issue.findFirst(query)].filter(issue => issue !== null)
+    : await db.issue.findMany(query);
   // A run that finished done leaves the issue to its status, so a reopened issue is offered again. A project with no
   // status in the done group cannot show done: there the run says it, until the issue is assigned again.
-  const finished = [...new Set(issues.filter(issue => issue.agentRuns[0]?.outcome === 'done').map(issue => issue.projectId))];
+  const finished = [...new Set(issues.filter(issue => issue.agentRuns?.[0]?.outcome === 'done').map(issue => issue.projectId))];
   const showsDone = new Set((finished.length ? await db.projectStatus.findMany({ where: { projectId: { in: finished }, isActive: true,
     OR: [{ category: 'done' }, { category: null, isFinal: true }] }, select: { projectId: true }, distinct: ['projectId'] }) : []).map(status => status.projectId));
   const candidates = issues.flatMap(issue => {
-    const last = issue.agentRuns[0];
+    const last = issue.agentRuns?.[0];
     if ((last && !last.endedAt) || isStopIssueDone(issue)) return [];
     const category = categoryOf(issue.projectStatus);
     // Every path that assigns writes this row and stamps it again on a later assignment.
-    const assigned = issue.helpers[0]?.approvedAt ?? issue.helpers[0]?.assignedAt ?? issue.createdAt;
+    const assigned = issue.helpers?.[0]?.approvedAt ?? issue.helpers?.[0]?.assignedAt ?? issue.createdAt;
     const run = last?.endedAt && last.endedAt >= assigned ? last : undefined;
     if (run?.outcome === 'done' && !showsDone.has(issue.projectId)) return [];
     const stands = !run || run.outcome === 'done' ? category : run.outcome ?? 'resume';
@@ -206,9 +229,22 @@ export async function inboxOf(workspaceId: string, me: string, seat: { projectId
     }
   }
 
+  const heartbeat = seat && typeof process !== 'undefined' && process.env.COLLAB_HEARTBEAT === 'enabled';
+  const ids = heartbeat ? (issueId ? [issueId] : candidates.map(({ issue }) => issue.id)) : [];
+  const counts = await automaticRunCounts(db, workspaceId, ids, new Date(now));
+  const capped = (id: string) => (counts.get(id) ?? 0) >= AUTOMATIC_RUN_LIMIT;
+  const wakes = ids.length ? await db.agentWake.findMany({
+    where: { ...pendingWake(workspaceId, me), issueId: { in: ids } },
+    orderBy: { createdAt: 'desc' }, distinct: ['issueId'], select: { id: true, issueId: true, createdAt: true },
+  }) : [];
+  const pending = new Map(wakes.map(wake => [wake.issueId, wake]));
+
   const reasonFor = ({ issue, stands, since, ranBlocked }: typeof candidates[number]): InboxItem['reason'] | null => {
     if (stands === 'resume') return 'resume';
-    if (stands !== 'in_review' && stands !== 'blocked') return 'assigned';
+    const wake = pending.get(issue.id);
+    const stalled = wake && wake.createdAt >= since && (!issue.lastProgressAt || wake.createdAt >= issue.lastProgressAt);
+    // The sweep can wake a long-idle assignment. A newer assignment always bypasses the cap.
+    if (stands !== 'in_review' && stands !== 'blocked') return stalled ? (capped(issue.id) ? null : 'stalled') : 'assigned';
     const detail = details.get(issue.id);
     if (!detail) return null;
     const after = (date?: Date) => !!date && date > since;
@@ -221,9 +257,14 @@ export async function inboxOf(workspaceId: string, me: string, seat: { projectId
     ];
     // A request is known by the field only filing one sets, and it is the caller's when the caller reported it.
     const requests = others.map(other => other.issue).filter(other => other.agentRequestRole && other.reporterId === me);
+    const reply = after(detail.comments[0]?.createdAt) || early.has(issue.id)
+      || (stands === 'blocked' && requests.some(request => after(request.comments[0]?.createdAt)));
+    // A reply still gets through when an automatic event would otherwise take precedence.
+    if (capped(issue.id)) return reply ? 'reply' : null;
+    const fallback = reply ? 'reply' : stalled ? 'stalled' : null;
     if (stands === 'in_review') {
       if (requests.some(request => request.agentRequestRole === 'review' && doneAfter(request))) return 'review_returned';
-      return after(detail.comments[0]?.createdAt) ? 'reply' : null;
+      return fallback;
     }
     const blockers = others.filter(other => other.blocksMe).map(other => other.issue);
     if (blockers.length && blockers.every(isDone) && blockers.some(doneAfter)) return 'blocker_resolved';
@@ -242,12 +283,12 @@ export async function inboxOf(workspaceId: string, me: string, seat: { projectId
     })) return 'child_idle';
     if (noRoomOf(issue.id, ranBlocked).length) return 'child_no_room';
     if (readyEpics.has(issue.id)) return 'unassigned_ready';
-    return [detail, ...requests].some(other => after(other.comments[0]?.createdAt)) ? 'reply' : null;
+    return fallback;
   };
   const rank = (priority: string) => (PRIORITIES.indexOf(priority.toLowerCase()) + PRIORITIES.length + 1) % (PRIORITIES.length + 1);
 
-  return { items: candidates
-    .flatMap(candidate => { const reason = reasonFor(candidate) ?? (early.has(candidate.issue.id) ? 'reply' as const : null); return reason ? [{ ...candidate, reason }] : []; })
+  return { pending, capped, items: candidates
+    .flatMap(candidate => { const reason = reasonFor(candidate); return reason ? [{ ...candidate, reason }] : []; })
     .sort((a, b) => (ORDER[a.stands] ?? 3) - (ORDER[b.stands] ?? 3) || rank(a.issue.priority) - rank(b.issue.priority)
       || a.issue.createdAt.getTime() - b.issue.createdAt.getTime())
     .map(({ issue, last, category, reason, ranBlocked }) => ({ issueId: issue.id, issueKey: issue.issueKey, title: issue.title, priority: issue.priority,
@@ -436,10 +477,21 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
         throw new HandoffError('repository_required', 'Choose a default repository for agents in Project settings before starting this run.', 409);
       }
       if (open) { const { userId: _, ...run } = open; return { run, repository }; }
+      const { items, pending, capped } = await selectInbox(context.workspace.id, me, seat, tx, issue.id);
+      const reason = items[0]?.reason;
+      if (!reason && capped(issue.id)) throw new HandoffError('automatic_run_limit', 'Three automatic runs already started in the last 24 hours', 409);
       const now = new Date();
-      const run = await tx.agentRun.create({ data: { workspaceId: context.workspace.id, issueId: issue.id, seatId: seat?.id, userId: me,
+      const run = await tx.agentRun.create({ data: { workspaceId: context.workspace.id, issueId: issue.id, seatId: seat?.id, userId: me, reason,
         runner: input.runner, runnerId: context.token?.runnerId ?? null, account: input.account, generation: input.generation,
         leaseUntil: seat ? new Date(now.getTime() + LEASE_MS) : null }, select: RUN });
+      if (reason === 'stalled') {
+        await tx.agentWake.update({
+          where: { id: pending.get(issue.id)!.id, issueId: issue.id, ...pendingWake(context.workspace.id, me) }, data: { runId: run.id },
+        }).catch(error => {
+          if (error.code === 'P2025') throw new HandoffError('wake_unavailable', 'This wake is no longer pending', 409);
+          throw error;
+        });
+      }
       const status = categoryOf(issue.projectStatus) === 'in_progress' ? null
         : await tx.projectStatus.findFirst({ where: { projectId: issue.projectId, category: 'in_progress', isActive: true }, orderBy: { order: 'asc' } });
       // Starting a run is progress, whether or not the status moves.
