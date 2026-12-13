@@ -317,6 +317,8 @@ export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported
       EXISTS (SELECT 1 FROM "AgentSeatRoom" x WHERE x."seatId" = s.id AND x."runnerId" <> r.id) AS shared
     FROM "AgentSeat" s JOIN "AgentRunner" r ON r."workspaceId" = s."workspaceId"
       AND (r."ownerId" = s."ownerId" OR r.kind = 'company') AND r."removedAt" IS NULL
+      -- A trial may still need its token to finish, but it has no capacity for another start.
+      AND (r."trialSeatId" IS NULL OR (r."trialSeatId" = s.id AND r."trialUsedAt" IS NULL))
     LEFT JOIN "AgentSeatRoom" f ON f."seatId" = s.id AND f."runnerId" = r.id
     CROSS JOIN LATERAL (
       SELECT count(*)::int AS tokens, (count(*) FILTER (WHERE a."tokenExpiresAt" > ${now}))::int AS usable
