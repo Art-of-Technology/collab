@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -56,8 +56,18 @@ function TransferDialog({ url, workspaceName, onClose, onResult }: Pick<Transfer
   const [typedName, setTypedName] = useState("");
   const [busy, setBusy] = useState(false);
   const submitted = useRef(false);
-  const recipient = data?.candidates.find(person => person.userId === recipientId);
-  const name = recipient?.name || recipient?.userId;
+  const candidates = useMemo(() => {
+    const people = data?.candidates ?? [];
+    const counts = new Map<string, number>();
+    const names = people.map(person => person.name?.trim().replace(/\s+/g, " ") || person.userId);
+    for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+    return people.map((person, index) => ({
+      ...person,
+      label: counts.get(names[index]) === 1 ? names[index] : `${names[index]} (${person.userId})`,
+    }));
+  }, [data]);
+  const recipient = candidates.find(person => person.userId === recipientId);
+  const name = recipient?.label;
   const ready = recipient && typedName === workspaceName && typedName.length > 0;
 
   async function transfer() {
@@ -89,7 +99,7 @@ function TransferDialog({ url, workspaceName, onClose, onResult }: Pick<Transfer
         </DialogHeader>
         {error ? <p role="alert">Could not load eligible people. Close and try again.</p>
           : !data ? <p role="status">Loading people…</p>
-          : !data.candidates.length ? <p>You need another active person in this workspace to transfer ownership. Agent seats cannot take ownership.</p>
+          : !candidates.length ? <p>You need another active person in this workspace to transfer ownership. Agent seats cannot take ownership.</p>
           : (
             <>
               <label className="grid min-w-0 gap-2 text-sm">
@@ -97,8 +107,8 @@ function TransferDialog({ url, workspaceName, onClose, onResult }: Pick<Transfer
                 <select className="w-full min-w-0 rounded-md border bg-background p-2" value={recipientId} disabled={busy}
                   onChange={event => { setRecipientId(event.target.value); setTypedName(""); }}>
                   <option value="">Choose a person</option>
-                  {data.candidates.map(person => (
-                    <option key={person.userId} value={person.userId}>{person.name || person.userId} ({levels[person.level]})</option>
+                  {candidates.map(person => (
+                    <option key={person.userId} value={person.userId}>{person.label} ({levels[person.level]})</option>
                   ))}
                 </select>
               </label>

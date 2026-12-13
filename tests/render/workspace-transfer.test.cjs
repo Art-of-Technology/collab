@@ -225,3 +225,18 @@ test('a primary owner without an active membership can still open their own menu
     try { await open(); assert.ok(picker()); } finally { await close(); }
   }
 });
+
+test('duplicate names identify the selected account through confirmation', async t => {
+  const { close, server } = await render('PRIMARY_OWNER', 'alice', {
+    candidates: ['bob', 'bob2'].map(userId => ({ userId, name: 'Alex Smith', level: 'OWNER' })),
+  });
+  t.after(close);
+  await selectBob();
+  assert.match(picker().options[1].textContent, /Alex Smith.*\bbob\b/);
+  assert.match(picker().options[2].textContent, /Alex Smith.*\bbob2\b/);
+  assert.match(document.querySelector('ul[aria-live]').textContent, /Alex Smith.*\bbob\b.*becomes/);
+  await type('Acme');
+  await click(confirm());
+  await settle();
+  assert.equal(server.posts[0].recipientId, 'bob');
+});
