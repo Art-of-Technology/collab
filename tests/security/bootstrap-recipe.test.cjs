@@ -85,6 +85,7 @@ test('actual bootstrap CLI emits one guarded schema transaction then ordered nat
     '20261212000200_company_runners',
     '20261213000100_heartbeat',
     '20261213000200_workspace_transfer',
+    '20261213000600_company_runner_trial',
   ];
   assert.deepEqual(contract.migrations.slice(-expectedMigrations.length).map(row => row.name), expectedMigrations);
   // The seat rules Prisma cannot model reach a fresh database as the migration's own statements.
@@ -97,6 +98,10 @@ test('actual bootstrap CLI emits one guarded schema transaction then ordered nat
   for (const rule of ['AgentRunner_kind_check', 'AgentSeatRoom_room_check', 'AgentRun_one_live_per_seat']) {
     assert.ok(apply.input.includes('"' + rule + '"'), rule + ' is created at bootstrap');
   }
+  const trial = fs.readFileSync(path.join(root, 'prisma/migrations/20261213000600_company_runner_trial/migration.sql'), 'utf8');
+  const trialRules = trial.slice(trial.indexOf('ALTER TABLE "AgentRunner" ADD CONSTRAINT'), -'COMMIT;\n'.length);
+  assert.ok(trialRules.includes('CREATE TRIGGER "guard_runner_trial"') && apply.input.includes(trialRules),
+    'empty install matches the migration chain for runner trial rules');
   const workspaceSeats = fs.readFileSync(path.join(root, 'prisma/migrations/20261126000100_seat_without_project/migration.sql'), 'utf8');
   const workspaceDefault = workspaceSeats.split('\n').find(line => line.startsWith('CREATE UNIQUE INDEX "AgentSeat_one_workspace_default"'));
   assert.ok(workspaceDefault?.includes(' WHERE ') && apply.input.includes(workspaceDefault), 'AgentSeat_one_workspace_default is created at bootstrap');

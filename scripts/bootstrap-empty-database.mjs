@@ -68,6 +68,12 @@ try {
     companyRunners.match(/^CREATE UNIQUE INDEX "AgentRun_one_live_per_seat" [^;]* WHERE [^;]*;/m)?.[0],
   ];
   if (runnerRules.some(rule => !rule)) throw new Error('Company runner supplements need review.');
+  const trial = rows.find(row => row.name === '20261213000600_company_runner_trial')?.sql ?? '';
+  const trialStart = trial.indexOf('ALTER TABLE "AgentRunner" ADD CONSTRAINT "AgentRunner_trial_check"');
+  if (trialStart < 0 || !trial.includes('CREATE TRIGGER "guard_runner_trial"') || !trial.endsWith('COMMIT;\n')) {
+    throw new Error('Runner trial supplements need review.');
+  }
+  const trialRules = trial.slice(trialStart, -'COMMIT;\n'.length);
   const defaultStatus = rows.find(row => row.name === '20261212000100_project_default_status')?.sql;
   const defaultStatusIndex = defaultStatus?.match(/^CREATE UNIQUE INDEX "ProjectStatus_one_default" [^;]* WHERE [^;]*;/m)?.[0];
   if (!defaultStatusIndex) throw new Error('Project status supplement needs review.');
@@ -108,6 +114,7 @@ ${pendingSerializationSupplements}
 ${reviewSupplements}
 ${seatIndexes.join('\n')}
 ${runnerRules.join('\n')}
+${trialRules}
 ${defaultStatusIndex}
 ${tokenHashSupplements}
 ${finishSupplements}
