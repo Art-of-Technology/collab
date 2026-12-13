@@ -46,3 +46,21 @@ export async function assertNoProjectLead(db: DB, projectId: string): Promise<vo
   const own = await db.agentSeat.findFirst({ where: { projectId, role: 'lead', retiredAt: null }, select: { name: true, project: { select: { name: true } } } });
   if (own) throw new HandoffError('project_has_lead', `${own.project?.name ?? 'This project'} has its own lead seat, ${own.name}: the workspace's Lead leads only the projects that have no lead`, 409);
 }
+
+/** Called with the planner and project lead locked. Recheck the epic and both accounts in the placement transaction. */
+export async function assertPlannerHandoff(tx: Prisma.TransactionClient,
+  issue: { id: string; workspaceId: string; projectId: string; agentRequestRole: string | null },
+  planner: { userId: string; workspaceId: string; projectId: string | null }, to: string): Promise<void> {
+  const { id, workspaceId, projectId } = issue;
+  const epic = await tx.issue.findFirst({
+    where: {
+      id, workspaceId, projectId, reporterId: planner.userId, type: 'EPIC', parentId: null, assigneeId: null, agentRequestRole: null,
+      workspace: { members: { some: { userId: planner.userId, status: true } } },
+    },
+    select: { id: true },
+  });
+  if (!epic || planner.workspaceId !== workspaceId || (planner.projectId !== null && planner.projectId !== projectId)) {
+    throw new HandoffError('seat_scope', 'A planner hands off only its own unassigned epic', 403);
+  }
+  await assertAssignable(tx, issue, to);
+}

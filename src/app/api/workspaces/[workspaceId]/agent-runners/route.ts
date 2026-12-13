@@ -7,7 +7,11 @@ import { HandoffError, admitRunner, listRunners } from '@/lib/agent-runners';
 export const dynamic = 'force-dynamic';
 
 const noStore = { 'Cache-Control': 'no-store' };
-const bodySchema = z.object({ code: z.string().trim().min(8).max(32), ownerId: z.string().min(1).max(128).nullable().optional() }).strict();
+const code = z.string().trim().min(8).max(32);
+const bodySchema = z.union([
+  z.object({ code, kind: z.literal('person').optional(), ownerId: z.string().min(1).max(128).nullable().optional() }).strict(),
+  z.object({ code, kind: z.literal('company') }).strict(),
+]);
 
 // Runners are connected and removed by a signed-in person only: no agent token reaches these routes.
 

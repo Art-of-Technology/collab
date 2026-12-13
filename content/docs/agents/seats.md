@@ -217,6 +217,20 @@ The reply contains `issue` with the request's `id` and `issueKey`. When Collab c
 - A review request is finished `done` with a verdict: see [Code review verdict](#code-review-verdict).
 - A request to a release seat that has not read its inbox for 10 minutes still succeeds. Inbox reads are recorded at most once a minute, so the 10 minutes can be up to a minute short. The reply carries `"warning": "seat_idle"` and the request gets a comment that says so: tell a person, because the release seat may not be running.
 
+### Example: a changelog entry for one Collab epic
+
+Collab ships each issue separately. When the Lead closes a fully live epic with customer-visible changes, it files one related changelog request for the whole epic. The Lead fills out `request.md` using the Task template, lists the shipped changes, links to evidence that each is live and asks for a draft in a comment. Replace both occurrences of `<epic-key>` with the epic's key.
+
+```sh
+collab seat request --from-issue <epic-key> --role changelog --title "Draft changelog for <epic-key>" --body-file request.md
+```
+
+The Changelog Manager checks the evidence, posts a customer-facing draft as a comment on the request and finishes `done` with a link to that comment. The seat creates nothing on GitHub.
+
+A person reviews and edits the draft, then publishes the approved text as a GitHub release targeting `main` under the next app minor tag (for example, `v1.10.0` after `v1.9.0`). The CLI has its own release notes under `cli-v…` tags.
+
+The publisher replies with the GitHub release URL on the completed request. For example, the reply for Collab's four new seat roles linked to [v1.9.0](https://github.com/Art-of-Technology/collab/releases/tag/v1.9.0). Use that link to read the published entry even if the project Changelog doesn't show the tag.
+
 ## Code review verdict
 
 A seat that finishes a review request `done` says what it decided, as fields Collab stores:

@@ -14,6 +14,9 @@ model User {
   agentSeatsOwned        AgentSeat[]         @relation("AgentSeatOwner")
   agentRunners           AgentRunner[]
   agentRuns              AgentRun[]
+  agentWakes             AgentWake[]
+  productOwnerships      ProjectProductOwner[] @relation("ProductOwner")
+  productOwnersAdded     ProjectProductOwner[] @relation("ProductOwnerAddedBy")
   agentRoutinesCreated   AgentRoutine[]
   agentRoleInstructionsEdited AgentRoleInstructions[]
   agentPlatformPromptsEdited AgentPlatformPrompt[]
@@ -398,6 +401,7 @@ model Workspace {
   agentSeats          AgentSeat[]
   agentRunners        AgentRunner[]
   agentRuns           AgentRun[]
+  agentWakes          AgentWake[]
   agentRoutines       AgentRoutine[]
   agentRoleInstructions AgentRoleInstructions[]
   agentCustomRoles AgentCustomRole[]
@@ -501,6 +505,19 @@ model WorkspaceInvitation {
   @@unique([email, workspaceId])
 }
 
+model ProjectProductOwner {
+  id        String   @id @default(cuid())
+  projectId String
+  userId    String
+  addedById String
+  createdAt DateTime @default(now())
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  user      User     @relation("ProductOwner", fields: [userId], references: [id], onDelete: Cascade)
+  addedBy   User     @relation("ProductOwnerAddedBy", fields: [addedById], references: [id], onDelete: Restrict)
+
+  @@unique([projectId, userId])
+}
+
 model Project {
   gitConnections GitConnection[]
   id               String   @id @default(cuid())
@@ -522,6 +539,7 @@ model Project {
   agentRepositoryUrl String? // an https address typed for a project with no repository connected; every seat of the project gets it
   membersMayAddSeats Boolean @default(false) // the owner's switch: a member may add their own seats to this project
   agentSeats       AgentSeat[]
+  productOwners    ProjectProductOwner[]
   agentRoutines    AgentRoutine[]
 
   // Relationships
@@ -595,7 +613,8 @@ model ForgeExecutionAttempt {
 
 model Issue {
   agentHandoffs AgentHandoff[]
-  agentRuns AgentRun[]
+  agentRuns  AgentRun[]
+  agentWakes AgentWake[]
   agentTransferOffers AgentTransferOffer[]
   agentReviewRequests AgentReviewRequest[]
   id          String    @id @default(cuid())
@@ -3101,6 +3120,7 @@ model AgentSeat {
   user        User       @relation("AgentSeatAccount", fields: [userId], references: [id], onDelete: Cascade)
   owner       User?      @relation("AgentSeatOwner", fields: [ownerId], references: [id], onDelete: SetNull)
   customRole  AgentCustomRole? @relation(fields: [customRoleId], references: [id], onDelete: NoAction)
+  rooms       AgentSeatRoom[]
   runs        AgentRun[]
   routines    AgentRoutine[]
 
@@ -3189,11 +3209,24 @@ model AgentPlatformPrompt {
   @@unique([role, version])
 }
 
-// A runner is one program on one machine under one person's logins. It starts a pairing and holds its credential
-// from then on; the credential works once a person has admitted the runner by its code. Until then workspaceId and
-// ownerId are null. Only the SHA-256 of the credential is stored.
+model AgentSeatRoom {
+  id       String      @id @default(cuid())
+  seatId   String
+  runnerId String
+  room     Int         // 0 to 100, enforced in SQL
+  program  String?
+  at       DateTime
+  seat     AgentSeat   @relation(fields: [seatId], references: [id], onDelete: Cascade)
+  runner   AgentRunner @relation(fields: [runnerId], references: [id], onDelete: Cascade)
+
+  @@unique([seatId, runnerId])
+}
+
+// A runner starts unpaired. Admission sets workspaceId and, for a personal runner, ownerId.
+// Only the SHA-256 of the credential is stored.
 model AgentRunner {
   id               String     @id @default(cuid())
+  kind             String     @default("person") // person | company
   workspaceId      String?
   ownerId          String?
   name             String
@@ -3209,12 +3242,14 @@ model AgentRunner {
   state            String? // working | paused | disk_full, as the runner last reported; null from a runner that reports none
   workspace        Workspace? @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   owner            User?      @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  runs             AgentRun[]
+  rooms            AgentSeatRoom[]
 
   @@index([workspaceId, ownerId])
 }
 
-// A run is one session working one issue. "One open run per issue" is a partial unique index that
-// exists only in the migration. leaseUntil is null for a person's run.
+// SQL-only partial unique indexes allow one open run per issue and one live (running or waiting)
+// run per seat. leaseUntil is null for a person's run.
 model AgentRun {
   id          String     @id @default(cuid())
   workspaceId String
@@ -3222,7 +3257,10 @@ model AgentRun {
   seatId      String?
   userId      String
   runner      String
+  runnerId    String?
+  account     String?
   generation  String
+  reason      String?
   state       String     @default("running") // running | waiting | finished | lost | stopped
   outcome     String? // done | in_review | blocked
   note        String?
@@ -3234,11 +3272,30 @@ model AgentRun {
   program     String? // the program the run used, as its runner reported; "runner" names the runner itself
   workspace   Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   issue       Issue      @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  agentRunner AgentRunner? @relation(fields: [runnerId], references: [id], onDelete: SetNull)
   seat        AgentSeat? @relation(fields: [seatId], references: [id], onDelete: SetNull)
   user        User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  wakes       AgentWake[]
 
   @@index([issueId, startedAt])
   @@index([seatId, endedAt])
+}
+
+model AgentWake {
+  id          String    @id @default(cuid())
+  workspaceId String
+  issueId     String
+  userId      String
+  reason      String    // stalled
+  createdAt   DateTime  @default(now())
+  runId       String?   // null until claimed
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  issue       Issue     @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  run         AgentRun? @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, userId, runId])
+  @@index([issueId, createdAt])
 }
 
 // Provider connections are separate from legacy GitHub automation and retain history on disconnect.

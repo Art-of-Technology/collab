@@ -3,7 +3,7 @@ import { prisma } from '@/lib/prisma';
 import { HandoffError } from '@/lib/agent-handoffs';
 import { AGENT_APP_SLUG, createAgentToken } from '@/lib/agent-tokens';
 import type { AppAuthContext } from '@/lib/apps/auth-middleware';
-import { assertAssignable, assertNoProjectLead } from '@/lib/issue-assignee';
+import { assertAssignable, assertNoProjectLead, assertPlannerHandoff } from '@/lib/issue-assignee';
 import { connectedRepositories } from '@/lib/agent-repository';
 import { ROLE_CATALOGUE } from '@/lib/agent-role-catalogue';
 import { SEAT_RANK_REFUSAL, seatOwnerAccess } from '@/lib/workspace-authority';
@@ -437,15 +437,21 @@ export type SeatWriteTarget = ({ issueId: string; commentOn?: boolean; movingTo?
  */
 export async function lockSeatWrite(tx: Prisma.TransactionClient, context: { user: Pick<AppAuthContext['user'], 'id'> }, target: SeatWriteTarget) {
   const accounts = [context.user.id, ...(target.assigneeId ? [target.assigneeId] : [])];
-  await tx.$queryRaw`SELECT "id" FROM "AgentSeat" WHERE "userId" = ANY(${accounts}) ORDER BY "id" FOR SHARE`;
-  let issue: { id: string; workspaceId: string; projectId: string; agentRequestRole: string | null; assigneeId: string | null; reporterId: string | null } | null = null;
+  const seats = await tx.$queryRaw<{ userId: string; role: string }[]>`SELECT "userId", "role" FROM "AgentSeat"
+    WHERE "userId" = ANY(${accounts}) ORDER BY "id" FOR SHARE`;
+  type LockedIssue = { id: string; workspaceId: string; projectId: string; agentRequestRole: string | null; assigneeId: string | null; reporterId: string | null };
+  let issue: LockedIssue | null = null;
   if ('issueId' in target) {
-    [issue] = await tx.$queryRaw<NonNullable<typeof issue>[]>`SELECT "id", "workspaceId", "projectId", "agentRequestRole", "assigneeId", "reporterId" FROM "Issue"
+    [issue] = await tx.$queryRaw<LockedIssue[]>`SELECT "id", "workspaceId", "projectId", "agentRequestRole", "assigneeId", "reporterId" FROM "Issue"
       WHERE "id" = ${target.issueId} FOR NO KEY UPDATE`;
     if (!issue) throw new HandoffError('not_found', 'Issue not found', 404);
   }
   const at = issue ?? { ...(target as { project: { workspaceId: string; projectId: string } }).project, agentRequestRole: null };
   await seatWriteGuard(tx, context, at.projectId, issue && 'commentOn' in target && target.commentOn ? issue : undefined);
+  // PATCH skips leadPlaces when the assignee is unchanged. A planner cannot repeat a handoff either.
+  if (target.assigneeId && issue?.assigneeId === target.assigneeId && seats.some(row => row.userId === context.user.id && row.role === 'planner')) {
+    throw new HandoffError('seat_scope', 'A planner hands off only an unassigned epic', 403);
+  }
   if (target.assigneeId) await assertAssignable(tx, 'movingTo' in target && target.movingTo ? { ...at, projectId: target.movingTo } : at, target.assigneeId);
   return issue;
 }
@@ -453,8 +459,8 @@ export async function lockSeatWrite(tx: Prisma.TransactionClient, context: { use
 const isSeatAccount = async (db: DB, userId: string) => !!await db.agentSeat.findUnique({ where: { userId }, select: { id: true } });
 
 /**
- * Rule 7 for a token that sets an assignee. A seat never does, with one exception: a lead seat gives an existing issue
- * to another seat. Only a caller that goes on to run `leadPlaces` in its write passes `leadPlacesNext`, because that
+ * Rule 7 for a token that sets an assignee. A lead may place work on another seat and a planner may hand its epic
+ * to its project lead. Only a caller that goes on to run `leadPlaces` in its write passes `leadPlacesNext`, because that
  * is what holds the lead to its project, its limit and what people decided. With `existingIssue`, an agent token that
  * is not a seat is refused when the assignee is a seat: it gives seats work only by creating issues and by asking for a
  * release by label, and its daily cap counts both.
@@ -463,10 +469,12 @@ export async function assertTokenMayAssign(db: DB, context: Caller, assigneeId: 
   const seat = await db.agentSeat.findUnique({ where: { userId: context.user.id }, select: { role: true, retiredAt: true } });
   if (seat) {
     // Never onto the workspace's Lead (CLB-952): a lead places work on the seats that do it.
-    const target = leadPlacesNext && existingIssue && !!assigneeId && assigneeId !== context.user.id && seat.role === 'lead' && !seat.retiredAt
+    const target = leadPlacesNext && existingIssue && !!assigneeId && assigneeId !== context.user.id && (seat.role === 'lead' || seat.role === 'planner') && !seat.retiredAt
       ? await db.agentSeat.findUnique({ where: { userId: assigneeId }, select: { projectId: true, role: true } }) : null;
-    const leads = !!target && !(target.projectId === null && target.role === 'lead');
-    if (!leads) throw new HandoffError('seat_scope', 'A seat cannot change who an issue is assigned to', 403);
+    const allowed = target && (seat.role === 'planner'
+      ? target.role === 'lead' && target.projectId !== null
+      : !(target.projectId === null && target.role === 'lead'));
+    if (!allowed) throw new HandoffError('seat_scope', 'A seat cannot change who an issue is assigned to', 403);
     return true;
   }
   if (existingIssue && assigneeId && context.app.slug === AGENT_APP_SLUG && await isSeatAccount(db, assigneeId)) {
@@ -476,9 +484,9 @@ export async function assertTokenMayAssign(db: DB, context: Caller, assigneeId: 
 }
 
 /**
- * The lead's exception to rule 7, where it is decided: inside the transaction that sets the assignee of an existing
+ * The lead and planner exceptions to rule 7, where it is decided: inside the transaction that sets the assignee of an existing
  * issue, which must be serializable, so two placements that each fit the limit cannot both get in. It does nothing and
- * returns null for a caller that is not a lead seat. A lead gives an issue of its project to another seat of that
+ * returns null for other callers. A planner hands only its own unassigned epic to its project lead. A lead gives an issue of its project to another seat of that
  * project or to a developer seat of the whole workspace (CLB-951); the workspace's Lead does the same with the issues of
  * a project that has no active lead seat (CLB-952), and is refused in any other (`project_has_lead`). It places when the issue has no assignee and no lead has placed it before, or when the lead's own placement is still
  * the one in effect. Anything else was decided by someone else and stands (`assign_by_person`), and an issue a run is open on keeps its
@@ -488,18 +496,32 @@ export async function assertTokenMayAssign(db: DB, context: Caller, assigneeId: 
  * open issues from the lead (`lead_cap`, counted by `fromLeads`, so its `projectId` comes with it).
  */
 export async function leadPlaces(tx: Prisma.TransactionClient, context: Pick<AppAuthContext, 'user'>,
-  issue: { id: string; workspaceId: string; projectId: string; agentRequestRole: string | null }, to: string): Promise<{ name: string; projectId: string | null } | null> {
+  issue: { id: string; workspaceId: string; projectId: string; agentRequestRole: string | null; assignmentOnly?: boolean }, to: string): Promise<{ name: string; projectId: string | null } | null> {
   const me = context.user.id;
   // Both seats' rows, held to the end and read after that: neither is retired while this runs, retiring waits for it,
   // and a retirement that got in first refuses this.
-  const rows = await tx.$queryRaw<{ id: string; name: string; userId: string; projectId: string | null; role: string }[]>`SELECT "id", "name", "userId", "projectId", "role" FROM "AgentSeat"
+  const rows = await tx.$queryRaw<{ id: string; name: string; userId: string; workspaceId: string; projectId: string | null; role: string; retiredAt: Date | null }[]>
+    `SELECT "id", "name", "userId", "workspaceId", "projectId", "role", "retiredAt" FROM "AgentSeat"
     WHERE "userId" IN (${me}, ${to}) ORDER BY "id" FOR SHARE`;
-  const lead = await tx.agentSeat.findFirst({ where: { userId: me, role: 'lead', retiredAt: null }, select: { id: true, projectId: true } });
-  if (!lead) return null;
+  const actor = rows.find(row => row.userId === me);
+  const seat = rows.find(row => row.userId === to);
+  if (!actor || actor.retiredAt) return null;
+  if (actor.role === 'planner') {
+    // The locked row describes the issue before PATCH applies its other fields.
+    if (issue.assignmentOnly !== true) throw new HandoffError('seat_scope', 'Hand off the epic separately from other edits', 403);
+    if (!seat || seat.role !== 'lead' || seat.projectId !== issue.projectId || seat.workspaceId !== issue.workspaceId) {
+      throw new HandoffError('seat_scope', 'A planner hands off only to the project lead', 403);
+    }
+    await assertPlannerHandoff(tx, issue, actor, to);
+    await tx.issueActivity.create({ data: { action: 'UPDATED', itemType: 'ISSUE', itemId: issue.id, userId: me,
+      workspaceId: issue.workspaceId, projectId: issue.projectId, fieldName: 'assignee', oldValue: '', newValue: to } });
+    return { name: seat.name, projectId: seat.projectId };
+  }
+  if (actor.role !== 'lead') return null;
+  const lead = actor;
   // The workspace's Lead (CLB-952) places the issues of a project that has no lead of its own, as that project's lead would.
   if (lead.projectId === null) await assertNoProjectLead(tx, issue.projectId);
   else if (lead.projectId !== issue.projectId) throw new HandoffError('wrong_project', "A seat writes only to its own project's issues", 403);
-  const seat = rows.find(row => row.userId === to);
   const only = 'A lead seat assigns issues only to the other seats of its project and to the developer seats of the whole workspace';
   // Never onto the workspace's Lead (CLB-952), as `assertTokenMayAssign` already says.
   if (!seat || to === me || (seat.projectId === null && seat.role === 'lead')) throw new HandoffError('seat_scope', only, 403);

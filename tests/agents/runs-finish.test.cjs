@@ -149,6 +149,11 @@ test('runs: finishing, the exit note and where the issue goes', async t => {
     assert.deepEqual(await activities(target, 'AGENT_RUN_FINISHED'), []);
   };
 
+  // A refusal can leave the seat busy. Give each case a free seat.
+  t.afterEach(async () => {
+    await raw.agentRun.updateMany({ where: { endedAt: null, state: { in: ['running', 'waiting'] } }, data: { state: 'stopped', endedAt: new Date() } });
+  });
+
   await t.test('finishing a run sets the issue finish date and a run that reopens it clears the date', async () => {
     const { target, run } = await started(devA);
     assert.equal((await fresh(target)).finishedAt, null);
@@ -1005,9 +1010,9 @@ ${footer}`);
     await raw.agentRun.delete({ where: { id: busy.id } });
     await nothingWritten();
     // Only a release seat has a batch.
-    const mine = await started(devA), extra = await issue(devA);
-    await refused(finish(devA, mine.run.id, { outcome: 'done', alsoFinish: [extra.issueKey] }), 422, 'role_mismatch');
-    await untouched(mine.target, mine.run);
+    const extra = await issue(devA);
+    await refused(finish(devA, taken.run.id, { outcome: 'done', alsoFinish: [extra.issueKey] }), 422, 'role_mismatch');
+    await untouched(taken.target, taken.run);
 
     const [status, body] = await finish(release, run.id, { outcome: 'done', status: 'waiting_for_deploy', usage, alsoFinish: batch });
     assert.deepEqual([status, body.statusUnmapped, body.run.id, body.run.state], [200, false, run.id, 'finished']);
@@ -1029,16 +1034,16 @@ ${footer}`);
   await t.test('two finishes that name the same extra issue finish it once', async () => {
     const to = { agentRequestRole: 'release' };
     const first = await started(release, to), shared = await issue(release, to);
-    // A second open run for the same seat, as two release sessions would hold.
-    const second = await issue(release, to);
-    const other = await checkout(release, second, 'g2');
-    const replies = await Promise.all([finish(release, first.run.id, { outcome: 'done', alsoFinish: [shared.issueKey] }),
-      finish(release, other.id, { outcome: 'done', alsoFinish: [shared.issueKey] }, 'g2')]);
-    assert.deepEqual(replies.map(([status]) => status).sort(), [200, 422]);
+    // Concurrent retries of the same release batch compete for its one live run.
+    const submit = () => finish(release, first.run.id, { outcome: 'done', alsoFinish: [shared.issueKey] });
+    const replies = await Promise.all([submit(), submit()]);
+    assert.deepEqual(replies.map(([status]) => status).sort(), [200, 409]);
+    assert.equal(replies.find(([status]) => status === 409)[1].error, 'run_fenced');
+    // A subsequent batch cannot claim the same extra issue either. Its own run remains open.
+    const later = await started(release, to);
+    await refused(finish(release, later.run.id, { outcome: 'done', alsoFinish: [shared.issueKey] }), 422, 'exit_state_required');
+    await untouched(later.target, later.run);
     assert.equal(await raw.agentRun.count({ where: { issueId: shared.id } }), 1);
-    // The one that lost wrote nothing: its own run is still open.
-    const lost = replies[0][0] === 200 ? other.id : first.run.id;
-    assert.deepEqual([(await stored(lost)).state, replies.find(([status]) => status !== 200)[1].error], ['running', 'exit_state_required']);
   });
 
   await t.test("a person finishes a run on their own issue, and a Forge-connected project's issue is not finished here", async () => {
@@ -1134,7 +1139,7 @@ ${footer}`);
     };
 
     // While the run is open there is no stop to answer.
-    const open = await started(devA);
+    const open = await started(otherA);
     await closed(open);
     const first = await stopped();
     // Another issue's run, no login, somebody who may not read the issue, an empty answer, a project that is worked on the Forge board.

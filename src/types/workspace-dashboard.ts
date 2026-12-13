@@ -62,7 +62,9 @@ export type RepositoryOverview = { kind: 'denied' | 'unavailable' } | {
 
 export type Panel<T> = { kind: 'denied' | 'unavailable' } | ({ kind: 'ready' } & T);
 
-export type NeedsYouKind = 'question' | 'review' | 'failed' | 'due';
+// The existing due filter groups personal assignments, including ones with no deadline.
+export type NeedsYouFilter = 'question' | 'review' | 'failed' | 'due';
+export type NeedsYouKind = NeedsYouFilter | 'own_issue';
 
 export type NeedsYouItem = {
   id: string; // `${kind}:${issueId}`
@@ -72,6 +74,8 @@ export type NeedsYouItem = {
   since: string; // Run end for questions and reviews, lease or start for failed runs, due date for due issues.
   text: string | null;
   question: string | null;
+  waiters?: Array<{ id: string; issueKey: string | null; title: string }>;
+  dueDate?: string | null; // For own_issue, since is when it was assigned.
   runComments?: string[]; // Only for undeclared asks. Seat comments in run order, empty when the seat wrote none.
   ask: 'here' | 'issue' | 'elsewhere' | 'none'; // 'issue': several questions, answered on the issue's own page.
   replyOn: { id: string; issueKey: string } | null;
@@ -86,7 +90,7 @@ export type NeedsYouOverview = Panel<{
   generatedAt: string;
   oldestQuestion: { seatName: string; since: string } | null;
   items: NeedsYouItem[];
-  counts: Record<NeedsYouKind, number>;
+  counts: Record<NeedsYouFilter, number>;
   byProject: Record<string, number>;
   waitingSeats: Array<{ seatId: string; issueKey: string | null }>;
 }>;

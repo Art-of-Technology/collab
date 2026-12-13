@@ -134,6 +134,7 @@ test('Slack messages for a run start and a reply to a stopped run, from real row
     assert.deepEqual(sent, [{ url: HOOK, text: `*${seatName}* moved ${link(target)} from ${DISPLAY.to_do} to ${DISPLAY.in_progress}` }]);
     // The issue moved as before: the notifier changed nothing of the start.
     assert.equal((await raw.issue.findUnique({ where: { id: target.id }, select: { statusId: true } })).statusId, `${A}-in_progress`);
+    await raw.agentRun.update({ where: { id: reply.run.id }, data: { state: 'stopped', endedAt: new Date() } });
   });
 
   await t.test('starting a run reaches the seat owner with only seat status alerts enabled', async () => {
