@@ -395,7 +395,8 @@ export const PATCH = withAppAuth(
         }
         // A lead seat's assignment is held to its rules here, on the rows this transaction reads, and leaves its own timeline entry.
         if (updateData.assigneeId && updateData.assigneeId !== currentAssignee?.assigneeId) {
-          leadTarget = await leadPlaces(tx, context, currentAssignee!, updateData.assigneeId);
+          const placement = { ...currentAssignee!, assignmentOnly: Object.keys(updateData).length === 1 };
+          leadTarget = await leadPlaces(tx, context, placement, updateData.assigneeId);
           placedByLead = !!leadTarget;
           if (leadAssignment && !placedByLead) throw new HandoffError('seat_scope', 'A seat cannot change who an issue is assigned to', 403);
         }
