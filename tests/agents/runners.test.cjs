@@ -701,8 +701,10 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     const count = async () => (await list(lvMember))[1].company.find(row => row.id === box.id).seats;
     assert.equal(await count(), 2);
     const active = status => prisma.workspaceMember.updateMany({ where: { workspaceId: 'lv', userId: lvAdmin }, data: { status } });
-    await active(false);
     try {
+      // The admitting Admin leaves after selection but before mint. The other owner's seat still works.
+      const [, changed] = await afterRead(prisma.agentSeat, 'findMany', () => active(false), () => ask(box.credential));
+      assert.deepEqual(changed.seats.map(row => row.id), [ada.id]);
       assert.deepEqual((await ask(box.credential))[1].seats.map(row => row.id), [ada.id]);
       assert.equal(await count(), 1);
       assert.equal(await prisma.appToken.count({ where: { runnerId: box.id, userId: ben.userId } }), 1);
