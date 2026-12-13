@@ -473,6 +473,38 @@ test('a refused save shows which template section is missing', async () => {
   }
 });
 
+test('Seats tab: a spent or removed trial cannot supply cached room', async () => {
+  const now = new Date();
+  const seat = { id: 'A', name: 'Seat A', role: 'developer', userId: 'account-A', byRunner: true, ownerId: 'ada',
+    owner: { name: 'Ada' }, runs: [], project: null, projectId: null, room: 80, roomProgram: 'TrialProgram', roomAt: now };
+  const personal = { id: 'laptop', ownerId: 'ada', name: 'Ada laptop', kind: 'person', lastSeenAt: now, state: 'working' };
+  // The last trial token was revoked. The personal runner has no token or report yet.
+  const row = { ...personal, seatId: seat.id, cached: 80, cachedProgram: 'TrialProgram', cachedAt: now, legacy: false,
+    eligible: true, shared: true, room: null, roomAt: null, roomProgram: null, tokens: 0, usable: 0 };
+  const prisma = { workspace: { findFirst: async () => ({ id: 'ws', slug: 'team' }) }, agentSeat: { findMany: async () => [seat] },
+    project: { findMany: async () => [] }, agentRunner: { findMany: async () => [personal] }, $queryRaw: async () => [row] };
+  const deps = { '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': {}, '@/lib/agent-tokens': {}, '@/lib/issue-assignee': {} };
+  const room = load('src/lib/agent-seats.ts', deps, { Date });
+  const runners = load('src/lib/agent-runners.ts', { ...deps, '@/lib/agent-seats': room }, { Date });
+  const { readSeats } = load('src/lib/agents-page.ts', {
+    ...deps, '@/lib/post-access': { postWorkspaceAccessWhere: () => ({}) },
+    '@/lib/issue-finder': { issueAccessWhere: () => ({}), issueReadAccessWhere: () => ({}) },
+    '@/lib/agent-runs': { inboxOf: async () => ({ items: [] }) },
+    '@/lib/agent-runners': runners, '@/lib/agent-seats': room,
+    '@/lib/permissions': { Permission: {}, checkUserPermission: async id => ({ hasPermission: id === 'manager' }) },
+    '@/lib/workspace-authority': {},
+  }, { Date });
+  const view = await readSeats('ada', 'team');
+  assert.equal(view.seats[0].noRunner, true);
+  assert.doesNotMatch(await page({ view }).open(), /80%|TrialProgram/);
+  assert.equal(view.seats[0].room.kind, 'unknown');
+  Object.assign(row, { room: 35, roomProgram: 'PersonalProgram', roomAt: now });
+  const current = await readSeats('manager', 'team');
+  assert.match(await page({ view: current }).open(), /35%/);
+  assert.doesNotMatch(JSON.stringify(current), /TrialProgram/);
+  assert.equal((await readSeats('member', 'team')).seats[0].room, null);
+});
+
 test("Seats tab: each seat lists every runner that holds its token, with that runner's token state and room, and room stays private where it was withheld", async () => {
   const rows = ['A', 'B', 'C', 'D'].map(id => ({ id, name: 'Seat ' + id, role: 'developer', userId: 'account-' + id,
     byRunner: true, ownerId: 'ada', owner: { name: 'Ada' }, runs: [], project: null, projectId: null }));
@@ -488,8 +520,9 @@ test("Seats tab: each seat lists every runner that holds its token, with that ru
     '@/lib/agent-runs': { inboxOf: async () => ({ items: [] }) },
     // An older account snapshot disagrees after renewal on A and revocation on D.
     '@/lib/agent-runners': { fetchedBy: async () => new Map(rows.map(row => [row.userId, { state: row.id === 'A' ? 'expired' : 'held' }])),
-      seatRunners: async (db, ids) => { assert.equal(db, prisma); assert.deepEqual([...ids], ['A', 'B', 'C', 'D']); return holders; } },
-    '@/lib/agent-seats': { MEMBER_ROLES: [], seatRoom: () => ({ kind: 'no_room', reason: 'no runner is connected' }) },
+      seatRunnerHolders: () => holders },
+    '@/lib/agent-seats': { MEMBER_ROLES: [], seatRoom: () => ({ kind: 'no_room', reason: 'no runner is connected' }),
+      runnerRooms: async (db, ids) => { assert.equal(db, prisma); assert.deepEqual([...ids], ['A', 'B', 'C', 'D']); return new Map(); } },
     '@/lib/permissions': { Permission: {}, checkUserPermission: async id => ({ hasPermission: id === 'manager' }) },
     '@/lib/workspace-authority': {},
   });

@@ -2,8 +2,8 @@ import { prisma } from '@/lib/prisma';
 import { postWorkspaceAccessWhere } from '@/lib/post-access';
 import { issueAccessWhere, issueReadAccessWhere } from '@/lib/issue-finder';
 import { inboxOf, type InboxItem } from '@/lib/agent-runs';
-import { fetchedBy, runnerPeopleBelow, seatRunners } from '@/lib/agent-runners';
-import { MEMBER_ROLES, seatRoom } from '@/lib/agent-seats';
+import { fetchedBy, runnerPeopleBelow, seatRunnerHolders } from '@/lib/agent-runners';
+import { MEMBER_ROLES, runnerRooms, seatRoom } from '@/lib/agent-seats';
 import { checkUserPermission, Permission } from '@/lib/permissions';
 import { getWorkspaceAuthority, may } from '@/lib/workspace-authority';
 
@@ -69,7 +69,8 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
   const now = new Date();
   // Read warnings and holders together so a renewal cannot leave an expired warning beside a live token.
   const ownedIds = rows.filter(seat => seat.byRunner && seat.ownerId).map(seat => seat.id);
-  const holders = ownedIds.length ? await seatRunners(prisma, ownedIds) : null;
+  const sources = await runnerRooms(prisma, ownedIds, now);
+  const holders = seatRunnerHolders(sources, now);
   // Seats without an owner have no per-runner readings. Keep their account-level warnings.
   const fetched = await fetchedBy(prisma, rows.filter(seat => seat.byRunner && !seat.ownerId).map(seat => seat.userId));
   // The projects that use seats, each with its owner's switch and the roles the person already has a seat of there.
@@ -83,12 +84,21 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
   const maySeeRoom = (ownerId: string | null) => canManage || ownerId === userId;
   // A person has one runner per workspace; should two ever stand, the one admitted last is the person's.
   const runners = await prisma.agentRunner.findMany({ where: { workspaceId: workspace.id, ownerId: { in: rows.flatMap(seat => seat.ownerId ?? []) }, removedAt: null },
-    orderBy: { admittedAt: 'desc' }, select: { ownerId: true, name: true, state: true, lastSeenAt: true } });
+    orderBy: { admittedAt: 'desc' }, select: { id: true, ownerId: true, name: true } });
   const runnerOf = (ownerId: string | null) => runners.find(row => row.ownerId === ownerId) ?? null;
+  const roomFor = (seat: typeof rows[number]) => {
+    if (!maySeeRoom(seat.ownerId)) return null;
+    // The last cached figure can belong to a revoked trial. Use the same sources as the holders, even when none remain.
+    const personalId = runnerOf(seat.ownerId)?.id;
+    const candidates = sources.get(seat.id)?.filter(row => row.kind !== 'person' || row.id === personalId) ?? [];
+    const reading = seatRoom(seat, candidates, now);
+    if (reading.kind !== 'room') return reading;
+    return { kind: reading.kind, room: reading.room, program: reading.program, at: reading.at };
+  };
   const tokenStatus = (seat: typeof rows[number]) => {
     if (!seat.byRunner) return { noRunner: false, tokenExpired: false };
     if (!seat.ownerId) return { noRunner: !fetched.has(seat.userId), tokenExpired: fetched.get(seat.userId)?.state === 'expired' };
-    const tokens = holders?.get(seat.id) ?? [];
+    const tokens = holders.get(seat.id) ?? [];
     return {
       noRunner: tokens.length === 0,
       tokenExpired: tokens.length > 0 && tokens.every(token => token.tokenState === 'expired'),
@@ -108,7 +118,7 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
       ...seat, customRole: customRole?.name ?? null, project: project?.name ?? null, ...tokenStatus(rows[index]),
       // The name of the runner of the seat's person, for everyone; the room only for who may see it.
       runner: runnerOf(seat.ownerId)?.name ?? null,
-      room: maySeeRoom(seat.ownerId) ? seatRoom({ byRunner: runner, room, roomProgram, roomAt }, runnerOf(seat.ownerId), now) : null,
+      room: roomFor(rows[index]),
       // The person whose sign-in runs the seat; null when no person's subscription pays for it.
       owner: owner ? owner.name || owner.email || owner.id : null,
       working: runs.map(run => ({ id: run.id, issueId: run.issue.id, issueKey: run.issue.issueKey, title: run.issue.title, since: run.startedAt.toISOString(),
