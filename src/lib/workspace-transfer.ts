@@ -22,11 +22,14 @@ export async function transferWorkspace({ workspaceId, actorId, recipientId, wor
     requireLocked(recipientId);
 
     // The outgoing owner may have no membership to synchronize competing confirmations on.
-    const changed = await tx.workspace.updateMany({
-      where: { id: workspaceId, ownerId: actorId, name: workspaceName },
-      data: { ownerId: recipientId },
-    });
-    if (!changed.count) return 'conflict';
+    // Agent handoffs can hold a shared workspace lock while waiting for these members.
+    // Bound only the conditional write's wait so we can release the members for them.
+    await tx.$executeRaw`SET LOCAL lock_timeout = '250ms'`;
+    const changed = await tx.$executeRaw`UPDATE "Workspace"
+      SET "ownerId" = ${recipientId}, "updatedAt" = clock_timestamp()
+      WHERE id = ${workspaceId} AND "ownerId" = ${actorId} AND name = ${workspaceName}`;
+    if (!changed) return 'conflict';
+    await tx.$executeRaw`SET LOCAL lock_timeout = DEFAULT`;
 
     const owner = { role: 'OWNER', status: true };
     const senderKey = { userId: actorId, workspaceId };
@@ -49,5 +52,10 @@ export async function transferWorkspace({ workspaceId, actorId, recipientId, wor
       ownerIds: owners.map(row => row.userId),
     });
     return 'transferred';
+  }).catch((error: unknown) => {
+    // Raw queries preserve PostgreSQL's lock timeout code after rollback.
+    const failure = error as { code?: string; meta?: { code?: string } };
+    if (failure?.code === 'P2010' && failure.meta?.code === '55P03') return 'conflict' as const;
+    throw error;
   });
 }

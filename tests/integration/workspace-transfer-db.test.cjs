@@ -157,6 +157,24 @@ test('workspace transfers against PostgreSQL', async t => {
     }
   });
 
+  await t.test('a pending handoff can finish reading membership without a deadlock', async () => {
+    const transfer = await reset();
+    const before = await snapshot();
+    // Match lockTransferAccessRoots: workspace first, then the participant's membership.
+    await prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM "Workspace" WHERE id = ${workspaceId} FOR SHARE`;
+      const pending = transfer().catch(error => error);
+      const deadline = Date.now() + 3000;
+      while (!(await tx.$queryRaw`SELECT pid FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`).length) {
+        assert.ok(Date.now() < deadline, 'transfer should reach the conditional owner update');
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await tx.$queryRaw`SELECT id FROM "WorkspaceMember" WHERE "workspaceId" = ${workspaceId} AND "userId" = 'bob' FOR SHARE`;
+      assert.equal(await pending, 'conflict');
+    });
+    assert.deepEqual(await snapshot(), before);
+  });
+
   await t.test('notice failure rolls back the handover', async () => {
     const transfer = await reset('ADMIN');
     const before = await snapshot();
