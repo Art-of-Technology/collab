@@ -438,7 +438,7 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
       if (open) { const { userId: _, ...run } = open; return { run, repository }; }
       const now = new Date();
       const run = await tx.agentRun.create({ data: { workspaceId: context.workspace.id, issueId: issue.id, seatId: seat?.id, userId: me,
-        runner: input.runner, runnerId: context.token.runnerId, account: input.account, generation: input.generation,
+        runner: input.runner, runnerId: context.token?.runnerId ?? null, account: input.account, generation: input.generation,
         leaseUntil: seat ? new Date(now.getTime() + LEASE_MS) : null }, select: RUN });
       const status = categoryOf(issue.projectStatus) === 'in_progress' ? null
         : await tx.projectStatus.findFirst({ where: { projectId: issue.projectId, category: 'in_progress', isActive: true }, orderBy: { order: 'asc' } });
