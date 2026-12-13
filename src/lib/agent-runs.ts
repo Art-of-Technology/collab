@@ -318,7 +318,6 @@ export async function waitsPushed(workspaceId: string, projectId: string, seat: 
 }
 
 const text = (max: number) => z.string().trim().min(1).max(max);
-export const checkoutSchema = z.object({ issue: text(128), generation: text(128), runner: text(64) }).strict();
 /** The headings an exit note has, each on a line of its own. */
 const NOTE_HEADINGS = ['Done', 'Decisions', 'Evidence', 'Next'];
 /** What each outcome waits for. A finish names at least one of them, and nothing its outcome does not wait for. */
@@ -340,6 +339,7 @@ const finishSchema = z.object({
 }).strict();
 // Keep the exact question while rejecting strings PostgreSQL cannot store without changing them.
 const plainText = (max: number) => z.string().max(max).refine(value => !!value.trim() && !/[\u0000\uD800-\uDFFF]/u.test(value), 'Expected nonempty plain text');
+export const checkoutSchema = z.object({ issue: text(128), generation: text(128), runner: text(64), account: plainText(64).optional() }).strict();
 export const runActionSchema = z.discriminatedUnion('event', [
   z.object({ event: z.enum(['renew', 'close']), generation: text(128) }).strict(),
   z.object({ event: z.literal('ask'), generation: text(128), ask: plainText(16_000) }).strict(),
@@ -357,6 +357,8 @@ const questionNotOpen = () => new HandoffError('question_not_open', 'This questi
 
 const RUN = { id: true, issueId: true, generation: true, state: true, outcome: true, note: true, ask: true, usage: true,
   leaseUntil: true, startedAt: true, endedAt: true } as const;
+const RUN_ORIGIN = { account: true, agentRunner: { select: { id: true, name: true, kind: true } } } as const;
+const seatRunning = () => new HandoffError('seat_running', 'The seat is already running', 409);
 const fenced = () => new HandoffError('run_fenced', 'This run is no longer the one working the issue', 409);
 /** A finish that is not complete: 422, with what is missing in the reply. */
 const incomplete = (code: string, message: string, missing: readonly string[]) => Object.assign(new HandoffError(code, message, 422), { body: { missing } });
@@ -389,7 +391,7 @@ async function markLost(workspaceId: string) {
  * moves to its project's first "in progress" status unless it is in one or the project has none. The reply names the
  * repository of the issue's project, so the runner needs none of its own, or null where Collab works none out.
  */
-export async function checkout(context: Caller & Pick<AppAuthContext, 'app'>, input: z.infer<typeof checkoutSchema>) {
+export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 'token'>, input: z.infer<typeof checkoutSchema>) {
   const me = context.user.id;
   await markLost(context.workspace.id);
   const found = await prisma.issue.findFirst({ where: { workspaceId: context.workspace.id, OR: [{ id: input.issue }, { issueKey: input.issue }] }, select: { id: true } });
@@ -425,6 +427,9 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app'>, in
         }
         throw new HandoffError('already_running', 'A run is already open on this issue', 409);
       }
+      if (seat && await tx.agentRun.findFirst({ where: { seatId: seat.id, endedAt: null, state: { in: ['running', 'waiting'] } }, select: { id: true } })) {
+        throw seatRunning();
+      }
       // The repository the session works in, answered for the run that is open as well as for the one started below.
       const { repository, repositories } = await repositoryStateForSeat(tx, issue.projectId, seat);
       if (!repository && repositories.length > 1) {
@@ -433,7 +438,8 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app'>, in
       if (open) { const { userId: _, ...run } = open; return { run, repository }; }
       const now = new Date();
       const run = await tx.agentRun.create({ data: { workspaceId: context.workspace.id, issueId: issue.id, seatId: seat?.id, userId: me,
-        runner: input.runner, generation: input.generation, leaseUntil: seat ? new Date(now.getTime() + LEASE_MS) : null }, select: RUN });
+        runner: input.runner, runnerId: context.token?.runnerId ?? null, account: input.account, generation: input.generation,
+        leaseUntil: seat ? new Date(now.getTime() + LEASE_MS) : null }, select: RUN });
       const status = categoryOf(issue.projectStatus) === 'in_progress' ? null
         : await tx.projectStatus.findFirst({ where: { projectId: issue.projectId, category: 'in_progress', isActive: true }, orderBy: { order: 'asc' } });
       // Starting a run is progress, whether or not the status moves.
@@ -465,8 +471,12 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app'>, in
     }
     return started;
   } catch (error) {
-    // The index that allows one open run per issue is the rule itself; any insert it refuses is this answer.
-    if ((error as { code?: string }).code === 'P2002') throw new HandoffError('already_running', 'A run is already open on this issue', 409);
+    // Different issues lock different rows, so two checkouts can pass the seat check together.
+    const { code, meta } = error as Prisma.PrismaClientKnownRequestError;
+    if (code === 'P2002') {
+      if (Array.isArray(meta?.target) && meta.target.includes('seatId')) throw seatRunning();
+      throw new HandoffError('already_running', 'A run is already open on this issue', 409);
+    }
     throw error;
   }
 }
@@ -478,9 +488,11 @@ const withKeyAndTime = ({ issue, ...run }: Prisma.AgentRunGetPayload<{ select: t
 /** A run, read by the account that holds it. */
 export async function getRun(context: Caller, runId: string) {
   await markLost(context.workspace.id);
-  const run = await prisma.agentRun.findFirst({ where: { id: runId, workspaceId: context.workspace.id, userId: context.user.id }, select: RUN_WITH_KEY });
+  const run = await prisma.agentRun.findFirst({ where: { id: runId, workspaceId: context.workspace.id, userId: context.user.id }, select: { ...RUN_WITH_KEY, ...RUN_ORIGIN } });
   if (!run) throw new HandoffError('not_found', 'Run not found', 404);
-  return withKeyAndTime(run);
+  const { agentRunner, account, ...fields } = run;
+  const result = withKeyAndTime(fields);
+  return { ...result, run: { ...result.run, runner: agentRunner, account } };
 }
 
 /**
@@ -1034,7 +1046,7 @@ export async function openRun(userId: string, issueIdOrKey: string, browserSessi
   if (!issue) throw new HandoffError('not_found', 'Issue not found', 404);
   await markLost(issue.workspaceId);
   const security = await securityReviews(issue);
-  const run = await prisma.agentRun.findFirst({ where: { issueId: issue.id, endedAt: null }, select: { id: true, state: true, startedAt: true, leaseUntil: true, ask: true, userId: true, user: { select: { name: true } },
+  const run = await prisma.agentRun.findFirst({ where: { issueId: issue.id, endedAt: null }, select: { ...RUN_ORIGIN, id: true, state: true, startedAt: true, leaseUntil: true, ask: true, userId: true, user: { select: { name: true } },
     seat: { select: { ownerId: true } }, issue: { select: { assigneeId: true } } } });
   if (!run) return { run: null, security };
   // What `clearRun` accepts: a lost run, or a run without a lease, from a person who may assign issues.
@@ -1042,6 +1054,7 @@ export async function openRun(userId: string, issueIdOrKey: string, browserSessi
   const question = browserSession && run.state === 'waiting' && run.seat?.ownerId === userId && run.issue.assigneeId === run.userId
     ? questionsOf(run.ask).at(-1) : undefined;
   return { run: { id: run.id, state: run.state, startedAt: run.startedAt, by: run.user.name, clearable,
+    runner: run.agentRunner, account: run.account,
     ...(question?.answer === null && { question: { id: question.id, text: question.text } }) }, security };
 }
 
