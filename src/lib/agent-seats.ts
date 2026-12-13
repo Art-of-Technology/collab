@@ -342,11 +342,11 @@ export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported
   return rows;
 }
 
-/** Keep the lone owner's own reading during token renewal. Historical reports from
- * removed runners or companies without tokens don't make this seat shared. */
+/** Keep the lone owner's own reading during token renewal. Expired company tokens
+ * remain visible in seatRunners but cannot make a seat shared. */
 function personalRoom(rows: RoomSource[]) {
-  const row = rows[0];
-  return rows.length === 1 && row.kind === 'person' && (row.usable || !row.tokens) ? row : null;
+  const [row, other] = rows.filter(source => source.kind === 'person' || source.usable);
+  return !other && row?.kind === 'person' && (row.usable || !row.tokens) ? row : null;
 }
 
 export function runnerRoom(source: RoomSource, now: Date): SeatRoom {
