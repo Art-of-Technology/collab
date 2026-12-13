@@ -70,7 +70,19 @@ The read responses from `openRun` and `getRun` add `runner: { id, name, kind } |
 
 ### Pairing
 
-The runner's side (`/api/runner/pair`, `/api/runner/seats`) does not change, so stech needs no new pairing task.
+The pairing route and the ordinary personal and company runner contracts stay the same.
+
+### Optional one-seat trial (CLB-1551 through CLB-1555)
+
+Decision 25 covers review of this feature. Pairing a real runner and applying the migration to a shared database need separate approval.
+
+1. A workspace Owner or Admin opens Runners. The workspace runners response includes `trialSeats` for managers, with the ID, name, role and project of each eligible seat. A workspace-wide seat has a null project.
+2. The manager selects one seat for a new company runner. The page posts `{ code, kind: "company", trial: { seatId } }`. Only omitting `trial` requests ordinary company admission. An invalid trial, a personal runner or an unavailable selection fails before the pairing code is consumed.
+3. The runner keeps its original seat ID. A refresh, a held token, a capacity report and a renewal all use that same selection. An archived project, an inactive owner, a retired seat or a deleted seat yields no replacement. The runner may report the program for its own run only.
+4. The first committed checkout sets `trialUsedAt`. A failed transaction leaves the trial available. A used runner has no capacity for another start. The active run can renew and finish. Batch completion cannot add another issue. A lost run, removal of the issue or a later renewal leaves the trial spent.
+5. The runner response includes `runner.trial` with `seatId` and `usedAt` for a trial. The workspace list shows zero or one available seat and the first-use time. Only managers receive the selected ID in that list. After the run ends, refresh returns no seats. Remove the runner at the end of the test to revoke previously issued tokens.
+
+Collab enforces these rules by itself. The operator-led pool test also needs Stech's independent limits for the selected company-paid account, program and single start. Confirm both controls before any sign-in.
 
 ## Out of scope
 
