@@ -64,8 +64,19 @@ test('classify actual waits', async () => {
   await block('dependency', 'blocked', 'BLOCKS');
   await issue('request', { agentRequestRole: 'review', reporterId: 'dev' });
   await block('review', 'request', 'RELATES_TO');
-  await sweepHeartbeat(now);
-  assert.deepEqual(await wakes(), ['request']);
+  await raw.agentSeat.update({ where: { id: 'seat' }, data: { role: 'lead' } });
+  try {
+    await issue('epic', { type: 'EPIC' });
+    await run('epic', 'assigned', -150);
+    await issue('child', { parentId: 'epic', assigneeId: 'owner' });
+    await sweepHeartbeat(now);
+    assert.deepEqual(await wakes(), ['request']);
+    await raw.issue.update({ where: { id: 'child' }, data: { assigneeId: null } });
+    await sweepHeartbeat(at(10));
+    assert.deepEqual(await wakes(), ['epic', 'request']);
+  } finally {
+    await raw.agentSeat.update({ where: { id: 'seat' }, data: { role: 'developer' } });
+  }
 });
 
 test('one wake after an hour', async () => {
@@ -114,7 +125,26 @@ test('disabled and model free', async () => {
   } finally {
     await raw.project.update({ where: { id: 'p' }, data: { agentMode: 'seats' } });
   }
+  await raw.workspaceMember.updateMany({ where: { userId: 'dev' }, data: { status: false } });
+  try {
+    await enabled.sweepHeartbeat(at(130));
+    assert.deepEqual(await wakes(), ['eligible']);
+  } finally {
+    await raw.workspaceMember.updateMany({ where: { userId: 'dev' }, data: { status: true } });
+  }
   assert.equal(calls, 0);
+
+  let ticks = 0, timer;
+  const prisma = { project: { findMany: async () => { ticks++; return []; } } };
+  const scheduler = load('src/lib/agent-heartbeat.ts', { ...modules, '@/lib/prisma': { prisma } }, {
+    process: { env: { COLLAB_HEARTBEAT: 'enabled' } },
+    setInterval(callback, delay) { timer = { callback, delay }; return { unref() {} }; },
+  });
+  scheduler.startHeartbeat();
+  assert.equal(ticks, 1);
+  assert.equal(timer.delay, 600_000);
+  timer.callback();
+  assert.equal(ticks, 2);
 });
 
 test('completion and cap', async () => {
