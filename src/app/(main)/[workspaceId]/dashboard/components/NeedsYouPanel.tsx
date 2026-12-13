@@ -152,7 +152,10 @@ function NeedsYouRow({ item, workspaceSlug, reference, open, onToggle, onComplet
       <p className="mt-1 break-words text-xs text-collab-400">
         {issue.issueKey && <>{issue.issueKey} · </>}{issue.project.name}{seat && <> · from {seat.name}</>}
         {' · '}{utc
-          ? <time dateTime={utc} title={utc}>{rowAge(timestamp.getTime(), reference, item.kind === 'due' || !!item.dueDate)}</time>
+          ? <time dateTime={utc} title={utc}>
+            {item.dueDate && timestamp.getTime() < reference ? 'Due ' : ''}
+            {rowAge(timestamp.getTime(), reference, kind === 'due' || !!item.dueDate)}
+          </time>
           : <span>Not recorded</span>}
       </p>
       {item.waiters?.length ? <div className="mt-1 flex flex-wrap gap-x-2 text-xs text-collab-400">
