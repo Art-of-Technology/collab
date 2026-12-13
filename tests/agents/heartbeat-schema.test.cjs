@@ -40,4 +40,7 @@ test('upgrade preserves runs', async () => {
   });
   assert.equal(claimed.run.id, run.id);
   assert.equal(claimed.run.reason, 'stalled');
+
+  await agentRun.delete({ where: { id: run.id } });
+  assert.equal(await agentWake.findUnique({ where: { id: wake.id } }), null);
 });
