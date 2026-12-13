@@ -75,10 +75,10 @@ async function lockSeats(tx: Prisma.TransactionClient, ids: string[]) {
 async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
   seats: { id: string; userId: string; room: number | null; roomAt: Date | null; roomProgram: string | null }[],
   at: Date, before: Map<string, boolean>, reported = new Set<string>()) {
-  const rows = await runnerRooms(tx, seats.map(seat => seat.id), at);
+  const rows = await runnerRooms(tx, seats.map(seat => seat.id), at, reported);
   const spells = [];
   for (const seat of seats) {
-    const { figure, saysNoRoom } = bestRoom(rows.get(seat.id)!, at, reported.has(seat.id) ? undefined : seat);
+    const { figure, saysNoRoom } = bestRoom(rows.get(seat.id)!, at);
     const room = figure?.room ?? null, roomAt = figure?.roomAt ?? null, roomProgram = figure?.roomProgram ?? null;
     if (room !== seat.room || roomProgram !== seat.roomProgram || roomAt?.getTime() !== seat.roomAt?.getTime()) {
       await tx.agentSeat.update({ where: { id: seat.id }, data: { room, roomProgram, roomAt } });
@@ -428,7 +428,7 @@ export async function fetchSeats(credential: string, have: string[],
     const current = await tx.agentSeat.findMany({ where: { id: { in: ids }, ...mine }, select: roomFields });
     const allowed = new Set(current.map(seat => seat.id));
     const sources = await runnerRooms(tx, [...allowed], at);
-    const before = new Map(current.map(seat => [seat.id, bestRoom(sources.get(seat.id)!, at, seat).saysNoRoom]));
+    const before = new Map(current.map(seat => [seat.id, bestRoom(sources.get(seat.id)!, at).saysNoRoom]));
     const reported = new Set<string>();
     if (report.state) await tx.agentRunner.update({ where: { id: runner.id }, data: { state: report.state } });
     for (const { seat: seatId, room, program } of report.rooms ?? []) {

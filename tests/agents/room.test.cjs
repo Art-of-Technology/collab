@@ -325,6 +325,28 @@ test('room: a runner reports room for its seats, and a read gives a number, no r
     assert.equal((await listed()).room.runner?.id, laptop.id);
   });
 
+  await t.test('room per runner: a legacy zero keeps its movement deadline before the first per-runner report', async () => {
+    await report(personal, 0);
+    await prisma.agentSeatRoom.deleteMany({ where: { seatId: lone.id } });
+    const since = new Date(Date.now() - 12 * MINUTE);
+    await prisma.appAuditLog.updateMany({ where: { actorId: lone.userId, action: 'agent_seat.no_room' }, data: { createdAt: since } });
+    assert.equal((await listed()).room.kind, 'no_room');
+    assert.deepEqual(await seats.noRoomDue(prisma, lone), new Date(since.getTime() + seats.NO_ROOM_MOVE_MS));
+  });
+
+  await t.test('room per runner: the personal reading survives a pause and a company token holder leaving without reporting', async () => {
+    await report(personal, 45);
+    const temporary = await runners.startPairing('temporary');
+    await runners.admitRunner({ workspaceId: 'w', actorId: owner, code: temporary.code, kind: 'company' });
+    await runners.fetchSeats(temporary.credential, []);
+    const have = (await prisma.appToken.findMany({ where: { runnerId: laptop.id, isRevoked: false } })).map(token => token.id);
+    await runners.fetchSeats(personal, have, { state: 'paused' });
+    await runners.runnerGoodbye(temporary.credential);
+    await runners.fetchSeats(personal, have, { state: 'working' });
+    assert.equal((await row(lone.id)).room, 45);
+    assert.equal((await listed()).room.room, 45);
+  });
+
   const pairing = await runners.startPairing('pool');
   const { runner: pool } = await runners.admitRunner({ workspaceId: 'w', actorId: owner, code: pairing.code, kind: 'company' });
   const company = pairing.credential;
