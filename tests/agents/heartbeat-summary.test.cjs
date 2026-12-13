@@ -1,0 +1,134 @@
+const { before, beforeEach, after } = require('node:test');
+const { Prisma } = require('@prisma/client');
+const { assert, test, load } = require('../security/helpers.cjs');
+const { seatsDatabase } = require('./seats-db.cjs');
+
+const now = new Date('2026-12-13T08:00:00Z');
+const at = minutes => new Date(+now + minutes * 60_000);
+const env = { NEXT_PUBLIC_APP_URL: 'https://app.example.test', RESEND_API_KEY: 'fake' };
+const globals = { URL, Date, console, process: { env } };
+const sent = [];
+let db, raw, sweep, afterRead;
+
+before(async () => {
+  db = await seatsDatabase();
+  raw = db.prisma;
+  await raw.user.createMany({ data: ['owner', 'second', 'named', 'dev', 'outside'].map(id =>
+    ({ id, name: id, email: id === 'dev' ? null : id + '@example.test' })) });
+  for (const id of ['work', 'other', 'foreign']) {
+    await raw.workspace.create({ data: { id, name: id, slug: id, ownerId: id === 'foreign' ? 'outside' : 'owner' } });
+    await raw.project.create({ data: { id, workspaceId: id, name: id, slug: id, issuePrefix: id, agentMode: 'seats' } });
+  }
+  await raw.projectStatus.create({ data: { id: 'hidden', projectId: 'foreign', name: 'open', displayName: 'Open', order: 1 } });
+  await raw.workspaceMember.createMany({ data: ['owner', 'second', 'named', 'dev'].map(userId =>
+    ({ userId, workspaceId: 'work', role: 'MEMBER' })) });
+  await raw.rolePermission.create({ data: { workspaceId: 'work', role: 'MEMBER', permission: 'VIEW_TASKS' } });
+  await raw.agentSeat.create({ data: { id: 'seat', workspaceId: 'work', projectId: 'work', userId: 'dev', role: 'developer', name: 'Dev' } });
+
+  const prisma = raw.$extends(load('src/lib/issue-visibility.ts').issueVisibilityExtension(Prisma.dmmf.datamodel.models));
+  const deps = { '@/lib/prisma': { prisma }, zod: require('zod'), '@/lib/agent-tokens': {}, 'server-only': {},
+    '@/lib/permissions': load('src/lib/permissions.ts', { './prisma': { prisma } }, { console }),
+    '@/lib/product-owners': load('src/lib/product-owners.ts'),
+    '@/lib/github/access': load('src/lib/github/access.ts', { '@/lib/post-access': load('src/lib/post-access.ts') }),
+    '@/lib/forge/reader': { readForgeBindings: async () => [] },
+    '@/lib/email': { ...load('src/lib/email.ts', { 'server-only': {} }), sendEmail: async mail => {
+      sent.push(mail);
+      return { success: true };
+    } },
+  };
+  deps['@/lib/agent-seats'] = load('src/lib/agent-seats.ts', { ...deps, '@/lib/agent-handoffs': {}, '@/lib/issue-assignee': {} }, globals);
+  deps['@/lib/agent-runs'] = load('src/lib/agent-runs.ts', deps, globals);
+  const summary = {};
+  const heartbeat = load('src/lib/agent-heartbeat.ts', { ...deps, '@/lib/agent-heartbeat-summary': summary }, globals);
+  const home = load('src/lib/dashboard/needs-you.ts', { ...deps, '@/lib/agent-heartbeat': heartbeat }, globals);
+  deps['@/lib/dashboard/needs-you'] = { async loadNeedsYou(input) {
+    const result = await home.loadNeedsYou(input);
+    if (afterRead && result.kind === 'ready' && result.items.length) await afterRead(input.actorId);
+    return result;
+  } };
+  summary.sendHeartbeatSummaries = (...args) => load('src/lib/agent-heartbeat-summary.ts', deps, globals).sendHeartbeatSummaries(...args);
+  sweep = heartbeat.sweepHeartbeat;
+});
+after(() => db?.stop());
+beforeEach(async () => {
+  env.COLLAB_HEARTBEAT = 'enabled';
+  sent.length = 0;
+  afterRead = null;
+  await raw.workspaceMember.updateMany({ data: { status: true } });
+  await raw.notificationPreferences.deleteMany();
+  await raw.projectProductOwner.deleteMany();
+  await raw.issueActivity.deleteMany();
+  await raw.issue.deleteMany();
+  await raw.appAuditLog.deleteMany();
+});
+
+const issue = (id, assigneeId, workspaceId = 'work') => raw.issue.create({ data: {
+  id, title: '<' + id + '>', issueKey: id, workspaceId, projectId: workspaceId, assigneeId,
+  createdAt: at(-300), updatedAt: at(-150), dueDate: at(30),
+} });
+async function stop(id, askedUser) {
+  await issue(id, 'dev');
+  const run = await raw.agentRun.create({ data: { workspaceId: 'work', userId: 'dev', seatId: 'seat', issueId: id,
+    runner: 'test', generation: 'g', state: 'finished', outcome: 'blocked', startedAt: at(-100), endedAt: at(-90), reason: 'stalled' } });
+  if (askedUser) await raw.issueActivity.create({ data: { workspaceId: 'work', projectId: 'work', itemId: id, userId: 'dev',
+    action: 'AGENT_RUN_FINISHED', details: JSON.stringify({ runId: run.id, askedUser }) } });
+  else await raw.agentWake.create({ data: { workspaceId: 'work', issueId: id, userId: 'dev', reason: 'stalled', runId: run.id } });
+}
+
+test('one summary per person per UTC day', async () => {
+  await raw.projectProductOwner.createMany({ data: ['owner', 'second'].map(userId => ({ projectId: 'work', userId, addedById: 'owner' })) });
+  await stop('ASK-1', 'named');
+  await stop('QUIET-2');
+  await issue('DUE-3', 'owner', 'other');
+  await sweep(at(-1));
+  assert.equal(sent.length, 0);
+  await Promise.all([sweep(now), sweep(now)]);
+  await sweep(at(10));
+  assert.deepEqual(sent.map(m => m.to).sort(), ['owner@example.test', 'second@example.test']);
+  for (const mail of sent) {
+    for (const body of [mail.text, mail.html]) {
+      assert.ok(body.includes('https://app.example.test/work/issues/ASK-1'));
+      assert.ok(body.includes('https://app.example.test/work/issues/QUIET-2'));
+      assert.equal(body.includes('/other/issues/DUE-3'), mail.to === 'owner@example.test');
+    }
+    assert.doesNotMatch(mail.html, /<ASK-1>/);
+  }
+  await raw.projectProductOwner.deleteMany();
+  await sweep(at(1440));
+  assert.deepEqual(sent.slice(2).map(m => m.to).sort(), ['named@example.test', 'owner@example.test']);
+  assert.match(sent.find(m => m.to === 'named@example.test').text, /work\/issues\/ASK-1/);
+});
+
+test('empty disabled or opted out', async () => {
+  await sweep(now);
+  await issue('DUE-1', 'owner');
+  await issue('DUE-2', 'second');
+  env.COLLAB_HEARTBEAT = 'off';
+  await sweep(at(10));
+  env.COLLAB_HEARTBEAT = 'enabled';
+  await raw.notificationPreferences.createMany({ data: [
+    { userId: 'owner', workspaceId: null, emailNotificationsEnabled: false },
+    { userId: 'second', workspaceId: 'work', emailNotificationsEnabled: false },
+  ] });
+  await sweep(at(20));
+  assert.equal(sent.length, 0);
+  await issue('DUE-3', 'named');
+  await sweep(at(30));
+  assert.deepEqual(sent.map(m => m.to), ['named@example.test']);
+});
+
+test('recheck access', async () => {
+  await issue('VISIBLE-1', 'owner');
+  await issue('PRIVATE-2', 'owner');
+  await issue('REVOKED-3', 'second');
+  await issue('MUTED-4', 'named');
+  afterRead = async actor => {
+    if (actor === 'owner') await raw.issue.update({ where: { id: 'PRIVATE-2' }, data: { statusId: 'hidden' } });
+    if (actor === 'second') await raw.workspaceMember.updateMany({ where: { userId: actor }, data: { status: false } });
+    if (actor === 'named') await raw.notificationPreferences.create({ data: { userId: actor, workspaceId: 'work', emailNotificationsEnabled: false } });
+  };
+  await sweep(now);
+  assert.deepEqual(sent.map(m => m.to), ['owner@example.test']);
+  assert.match(sent[0].text, /work\/issues\/VISIBLE-1/);
+  assert.doesNotMatch(JSON.stringify(sent), /PRIVATE|REVOKED|MUTED/);
+});
