@@ -52,6 +52,7 @@ let current;
 const Screen = load('src/components/workspace/WorkspaceDetailClient.tsx', {
   ...ui,
   './MemberRow': MemberRow,
+  './WorkspaceTransfer': { default: () => null },
   'next/image': { default: () => null },
   'next/navigation': { useRouter: () => ({ push() {} }) },
   '@/components/ui/tabs': { Tabs: plain('div'), TabsList: plain('div'), TabsTrigger: plain('div'), TabsContent: plain('div') },

@@ -41,6 +41,7 @@ interface MemberRowProps {
   readonly open: boolean;
   readonly onOpen: (open: boolean) => void;
   readonly onChange: (memberId: string, patch: Partial<MemberRowMember> | null) => void;
+  readonly onTransfer?: () => void;
   readonly onMessage: (message: string) => void;
 }
 
@@ -62,7 +63,7 @@ async function refusal(response: Response, fallback: string) {
 }
 
 export default function MemberRow({
-  member, workspaceId, routeWorkspaceId, workspaceName, rolesViewerMayGrant, platformAdmin, canSeeOtherWorkspaces, open, onOpen, onChange, onMessage,
+  member, workspaceId, routeWorkspaceId, workspaceName, rolesViewerMayGrant, platformAdmin, canSeeOtherWorkspaces, open, onOpen, onChange, onMessage, onTransfer,
 }: MemberRowProps) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -73,7 +74,8 @@ export default function MemberRow({
   const name = member.user.name || member.user.email || "This member";
   const primaryOwner = member.level === "PRIMARY_OWNER";
   const editsRole = member.mayAct && member.status && rolesViewerMayGrant.length > 0;
-  const hasMenu = member.mayManage || (platformAdmin && member.status && !primaryOwner && !member.agent);
+  const canTransfer = primaryOwner && !member.agent && !!onTransfer;
+  const hasMenu = canTransfer || member.mayManage || (platformAdmin && member.status && !primaryOwner && !member.agent);
 
   // Keyboard focus follows the inline confirmation in and back out.
   useEffect(() => {
@@ -177,12 +179,17 @@ export default function MemberRow({
       </div>
       {hasMenu && open && (
         <div className="flex flex-wrap items-center gap-2 py-2 pl-12 pr-3 text-sm">
+          {canTransfer && (
+            <Button variant="outline" size="sm" className="h-7 text-xs" onClick={onTransfer}>
+              Transfer ownership…
+            </Button>
+          )}
           {member.mayManage && (
             <Button variant="outline" size="sm" className="h-7 text-xs" disabled={busy} onClick={switchStatus}>
               {member.status ? "Deactivate" : "Activate"}
             </Button>
           )}
-          {canSeeOtherWorkspaces && member.status && (
+          {canSeeOtherWorkspaces && !primaryOwner && member.status && (
             <Button variant="outline" size="sm" className="h-7 text-xs" asChild>
               <Link href={`/workspaces/${routeWorkspaceId}/settings/members/${member.user.id}`}>Other workspaces</Link>
             </Button>

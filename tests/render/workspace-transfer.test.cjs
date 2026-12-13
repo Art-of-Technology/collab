@@ -53,7 +53,7 @@ const workspace = (viewerLevel, primary = 'alice') => ({
     { userId: 'seat', name: 'Seat', agent: true }, { userId: 'off', name: 'Inactive', status: false }]
     .map(({ userId, name, level = 'STANDARD', agent = false, status = true }) => ({
       id: 'm-' + userId, user: { id: userId, name }, level: primary === userId ? 'PRIMARY_OWNER' : level,
-      role: level, status, agent, mayManage: userId !== primary && !agent,
+      role: level, status, agent, mayManage: userId !== primary && userId !== 'alice' && !agent,
     })),
 });
 const button = text => [...document.querySelectorAll('button')].find(el =>
@@ -77,9 +77,9 @@ async function selectBob() {
     picker().dispatchEvent(new dom.window.Event('change', { bubbles: true }));
   });
 }
-async function render(viewerLevel = 'PRIMARY_OWNER', primary = 'alice') {
+async function render(viewerLevel = 'PRIMARY_OWNER', primary = 'alice', overrides = {}) {
   const client = new query.QueryClient({ defaultOptions: { queries: { gcTime: Infinity, retry: false } } });
-  const server = { data: workspace(viewerLevel, primary), candidates, history: [], posts: [], reads: [] };
+  const server = { data: workspace(viewerLevel, primary), candidates, history: [], posts: [], reads: [], ...overrides };
   const fetch = async (url, options) => {
     assert.equal(url, '/api/workspaces/w1/members/transfer');
     if (options.method === 'POST') {
@@ -93,6 +93,7 @@ async function render(viewerLevel = 'PRIMARY_OWNER', primary = 'alice') {
     server.reads.push(options.cache);
     return Response.json({ candidates: server.candidates, history: server.history });
   };
+  if (server.cached) client.setQueryData(detail('acme'), server.cached);
   const deps = {
     ...ui, './MemberRow': MemberRow,
     '@/hooks/queries/useWorkspace': { workspaceKeys: { detailedWorkspace: detail },
@@ -100,6 +101,7 @@ async function render(viewerLevel = 'PRIMARY_OWNER', primary = 'alice') {
         staleTime: 300000, initialData: server.data }) },
     '@/hooks/queries/useWorkspaceMembers': load('src/hooks/queries/useWorkspaceMembers.ts', ui),
   };
+  deps['./WorkspaceTransfer'] = load('src/components/workspace/WorkspaceTransfer.tsx', deps, { fetch });
   const Screen = load('src/components/workspace/WorkspaceDetailClient.tsx', deps, { fetch }).default;
   const root = createRoot(document.getElementById('root'));
   const initialWorkspace = server.data;
@@ -110,9 +112,14 @@ async function render(viewerLevel = 'PRIMARY_OWNER', primary = 'alice') {
 
 test('only the primary sees the action on their own row', async () => {
   for (const level of [null, 'STANDARD', 'ADMIN', 'OWNER', 'PRIMARY_OWNER']) {
-    const { close, server } = await render(level);
+    const { close, server } = await render(level, 'alice', { history: [{ ...handover, previousName: null }] });
     try {
-      if (![ 'OWNER', 'PRIMARY_OWNER' ].includes(level)) assert.equal(server.reads.length, 0);
+      if (['OWNER', 'PRIMARY_OWNER'].includes(level)) {
+        assert.match(document.querySelector('time').parentElement.textContent, /alice.*Bob/);
+      } else {
+        assert.equal(server.reads.length, 0);
+        assert.ok(!document.querySelector('time'));
+      }
       await click(button('More actions for Bob'));
       assert.equal(button('Transfer ownership…'), undefined);
       const menu = button('More actions for Alice');
@@ -178,12 +185,13 @@ test('one submission refreshes powers', async () => {
     assert.ok(client.getQueryState(detail('w1')).isInvalidated);
     assert.ok(client.getQueryState(['workspaceMembers', 'w1']).isInvalidated);
     assert.equal(client.getQueryData(detail('acme')).viewerLevel, 'OWNER');
-    assert.equal(button('More actions for Alice'), undefined);
+    assert.ok(!button('More actions for Alice'));
     assert.match([...document.querySelectorAll('[data-member]')].find(row => row.textContent.includes('Bob')).textContent, /Primary owner/);
     assert.match(document.querySelector('time').parentElement.textContent, /Alice.*Bob/);
     assert.equal(document.querySelector('time').dateTime, handover.createdAt);
   } finally { await close(); }
-  const bob = await render('PRIMARY_OWNER', 'bob');
+  const bob = await render('PRIMARY_OWNER', 'bob', { cached: workspace('OWNER') });
+  await settle();
   try { await open('Bob'); assert.ok(picker()); } finally { await bob.close(); }
 });
 
@@ -205,4 +213,15 @@ test('conflict refreshes without retry', async t => {
   assert.equal(input().value, '');
   assert.ok(confirm().disabled);
   assert.equal(server.posts.length, 1);
+});
+
+test('a primary owner without an active membership can still open their own menu', async () => {
+  for (const missing of [true, false]) {
+    const data = workspace('PRIMARY_OWNER');
+    data.owner = data.members[0].user;
+    if (missing) data.members.shift();
+    else data.members[0].status = false;
+    const { close } = await render('PRIMARY_OWNER', 'alice', { data });
+    try { await open(); assert.ok(picker()); } finally { await close(); }
+  }
 });
