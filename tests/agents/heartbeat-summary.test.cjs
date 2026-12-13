@@ -221,6 +221,18 @@ for (const kind of ['ask', 'stalled']) {
   });
 }
 
+test('a global opt-out during composition suppresses all workspaces', async () => {
+  await issue('ONE-1', 'owner');
+  await issue('TWO-2', 'owner', 'other');
+  afterRead = async userId => {
+    afterRead = null;
+    await raw.notificationPreferences.create({ data: { userId, workspaceId: null, emailNotificationsEnabled: false } });
+  };
+  await sweep(now);
+  assert.equal(homeReads.length, 2);
+  assert.equal(sent.length, 0);
+});
+
 test('recheck access', async () => {
   await issue('VISIBLE-1', 'owner');
   await issue('PRIVATE-2', 'owner');

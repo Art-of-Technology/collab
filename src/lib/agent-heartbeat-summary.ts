@@ -75,6 +75,8 @@ async function sendSummary(id: string, userId: string, workspaceIds: Set<string>
         notificationPreferences: { none: { userId, ...off } } } },
     select: { id: true, issueKey: true, title: true, projectId: true, workspaceId: true, assigneeId: true,
       assignee: { select: { agentSeat: { select: { id: true, retiredAt: true, workspaceId: true, projectId: true } } } },
+      agentRuns: { orderBy: [{ startedAt: 'desc' }, { id: 'desc' }], take: 1,
+        select: { id: true, seatId: true, state: true, endedAt: true } },
       status: true, statusValue: true, projectStatus: { select: { category: true, isFinal: true } },
       workspace: { select: { slug: true, owner: { select: { id: true, email: true } },
         members: { where: { userId, status: true }, select: { user: { select: { email: true } } } } } } },
@@ -86,6 +88,15 @@ async function sendSummary(id: string, userId: string, workspaceIds: Set<string>
     const seat = issue.assignee?.agentSeat;
     if (!seat || seat.retiredAt || seat.id !== row.seat?.id || seat.workspaceId !== issue.workspaceId
       || (seat.projectId && seat.projectId !== issue.projectId)) return false;
+    const run = issue.agentRuns[0];
+    if (!run || run.seatId !== seat.id) return false;
+    // Home identifies stalled and capped rows by the run's end time instead of a run ID.
+    if (row.kind === 'stalled' || row.kind === 'over_cap') {
+      if (run.endedAt?.toISOString() !== row.since) return false;
+    } else {
+      if (run.id !== row.runId) return false;
+      if (row.kind === 'failed' ? run.endedAt !== null : run.state !== 'finished') return false;
+    }
     const recipients = owners.get(issue.projectId);
     if (recipients?.length) return recipients.includes(userId);
     return (row.kind === 'question' || row.kind === 'review') && row.runId && named.get(row.runId) === userId;
@@ -126,6 +137,16 @@ export async function sendHeartbeatSummaries(workspaceIds: string[], now: Date) 
     where: { id: { in: Array.from(people.keys(), userId => prefix + userId) } }, select: { id: true },
   });
   for (const claim of claims) people.delete(claim.id.slice(prefix.length));
+  if (!people.size) return;
+  // Skip expensive Home reads on every tick for muted recipients. Recheck before sending above.
+  const muted = await prisma.notificationPreferences.findMany({
+    where: { ...off, userId: { in: [...people.keys()] }, OR: [{ workspaceId: null }, { workspaceId: { in: workspaceIds } }] },
+    select: { userId: true, workspaceId: true },
+  });
+  for (const { userId, workspaceId } of muted) {
+    if (workspaceId === null) people.delete(userId);
+    else people.get(userId)?.delete(workspaceId);
+  }
   for (const [userId, ids] of people) {
     try {
       await sendSummary(prefix + userId, userId, ids, named, now, address);
