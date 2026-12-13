@@ -50,9 +50,9 @@ Link each child to its blockers with `BLOCKS` or `BLOCKED_BY`. The inbox checks 
 
 ## When the lead can wait
 
-A lead can finish `blocked` without naming anyone only while at least one open child is assigned to a person or seat. If that child is waiting for a person to answer a question, the lead can wait without asking again.
+A lead can finish `blocked` without naming anyone only while at least one open child in the same project is assigned to a person or seat. If that child is waiting for a person to answer a question, the lead can wait without asking again.
 
-If no children are open or all open children are unassigned, the lead must name who acts next. Use `askedUser` for a person's user ID or `blockedBy` for the key of an open issue linked as a blocker. When waiting for another seat, link its request as a blocker and use the request issue's key.
+If the project has no open children of this epic or all of them are unassigned, the lead must name who acts next. Use `askedUser` for a person's user ID or `blockedBy` for the key of an open issue linked as a blocker. When waiting for another seat, link its request as a blocker and use the request issue's key.
 
 ## A workspace Lead
 
