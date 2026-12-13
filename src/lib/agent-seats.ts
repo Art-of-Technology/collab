@@ -302,7 +302,7 @@ export const saysNoRoom = (seat: { room: number | null; roomAt: Date | null }, s
   (!!state && state !== 'working') || (seat.room !== null && seat.room <= 0 && !!seat.roomAt && seat.roomAt.getTime() > now.getTime() - ROOM_FRESH_MS);
 
 type RoomSource = RunnerIdentity & RunnerStatus & Figure & {
-  seatId: string; admittedAt: Date; tokens: number; usable: number; legacy: boolean;
+  seatId: string; admittedAt: Date; tokens: number; usable: number; eligible: boolean; legacy: boolean;
 };
 
 /** Read all candidates together. Renewals count once, and a revoked token cannot bring back a cached winner.
@@ -313,12 +313,11 @@ export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported
     SELECT s.id AS "seatId", r.id, r.name, r.kind, r.state, r."lastSeenAt", r."admittedAt",
       s.room AS cached, s."roomProgram" AS "cachedProgram", s."roomAt" AS "cachedAt",
       t.tokens, t.usable, f.room, f.program AS "roomProgram", f.at AS "roomAt",
+      (r."trialSeatId" IS NULL OR (r."trialSeatId" = s.id AND r."trialUsedAt" IS NULL)) AS eligible,
       NOT EXISTS (SELECT 1 FROM "AgentSeatRoom" x WHERE x."seatId" = s.id) AS legacy,
       EXISTS (SELECT 1 FROM "AgentSeatRoom" x WHERE x."seatId" = s.id AND x."runnerId" <> r.id) AS shared
     FROM "AgentSeat" s JOIN "AgentRunner" r ON r."workspaceId" = s."workspaceId"
       AND (r."ownerId" = s."ownerId" OR r.kind = 'company') AND r."removedAt" IS NULL
-      -- A trial may still need its token to finish, but it has no capacity for another start.
-      AND (r."trialSeatId" IS NULL OR (r."trialSeatId" = s.id AND r."trialUsedAt" IS NULL))
     LEFT JOIN "AgentSeatRoom" f ON f."seatId" = s.id AND f."runnerId" = r.id
     CROSS JOIN LATERAL (
       SELECT count(*)::int AS tokens, (count(*) FILTER (WHERE a."tokenExpiresAt" > ${now}))::int AS usable
@@ -344,14 +343,17 @@ export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported
   return rows;
 }
 
+const eligibleHolder = (row: RoomSource) => row.eligible && row.usable > 0;
+
 /** Keep the lone owner's own reading during token renewal. Expired company tokens
  * remain visible in seatRunners but cannot make a seat shared. */
 function personalRoom(rows: RoomSource[]) {
-  const [row, other] = rows.filter(source => source.kind === 'person' || source.usable);
+  const [row, other] = rows.filter(source => source.kind === 'person' || eligibleHolder(source));
   return !other && row?.kind === 'person' && (row.usable || !row.tokens) ? row : null;
 }
 
 export function runnerRoom(source: RoomSource, now: Date): SeatRoom {
+  if (!source.eligible) return { kind: 'no_room', reason: 'the trial cannot start work on this seat' };
   const { id, name, kind } = source;
   const result = seatRoom({ ...source, byRunner: true }, source, now);
   return result.kind === 'room' ? { ...result, runner: { id, name, kind } } : result;
@@ -366,7 +368,7 @@ export function bestRoom(sources: RoomSource[], now: Date) {
   }
   let best: RoomSource | undefined, working: RoomSource | undefined, unavailable: RoomSource | undefined;
   for (const row of sources) {
-    if (!row.usable) continue;
+    if (!eligibleHolder(row)) continue;
     if (!row.lastSeenAt || row.lastSeenAt.getTime() <= now.getTime() - IDLE_MS || (row.state && row.state !== 'working')) {
       unavailable ??= row;
     } else if (row.room !== null && row.roomAt && row.roomAt.getTime() > now.getTime() - ROOM_FRESH_MS) {
@@ -417,20 +419,24 @@ export async function noRoomDue(db: DB, seat: { id: string; userId: string; work
   const sources = (await runnerRooms(db, [seat.id], now)).get(seat.id)!;
   if (bestRoom(sources, now).room.kind !== 'no_room') return null;
   const personal = personalRoom(sources);
-  const connected = sources.filter(row => row === personal || row.usable || row.legacy && row.kind === 'person');
+  const connected = sources.filter(row => row === personal || eligibleHolder(row) || row.legacy && row.kind === 'person');
+  const { _max: { trialUsedAt } } = await db.agentRunner.aggregate({
+    where: { workspaceId: seat.workspaceId, trialSeatId: seat.id }, _max: { trialUsedAt: true },
+  });
+  const due = (since: number, delay = wait) => new Date(Math.max(since + delay, (trialUsedAt?.getTime() ?? 0) + wait));
   if (!connected.length) {
     const removed = await db.agentRunner.findFirst({ where: { workspaceId: seat.workspaceId, removedAt: { not: null },
-      OR: [{ ownerId: seat.ownerId, kind: 'person' }, { rooms: { some: { seatId: seat.id } } }] },
+      OR: [{ ownerId: seat.ownerId, kind: 'person' }, { rooms: { some: { seatId: seat.id } }, OR: [{ trialSeatId: null }, { trialSeatId: seat.id }] }] },
       orderBy: { removedAt: 'desc' }, select: { removedAt: true } });
-    return new Date(Math.max(seat.createdAt.getTime(), removed?.removedAt?.getTime() ?? 0) + wait);
+    return due(Math.max(seat.createdAt.getTime(), removed?.removedAt?.getTime() ?? 0));
   }
   if (connected.every(row => !row.lastSeenAt || row.lastSeenAt.getTime() <= now.getTime() - IDLE_MS)) {
     const seen = Math.max(...connected.map(row => (row.lastSeenAt ?? row.admittedAt).getTime()));
-    return new Date(seen + Math.max(IDLE_MS, wait));
+    return due(seen, Math.max(IDLE_MS, wait));
   }
   const last = await db.appAuditLog.findFirst({ where: { actorId: seat.userId, action: { in: [NO_ROOM, ROOM_BACK] } }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     select: { action: true, createdAt: true } });
-  return last?.action === NO_ROOM ? new Date(last.createdAt.getTime() + wait) : null;
+  return last?.action === NO_ROOM ? due(last.createdAt.getTime()) : null;
 }
 
 /**
