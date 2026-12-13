@@ -65,7 +65,7 @@ Home's filters, project search and pagination preserve the current `scope`, `kin
 
 ### Needs you
 
-A row is one issue that cannot go on until a person acts. From all rows the viewer can open in the current scope, compute the counts and project totals and take the seat name and `since` from the oldest row whose `ask` is `here` or `elsewhere` (`null` if none). Then apply the chip and send at most 20 rows. Questions come first, followed by Waiting on you, Failed run and Due rows, oldest first within each group.
+A row is one issue that cannot go on until a person acts. From all rows the viewer can open in the current scope, compute the counts and project totals and take the seat name and `since` from the oldest row whose `ask` is `here` or `elsewhere` (`null` if none). Then apply the chip and send at most 20 rows per request. Questions come first, followed by Waiting on you, Failed run and Due rows, oldest first within each group.
 
 For both seat kinds, the unfinished issue must still be assigned to the user of the seat that ran it, in that seat's project. Its latest run must be a seat's run, must have finished `in_review` or `blocked`, and must have named a person (`askedUser`). Match the finish facts to that run's id. As in `inboxOf`, the run must have ended on or after the current assignment time (the assignee's helper record's `approvedAt`, then `assignedAt`, then the issue's creation). A comment by anyone other than the seat's user after the run ends takes the row out of the list.
 
@@ -85,7 +85,7 @@ For both seat kinds, the unfinished issue must still be assigned to the user of 
 - **All work** shows all eligible rows. **My work** keeps those where the viewer is the named person, owns the row's seat, or is the issue's assignee. `due` rows are the viewer's own in both and link to the issue.
 - Only `due` rows are held to the active-project rule. A seat that asks, or a run that is lost, is itself the sign that the project is being worked on.
 - `waitingSeats` ignores the scope. It covers every seat row the viewer may read, including in My work, so a seat waiting on somebody else still appears as waiting.
-- The shell takes the selected chip from the request. The All link omits `kind`. From seats, Reviews, Failed runs and Due set it to `question`, `review`, `failed` or `due`. Each link keeps `scope` and shows its exact count. Under the rows, “Showing 20 of N” appears when there are more.
+- The shell takes the selected chip from the request. The All link omits `kind`. From seats, Reviews, Failed runs and Due set it to `question`, `review`, `failed` or `due`. Each link keeps `scope` and shows its exact count. When more than 20 rows match, “Showing 20 of N” and “Show more” appear under the first page. Each press rechecks the viewer and access, appends up to 20 rows and moves focus to the first new row. The count updates and the button disappears at the end. If the page boundary or counts change, refresh the list.
 
 - Only viewers with the permission to assign issues see "Session has stopped: clear run", the label the issue page already uses. A missed lease alone does not prove that the old process stopped, and clearing lets another session take the issue. So pressing the button first asks, in the row, for the person's confirmation that they checked the session is gone; only then is `POST /api/issues/:issueId/runs/:runId/clear` called. The route checks the permission and the run's state again. On success the page reloads its rows and counts.
 
@@ -228,6 +228,6 @@ In wave 1, the list and the projects issue are handed out first. Each issue is r
 
 ## Risks
 
-- **Load on the database.** Bound the rows that are sent (20 Needs you, five shipped or due, ten projects) while the counts and the waiting seats cover all matches. Use existing indexes, and one grouped read for the 14 days of status changes of the ten projects on the page, never one per project.
+- **Load on the database.** Bound the rows that are sent (20 Needs you per request, five shipped or due, ten projects) while the counts and the waiting seats cover all matches. Use existing indexes, and one grouped read for the 14 days of status changes of the ten projects on the page, never one per project.
 - **"Shipped today" can undercount.** A merge without a saved merge time is left out. The stale line counts repositories whose last successful refresh is old or unknown.
 - **A `question` row can outlive its answer** when the answer is given outside the issue (in chat, in a pull request). It leaves when the next run starts.

@@ -196,12 +196,14 @@ async function heartbeatCandidates(workspaceId: string, readableIssues: Prisma.I
 }
 
 export async function loadNeedsYou({
-  actorId, workspaceId, scope, kind, now = new Date(),
+  actorId, workspaceId, scope, kind, offset = 0, after, now = new Date(),
 }: {
   actorId: string;
   workspaceId: string;
   scope: DashboardScope;
   kind?: NeedsYouFilter;
+  offset?: number;
+  after?: string;
   now?: Date;
 }): Promise<NeedsYouOverview> {
   if (!actorId || !workspaceId) return { kind: 'denied' };
@@ -533,9 +535,11 @@ export async function loadNeedsYou({
       byProject.set(projectId, (byProject.get(projectId) ?? 0) + 1);
     }
     const oldest = rows.find(row => row.ask !== 'none');
-    const items = rows.filter(row => !kind || filterOf(row.kind) === kind)
+    const matching = rows.filter(row => !kind || filterOf(row.kind) === kind)
       .sort((a, b) => kindOrder[a.kind] - kindOrder[b.kind] || Number(a.ask === 'none') - Number(b.ask === 'none')
         || (a.dueDate ?? a.since).localeCompare(b.dueDate ?? b.since) || a.id.localeCompare(b.id));
+    // A changed boundary means the panel must refresh before appending more rows.
+    const items = offset === 0 || matching[offset - 1]?.id === after ? matching.slice(offset, offset + 20) : [];
     const reviewProjects = [...new Set(items.filter(item => item.kind === 'review').map(item => item.issue.project.id))];
     const repoProjects = { ...projectWhere, id: { in: reviewProjects } } satisfies Prisma.ProjectWhereInput;
     const [connections, github, assign, forgeBindings] = await Promise.all([

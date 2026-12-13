@@ -230,10 +230,11 @@ function NeedsYouRow({ item, workspaceSlug, reference, open, onToggle, onComplet
   </li>;
 }
 
-const pageSize = 20;
+export type LoadMoreAction = (offset: number, after: string) => Promise<NeedsYouOverview>;
 
 type PanelProps = {
   data: NeedsYouOverview;
+  loadMoreAction: LoadMoreAction;
   kind?: NeedsYouKind;
   kindHrefs: Record<NeedsYouFilter | 'all', string>;
   workspaceSlug: string;
@@ -244,19 +245,47 @@ export default function NeedsYouPanel(props: PanelProps) {
   return <Panel key={`${props.kindHrefs.all}:${props.kind ?? 'all'}`} {...props} />;
 }
 
-function Panel({ data, kind, kindHrefs, workspaceSlug, now }: PanelProps) {
-  const [limit, setLimit] = useState(pageSize);
+function Panel({ data, loadMoreAction, kind, kindHrefs, workspaceSlug, now }: PanelProps) {
+  const [page, setPage] = useState<{ source: NeedsYouOverview; items: NeedsYouItem[]; start: number } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
   const list = useRef<HTMLUListElement>(null);
   useEffect(() => {
-    if (limit > pageSize) list.current?.querySelector<HTMLElement>(`:scope > li:nth-child(${limit - pageSize + 1})`)?.focus();
-  }, [limit]);
+    if (page?.source === data) list.current?.querySelector<HTMLElement>(`:scope > li:nth-child(${page.start + 1})`)?.focus();
+  }, [data, page]);
   const router = useRouter();
   const [openRow, setOpenRow] = useState<string | null>(null);
   const [status, setStatus] = useState('');
   const total = data.kind === 'ready' ? Object.values(data.counts).reduce((sum, count) => sum + count, 0) : null;
   const selected = kind === 'own_issue' ? 'due'
     : kind === 'stalled' || kind === 'over_cap' ? 'question' : kind ?? 'all';
-  const visible = data.kind === 'ready' ? data.items.slice(0, limit) : [];
+  const count = data.kind === 'ready' && selected !== 'all' ? data.counts[selected] : total ?? 0;
+  // A Home refresh replaces the first page and invalidates all pages loaded from it.
+  const visible = page?.source === data ? page.items : data.kind === 'ready' ? data.items : [];
+
+  async function showMore() {
+    if (loading || data.kind !== 'ready') return;
+    setLoading(true);
+    setError('');
+    try {
+      const next = await loadMoreAction(visible.length, visible[visible.length - 1].id);
+      if (next.kind === 'unavailable') {
+        setError('Could not load more rows. Try again.');
+      } else if (next.kind !== 'ready' || !next.items.length
+        || chips.some(([key]) => key !== 'all' && next.counts[key] !== data.counts[key])
+        || next.items.some(item => visible.some(row => row.id === item.id))) {
+        setStatus('Needs you changed. Showing the first page again.');
+        router.refresh();
+      } else {
+        setPage({ source: data, items: [...visible, ...next.items], start: visible.length });
+      }
+    } catch {
+      setError('Could not load more rows. Try again.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
   const reference = Date.parse(now);
 
   return <section id="needs-you" aria-labelledby="needs-you-title" className="min-w-0 overflow-hidden rounded-xl border border-collab-600 bg-collab-800">
@@ -287,11 +316,12 @@ function Panel({ data, kind, kindHrefs, workspaceSlug, now }: PanelProps) {
               }} />;
           })}
         </ul>}
-      {data.items.length > pageSize &&
+      {count > data.items.length &&
         <div className="flex items-center gap-3 border-t border-collab-600 px-5 py-3">
-          <p role="status" className="text-xs text-collab-400">Showing {format(visible.length)} of {format(data.items.length)}</p>
-          {visible.length < data.items.length &&
-            <button type="button" className={actionStyle} onClick={() => setLimit(limit + pageSize)}>Show more</button>}
+          <p role="status" className="text-xs text-collab-400">Showing {format(visible.length)} of {format(count)}</p>
+          {visible.length < count &&
+            <button type="button" className={actionStyle} disabled={loading} onClick={showMore}>{loading ? 'Loading…' : 'Show more'}</button>}
+          {error && <p role="alert" className="text-xs text-red-300">{error}</p>}
         </div>}
     </> : <div className="space-y-3 px-5 py-6 text-sm">
       <p className="text-collab-400">{data.kind === 'denied' ? "You don't have permission to view issues." : 'Needs you is temporarily unavailable.'}</p>

@@ -381,7 +381,7 @@ test("My work keeps rows that name the viewer, the viewer's seats or the viewer'
   assert.equal((await read()).counts.due, 1);
 });
 
-test('filtering keeps exact counts across all kinds', async () => {
+test('the chosen kind is applied before the 20 rows are taken, and counts stay exact', async () => {
   for (let i = 0; i < 21; i++) await waiting(`question-${i}`, { days: -30 + i });
   await seatComment('question-0', 'Reply `yes`.', { createdAt: date(-30) });
   await waiting('review', { pullRequest: 'team/repo#7' });
@@ -393,9 +393,7 @@ test('filtering keeps exact counts across all kinds', async () => {
 
   const all = await read();
   assert.equal(all.items.length, 20);
-  assert.deepEqual(all.items.map(item => item.issue.id), [
-    ...Array.from({ length: 20 }, (_, i) => `question-${i}`),
-  ]);
+  assert.deepEqual(all.items.map(item => item.issue.id), Array.from({ length: 20 }, (_, i) => `question-${i}`));
   assert.deepEqual(all.counts, { question: 21, review: 1, failed: 2, due: 1 });
   assert.deepEqual(all.byProject, { project: 23, dormant: 2 });
   assert.deepEqual(all.oldestQuestion, { seatName: 'Developer', since: date(-30).toISOString() });
