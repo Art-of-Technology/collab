@@ -10,6 +10,8 @@ const chips = [
 const labels = {
   question: { text: 'Question', color: 'text-blue-300' },
   waiting: { text: 'Waiting on you', color: 'text-collab-400' },
+  stalled: { text: 'Stalled', color: 'text-amber-300' },
+  over_cap: { text: 'Over cap', color: 'text-amber-300' },
   failed: { text: 'Failed run', color: 'text-red-300' },
   own_issue: { text: 'Assigned to you', color: 'text-blue-300' },
   due: { text: 'Due', color: 'text-amber-300' },
@@ -158,6 +160,8 @@ function NeedsYouRow({ item, workspaceSlug, reference, open, onToggle, onComplet
           </time>
           : <span>Not recorded</span>}
       </p>
+      {kind === 'stalled' && <p className="mt-1 text-xs text-collab-300">No progress for at least an hour after the wake-up run ended.</p>}
+      {kind === 'over_cap' && <p className="mt-1 text-xs text-collab-300">3 automatic runs started in the last 24 hours. Further automatic starts are paused.</p>}
       {item.waiters?.length ? <div className="mt-1 flex flex-wrap gap-x-2 text-xs text-collab-400">
         Waiting on this
         {item.waiters.map(waiter => <a key={waiter.id} className={`break-words text-blue-300 hover:underline ${focus}`}
@@ -237,7 +241,8 @@ export default function NeedsYouPanel({ data, kind, kindHrefs, workspaceSlug, no
   const [openRow, setOpenRow] = useState<string | null>(null);
   const [status, setStatus] = useState('');
   const total = data.kind === 'ready' ? Object.values(data.counts).reduce((sum, count) => sum + count, 0) : null;
-  const selected = kind === 'own_issue' ? 'due' : kind ?? 'all';
+  const selected = kind === 'own_issue' ? 'due'
+    : kind === 'stalled' || kind === 'over_cap' ? 'question' : kind ?? 'all';
   const visibleTotal = data.kind === 'ready' && selected !== 'all' ? data.counts[selected] : total;
   const reference = Date.parse(now);
 

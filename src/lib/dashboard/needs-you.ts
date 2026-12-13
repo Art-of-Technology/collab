@@ -1,5 +1,8 @@
 import 'server-only';
 import type { Prisma } from '@prisma/client';
+import { waitsOn } from '@/lib/agent-heartbeat';
+import { AUTOMATIC_RUN_LIMIT, automaticRunCounts, NOT_DONE } from '@/lib/agent-runs';
+import { productOwnersOf } from '@/lib/product-owners';
 import { earlyAnswers, isStopIssueDone, lastAssigned } from '@/lib/agent-stop-boundary';
 import { readForgeBindings } from '@/lib/forge/reader';
 import { repositoryAccessWhere } from '@/lib/github/access';
@@ -11,8 +14,9 @@ import type { DashboardScope, NeedsYouFilter, NeedsYouItem, NeedsYouKind, NeedsY
 
 const day = 86_400_000;
 const projectSelect = { id: true, slug: true, name: true, color: true } as const;
-const kindOrder = { question: 0, review: 0, failed: 1, due: 2, own_issue: 2 };
-const filterOf = (kind: NeedsYouKind) => kind === 'own_issue' ? 'due' : kind;
+const kindOrder = { question: 0, review: 0, failed: 1, stalled: 1, over_cap: 1, due: 2, own_issue: 2 };
+const filterOf = (kind: NeedsYouKind) => kind === 'own_issue' ? 'due'
+  : kind === 'stalled' || kind === 'over_cap' ? 'question' : kind;
 const statusSelect = { status: true, statusValue: true, projectStatus: { select: { category: true, isFinal: true } } } as const;
 const issueKeyPattern = '[A-Z][A-Z0-9]*-\\d+';
 const issueKey = new RegExp(`^${issueKeyPattern}$`, 'i');
@@ -160,6 +164,37 @@ function reviewUrl(reference: string, repositories: Repository[]): string | null
   return route ? safeUrl(`${base.href.replace(/\/+$/, '')}/${route}`)?.href ?? null : null;
 }
 
+// Use only the latest run of the current assignment. A pending wake is not an escalation.
+async function heartbeatCandidates(workspaceId: string, readableIssues: Prisma.IssueWhereInput, now: Date) {
+  if (process.env.COLLAB_HEARTBEAT !== 'enabled') return [];
+  const linked = { select: { ...statusSelect, agentRequestRole: true, reporterId: true } } as const;
+  return prisma.issue.findMany({
+    where: {
+      workspaceId, project: { agentMode: 'seats' }, AND: [readableIssues, NOT_DONE],
+      assignee: { agentSeat: { workspaceId, retiredAt: null } },
+      OR: [
+        { agentRuns: { some: { workspaceId, startedAt: { gt: new Date(+now - day) } } } },
+        { agentWakes: { some: { workspaceId, reason: 'stalled', runId: { not: null } } } },
+      ],
+    },
+    select: {
+      id: true, issueKey: true, title: true, project: { select: projectSelect }, ...statusSelect,
+      assigneeId: true, createdAt: true, updatedAt: true, lastProgressAt: true,
+      helpers: { select: { userId: true, approvedAt: true, assignedAt: true } },
+      comments: { orderBy: { createdAt: 'desc' }, take: 1, select: { createdAt: true } },
+      agentRuns: { orderBy: [{ startedAt: 'desc' }, { id: 'desc' }], take: 1, select: {
+        id: true, workspaceId: true, userId: true, state: true, outcome: true, endedAt: true,
+        seat: { select: { id: true, workspaceId: true, projectId: true, userId: true, name: true, role: true, ownerId: true } },
+      } },
+      agentWakes: { where: { workspaceId, reason: 'stalled' }, orderBy: { createdAt: 'desc' }, take: 1,
+        select: { userId: true, runId: true } },
+      sourceRelations: { where: { targetIssue: { workspaceId } }, select: { relationType: true, targetIssue: linked } },
+      targetRelations: { where: { sourceIssue: { workspaceId } }, select: { relationType: true, sourceIssue: linked } },
+      children: { where: { workspaceId, assigneeId: { not: null } }, select: { ...statusSelect, projectId: true } },
+    },
+  });
+}
+
 export async function loadNeedsYou({
   actorId, workspaceId, scope, kind, now = new Date(),
 }: {
@@ -243,14 +278,16 @@ export async function loadNeedsYou({
         && run.endedAt >= lastAssigned({ assigneeId, createdAt, helpers })) {
         leadEpics.set(id, issue);
       }
-      const seat = run.seat?.workspaceId === workspaceId && run.seat.projectId === project.id ? run.seat : null;
       if (!run.endedAt && (run.state === 'lost' || (run.leaseUntil && run.leaseUntil < now))) {
+        const seat = run.seat?.workspaceId === workspaceId && run.seat.projectId === project.id ? run.seat : null;
         if (scope === 'all' || assigneeId === actorId || seat?.ownerId === actorId) {
           add('failed', issue, run.leaseUntil ?? run.startedAt, { runId: run.id, seat: seat && { id: seat.id, name: seat.name } });
         }
       }
 
-      if (done || !seat || assigneeId !== seat.userId || run.userId !== seat.userId || run.state !== 'finished'
+      const seat = run.seat;
+      if (done || !seat || seat.workspaceId !== workspaceId || (seat.projectId !== null && seat.projectId !== project.id)
+        || assigneeId !== seat.userId || run.userId !== seat.userId || run.state !== 'finished'
         || !run.endedAt || (run.outcome !== 'blocked' && run.outcome !== 'in_review')) continue;
       if (run.endedAt >= lastAssigned({ assigneeId, createdAt, helpers })) {
         waiting.set(id, { issue, seat, runId: run.id, startedAt: run.startedAt, endedAt: run.endedAt });
@@ -362,6 +399,52 @@ export async function loadNeedsYou({
       if (facts?.runId === current.runId) factsByIssue.set(activity.itemId, facts);
     }
 
+    const candidates = await heartbeatCandidates(workspaceId, readableIssues, now);
+    const ownerProjects = scope === 'mine' ? [
+      ...Array.from(waiting.values(), row => row.issue.project.id), ...candidates.map(row => row.project.id),
+    ] : [];
+    const [owners, starts] = await Promise.all([
+      productOwnersOf(prisma, ownerProjects),
+      automaticRunCounts(prisma, workspaceId, candidates.map(row => row.id), now),
+    ]);
+    const owns = (projectId: string) => owners.get(projectId)?.includes(actorId);
+    for (const row of candidates) {
+      const { id, issueKey, title, project, assigneeId } = row;
+      const run = row.agentRuns[0];
+      // Finish facts and answers belong to the earlier run snapshot. Defer a changed
+      // stop to the next refresh rather than showing an old ask or escalating a new one.
+      const stop = waiting.get(id);
+      if ((stop || run?.state === 'finished') && stop?.runId !== run?.id) {
+        waiting.delete(id);
+        continue;
+      }
+      const seat = run?.seat;
+      if (!seat || run.workspaceId !== workspaceId || seat.workspaceId !== workspaceId
+        || (seat.projectId && seat.projectId !== project.id) || run.userId !== assigneeId || seat.userId !== assigneeId
+        || isStopIssueDone(row) || run.outcome === 'done' || answered.has(id)
+        || (scope === 'mine' && seat.ownerId !== actorId && !owns(project.id))) continue;
+
+      const open = [
+        ...row.sourceRelations.map(link => ({ blocks: link.relationType === 'BLOCKED_BY', other: link.targetIssue })),
+        ...row.targetRelations.map(link => ({ blocks: link.relationType === 'BLOCKS', other: link.sourceIssue })),
+      ].filter(({ other }) => !isStopIssueDone(other));
+      const wait = waitsOn({
+        running: !run.endedAt, askedUser: factsByIssue.get(id)?.askedUser,
+        openRequest: open.some(({ blocks, other }) => other.agentRequestRole && (blocks || other.reporterId === assigneeId)),
+        openBlocker: open.some(link => link.blocks),
+        leadBlocked: seat.role === 'lead' && run.outcome === 'blocked',
+        heldChild: row.children.some(child => child.projectId === project.id && !isStopIssueDone(child)),
+      });
+      // Finish stamps progress itself. A later assignment, update or comment supersedes the stop.
+      const progress = Math.max(+lastAssigned(row), +(row.lastProgressAt ?? row.updatedAt), +(row.comments[0]?.createdAt ?? 0));
+      if (wait.kind !== 'nobody' || !run.endedAt || progress > +run.endedAt) continue;
+      const wake = row.agentWakes[0];
+      const capped = (starts.get(id) ?? 0) >= AUTOMATIC_RUN_LIMIT;
+      if (!capped && (wake?.runId !== run.id || wake.userId !== assigneeId || +now - +run.endedAt < 60 * 60_000)) continue;
+      add(capped ? 'over_cap' : 'stalled', { id, issueKey, title, project }, run.endedAt,
+        { seat: { id: seat.id, name: seat.name } });
+    }
+
     const waitingSeats = new Map<string, { seatId: string; issueKey: string | null }>();
     const orderedWaiting = [...waiting.values()].sort((a, b) => a.endedAt.getTime() - b.endedAt.getTime() || a.issue.id.localeCompare(b.issue.id));
     const seatRows = orderedWaiting.flatMap(row => {
@@ -369,7 +452,7 @@ export async function loadNeedsYou({
       const facts = factsByIssue.get(issue.id);
       if (!facts) return [];
       if (!waitingSeats.has(seat.id)) waitingSeats.set(seat.id, { seatId: seat.id, issueKey: issue.issueKey });
-      return scope === 'all' || facts.askedUser === actorId || seat.ownerId === actorId || seat.userId === actorId
+      return scope === 'all' || owns(issue.project.id) || facts.askedUser === actorId || seat.ownerId === actorId || seat.userId === actorId
         ? [{ ...row, facts }] : [];
     });
 
