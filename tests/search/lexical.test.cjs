@@ -235,3 +235,65 @@ test('lexical search executes against PostgreSQL: exact, full-text, fuzzy, isola
   });
 
 });
+
+test('indexed workspace search', async t => {
+  const { seed, services, queryCases, expectedIds, workload, checkedSearch, concurrency, measure, recordCounts } = require('./workspace-fixture.cjs');
+  const db = await seed();
+  t.after(() => db.stop());
+  const reads = [];
+  const client = db.prisma.$extends({ query: { $allOperations: async ({ args, query }) => {
+    const result = await query(args);
+    if (Array.isArray(result)) reads.push(result.length);
+    return result;
+  } } });
+  const { search } = services(client);
+  const ids = page => Array.from(page.results, r => r.id);
+  await t.test('Given 60000 readable rows, when querying a keyword near the end, then return the hit without scope_too_large or a full ID list', async () => {
+    assert.deepEqual(ids(await search({ query: queryCases.late, mode: 'keyword' })), expectedIds.late);
+    assert.ok(Math.max(...reads) <= 21);
+    assert.deepEqual(ids(await search({ query: 'hiddenprobe', mode: 'keyword' })), []);
+  });
+  await t.test('Given the original CLB-500 query, when measuring keyword and unconfigured hybrid, then meet the CLB-1561 threshold with zero timeouts', async () => {
+    for (const request of workload.filter(r => ['keyword', 'hybrid'].includes(r.mode))) {
+      const run = () => checkedSearch(search, request);
+      await run();
+      if (process.env.WORKSPACE_BENCHMARK !== '1') continue;
+      for (const width of concurrency) for (const phase of ['cold', 'warm']) {
+        const stats = await measure(width, phase, () => client.$disconnect(), run);
+        t.diagnostic(JSON.stringify({ mode: request.mode, width, phase, ...stats }));
+        assert.equal(stats.timeouts, 0);
+        assert.equal(stats.meetsTarget, true);
+      }
+    }
+  });
+  await t.test('Given filters and a fixed corpus, when following nextOffset across shortened pages, then no duplicate or skipped hit appears', async () => {
+    const seen = [];
+    let offset = 0;
+    do {
+      const page = await search({ query: 'company pool OR (zebralantern -UPDATED)', mode: 'keyword', after: '2025-01-01T00:00:00Z', before: '2026-01-01T00:00:00Z',
+        offset, limit: 5, maxTokens: 1024 });
+      if (offset === 0) assert.equal(page.metadata.budget.truncated, true);
+      assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 1024);
+      seen.push(...ids(page));
+      assert.ok(page.pagination.nextOffset === null || page.pagination.nextOffset === seen.length && seen.length > offset);
+      offset = page.pagination.nextOffset;
+    } while (offset !== null);
+    assert.deepEqual(seen, expectedIds.correct);
+  });
+  await t.test('Given a budget too small for one hit, when serializing, then return budget_too_small', async () => {
+    await assert.rejects(search({ query: queryCases.late, mode: 'keyword', maxTokens: 1024 }),
+      err => err.code === 'budget_too_small' && err.status === 422);
+  });
+  await t.test('Given an unverified large vector scope, when retrieving hybrid, then use labelled keyword fallback and never claim ready', async () => {
+    const page = await search({ query: queryCases.late, mode: 'hybrid' }, 'timeout');
+    assert.deepEqual(ids(page), expectedIds.late);
+    assert.equal(page.mode, 'keyword');
+    assert.equal(page.metadata.fallback.reason, 'vector_scope_too_large');
+    const coverage = page.metadata.vectorCoverage;
+    assert.equal(coverage.total, recordCounts.issue + recordCounts.note + recordCounts.issueActivity);
+    assert.equal(coverage.status, 'unavailable');
+    assert.equal(coverage.checked, 0);
+    assert.equal(coverage.ready, null);
+    await assert.rejects(search({ query: queryCases.late, mode: 'semantic' }, 'timeout'), err => err.code === 'semantic_unavailable');
+  });
+});
