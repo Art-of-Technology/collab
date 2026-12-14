@@ -103,6 +103,9 @@ test('Given a run note mirrored in activity, when both match, then return one ca
     assert.deepEqual(sources(page), [{ id: 'copy-mirror', type: 'activity', sourceKind: 'activity', sourceId: 'copy-mirror', issueId: 'i8', url }], mode);
     assert.equal(page.results[0].excerpt.includes('nebulahandoff'), false, mode);
   }
+  // Excluding the copied note's words excludes nothing the event itself says.
+  assert.deepEqual(Array.from((await search({ query: 'feedfacefeedfacefeedfacefeedfacefeedface -nebulahandoff', mode: 'keyword' })).results, r => r.id),
+    ['copy-mirror'], 'keyword with an exclusion');
   // The event's stored vector still holds the copied note, so it never ranks semantically: the note is found at the run only.
   for (const type of ['all', 'activity']) for (const mode of ['hybrid', 'semantic']) {
     assert.deepEqual(sources(await semantic({ query: 'nebulahandoff', type, mode })),
