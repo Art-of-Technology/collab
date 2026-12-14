@@ -54,6 +54,9 @@ test('exports Card v1', () => {
     + '<li><p>tests/security/issue-work-card.test.cjs › "prose is no heading" (criterion 2)</p></li></ul></li>'
     + '<li><p>Size: 2 points</p></li></ul><h2>What</h2><p>A reader.</p>';
   assert.deepEqual(read(html), { ok: true, card: expected });
+
+  // Every supported issue key in "Needs" is read, the PREFIX-TYPE+NUMBER form too, in a mixed list.
+  assert.deepEqual(read(card({ needs: '- Needs: CLB-12 merged, DNN1-T2 merged, because both add the renderer' })).card.needs, ['CLB-12', 'DNN1-T2']);
 });
 
 test('prose is no heading', () => {
@@ -156,6 +159,21 @@ test('returns only field names on invalid input', () => {
   // Every declared path is read and checked, in code or not.
   assert.deepEqual(read(card({ context: '- Context: issues. May change: `src/a.ts` (new), src/b.ts, src/agent-{seats,tokens}.ts (the reader). Nothing else.' })).card.paths,
     ['src/a.ts', 'src/b.ts', 'src/agent-{seats,tokens}.ts']);
+  // A root file without an extension is a path, beside other paths too.
+  assert.deepEqual(read(card({ context: '- Context: deploy. May change: `src/a.ts`, Dockerfile (the build), `Makefile`. Nothing else.' })).card.paths,
+    ['src/a.ts', 'Dockerfile', 'Makefile']);
+
+  // A declared path or dependency that cannot be read spoils its field; it is never left out quietly.
+  for (const path of ['`src/a.ts`, `src/PRIVATE$.ts`', 'src/a.ts, PRIVATE#MARKER', '`src/a.ts`, `src/PRIVATE.ts;rm`']) {
+    const malformed = read(card({ context: `- Context: issues. May change: ${path}` }));
+    onlyNames(malformed, path);
+    assert.deepEqual(malformed.missing, ['context'], path);
+  }
+  for (const needs of ['- Needs: ZETA-9 merged, PRIVATE-12345678 merged', '- Needs: ZETA-9, Private-9 merged', '- Needs: ZETA-9, PRIVATE-ABCDE9']) {
+    const malformed = read(card({ ...private_, needs }));
+    onlyNames(malformed, needs);
+    assert.deepEqual(malformed.missing, ['needs'], needs);
+  }
 
   // A path that leaves the repository, a second context line or a second card is not read as a card.
   for (const path of ['`../PRIVATE.ts`', '`/etc/PRIVATE`', '`src/../../PRIVATE.ts`', '`https://example.test/PRIVATE.ts`', '`src\\PRIVATE.ts`',
