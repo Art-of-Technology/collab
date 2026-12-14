@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { resolve } = require('node:path');
 const { Prisma } = require('@prisma/client');
-const { seed, services, queryCases, expectedIds, controlAfter, related } = require('./workspace-fixture.cjs');
+const { seed, services, queryCases, expectedIds, p95Ms, controlAfter, related } = require('./workspace-fixture.cjs');
 const { load } = require('../security/helpers.cjs');
 
 // CLB-1565: complete identifiers lead, hybrid fuses keyword and typo rankings with each contributor named once,
@@ -77,6 +77,23 @@ test('Given comapny pool and company pool, when using default search, then the s
     }
     assert.deepEqual(seen, expectedIds.correct, query);
   }
+});
+
+test('Given a long plain-language query, default search returns a whole-workspace page within the target', async t => {
+  const query = 'please find the issue where we discussed the company pool migration and the release checklist for the new search ranking with typo recovery and provider budget limits';
+  // Keep one typo-only hit so dropping the ranking for long queries cannot pass.
+  const where = { id: 'i6000' };
+  const original = await db.prisma.issue.findUniqueOrThrow({ where, select: { title: true, updatedAt: true } });
+  await db.prisma.issue.update({ where, data: { title: query.replace('company', 'comapny') } });
+  t.after(() => db.prisma.issue.update({ where, data: original }));
+  const started = performance.now();
+  const page = await search({ query });
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < p95Ms, `long hybrid query took ${elapsed.toFixed(1)} ms`);
+  assert.equal(page.requestedMode, 'hybrid');
+  assert.equal(page.metadata.fallback.reason, 'not_configured');
+  assert.deepEqual(ids(page), ['i6000']);
+  assert.deepEqual(Array.from(page.results[0].methods), ['fuzzy']);
 });
 
 test('Given multiple matching methods, when fusing rankings, then each result lists all contributors once', async () => {

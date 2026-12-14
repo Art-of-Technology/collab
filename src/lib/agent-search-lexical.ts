@@ -176,6 +176,10 @@ function candidates(scope: SearchScope, kind: LexicalSource, query: SearchQuery,
   const from = sql`FROM ${s.table} d ${s.joins} WHERE ${s.eligible} AND ${s.where}`;
   if (query.mode === 'exact' && text.includes('\n')) return sql`SELECT ${fields} ${from}`;
 
+  // Long queries otherwise build dozens of regex probes per title. Score scoped titles
+  // directly past this threshold, keeping every trigram and the same overlap rule.
+  if (titlesOnly && !whole && TITLED.includes(kind) && text.length > 40) return sql`SELECT ${fields} ${from}`;
+
   const pattern = '%' + text.replace(/[\\%_]/g, '\\$&') + '%';
   // concat_ws skips absent activity fields while the prefix index pads them.
   const prefixPattern = kind === 'activity' ? pattern.replaceAll(' ', '%') : pattern;
@@ -240,7 +244,10 @@ function longScore() {
   )`;
 }
 
-function fuzzyScore(text: string) {
+function fuzzyScore(text: string, titlesOnly: boolean) {
+  // A padded title of length L contains at most L - 2 distinct trigrams.
+  // Skip impossible title matches before counting overlaps on long queries.
+  const possible = titlesOnly ? sql`WHERE "exactIdentifier" OR 2 * (char_length(ft) - 2) >= cardinality(grams)` : Prisma.empty;
   const overlap = (field: Prisma.Sql) => sql`(SELECT count(*)::float FROM unnest(grams) gram
     WHERE strpos(${field}, gram) > 0) / greatest(1, cardinality(grams))`;
   const padded = (field: Prisma.Sql) => sql`'  ' || regexp_replace(lower(${field}), '[^[:alnum:]_]+', '   ', 'g') || ' '`;
@@ -250,7 +257,7 @@ function fuzzyScore(text: string) {
       FROM regexp_split_to_table(lower(${text}), '[^[:alnum:]_]+') AS word
       CROSS JOIN LATERAL generate_series(1, char_length(word) + 1) AS n WHERE word <> '') AS grams),
     ranked AS MATERIALIZED (SELECT id, type, "sourceKind", "exactIdentifier",
-      greatest(${overlap(sql`ft`)}, ${overlap(sql`fb`)}) AS score FROM normalized CROSS JOIN grams)`;
+      greatest(${overlap(sql`ft`)}, ${overlap(sql`fb`)}) AS score FROM normalized CROSS JOIN grams ${possible})`;
 }
 
 /** One ranking of the scope. `take` null returns every match unordered, for fusion. */
@@ -267,7 +274,7 @@ export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = qu
   const ranking = query.mode === 'exact' ? sql`ranked AS (
     SELECT id, type, "sourceKind", "exactIdentifier", CASE WHEN lower(title) = lower(${text}) THEN 2 ELSE 1 END AS score
     FROM documents WHERE "exactIdentifier" OR strpos(lower(title || E'\\n' || body), lower(${text})) > 0)`
-    : query.mode === 'fuzzy' ? fuzzyScore(text)
+    : query.mode === 'fuzzy' ? fuzzyScore(text, titlesOnly)
       : sql`search AS MATERIALIZED (SELECT websearch_to_tsquery('simple', ${text}) AS terms),
         needles AS MATERIALIZED (
           SELECT terms, strpos(tree, '|') > 0 AS alternatives,
