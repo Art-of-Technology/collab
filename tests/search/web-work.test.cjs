@@ -119,6 +119,23 @@ test('repeating a query after a workspace or session switch never displays previ
   assert.match(denied.text, /unavailable/i);
 });
 
+test('category tabs deny non-members by workspace ID and slug', async t => {
+  await db.prisma.user.create({ data: { id: 'outsider', name: 'Outsider', email: 'outsider@example.test' } });
+  let id;
+  const { searchContent } = services(db.prisma, async () => ({ user: { id } }));
+  for (const route of ['w', 'team']) {
+    for (const [tab, field] of [['posts', 'posts'], ['people', 'users'], ['tags', 'tags']]) {
+      await t.test(tab + ' on ' + route, async () => {
+        id = 'reader';
+        const allowed = await searchContent('company pool', tab, route);
+        assert.ok(allowed[field].length > 0);
+        id = 'outsider';
+        assert.equal(await searchContent('company pool', tab, route), null);
+      });
+    }
+  }
+});
+
 test('reopening after membership revocation hides cached work even during reauthorization', async t => {
   const open = browser(t);
   assert.match((await open(queryCases.key)).text, /Routine task 2/);
