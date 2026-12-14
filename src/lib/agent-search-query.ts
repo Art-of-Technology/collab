@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { SearchSourceKind } from './agent-search-scope';
 
 export const searchModes = ['exact', 'keyword', 'semantic', 'hybrid', 'fuzzy'] as const;
 export const searchTypes = ['issue', 'note', 'activity'] as const;
@@ -24,15 +25,17 @@ export const searchQuerySchema = z.object({
 export type SearchQuery = z.infer<typeof searchQuerySchema>;
 export type SearchType = typeof searchTypes[number];
 export type SearchMode = typeof searchModes[number];
-export type SearchDocument = { id: string; type: SearchType; updatedAt: Date; projectId: string | null };
-export type RankedDocument = { id: string; type: SearchType; score: number; exactIdentifier: boolean; matchType: SearchMode };
+/** sourceKind names the record behind the public type: comments, replies and exit notes are activity. Absent means the type itself. */
+export type SearchDocument = { id: string; type: SearchType; sourceKind?: SearchSourceKind; updatedAt: Date; projectId: string | null };
+export type RankedDocument = { id: string; type: SearchType; sourceKind?: SearchSourceKind; score: number; exactIdentifier: boolean; matchType: SearchMode };
 
 export class SearchError extends Error {
   constructor(public code: string, message: string, public status = 400) { super(message); }
 }
 
-export function documentKey(document: Pick<SearchDocument, 'id' | 'type'>) {
-  return `${document.type}:${document.id}`;
+/** A source's canonical identity, its kind and its own ID: a comment and an event never share a key. */
+export function documentKey(document: Pick<SearchDocument, 'id' | 'type' | 'sourceKind'>) {
+  return `${document.sourceKind ?? document.type}:${document.id}`;
 }
 
 export function fuseSearchResults(keyword: RankedDocument[], semantic: RankedDocument[]) {

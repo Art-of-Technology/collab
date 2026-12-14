@@ -2,18 +2,21 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import type { RankedDocument, SearchDocument, SearchQuery, SearchType } from './agent-search-query';
 import type { SearchScope } from './agent-search-scope';
+import { COPIED_NOTE, EXIT_NOTE_EVENT, LEXICAL_ONLY_ACTIONS, LEXICAL_SOURCES, MIRRORED_ACTIONS, type LexicalSource } from './agent-search-sources';
 
 const sql = Prisma.sql;
 const union = (queries: Prisma.Sql[]) => Prisma.join(queries, ' UNION ALL ');
 
 // SQL counterparts to SearchScope.where. Keep the same predicates for lexical
 // candidates, vector totals and vector eligibility. Dates belong to the source.
-function source(scope: SearchScope, type: SearchType) {
+// Children (activity, comments and replies, exit notes) answer to their current parent issue.
+function source(scope: SearchScope, kind: LexicalSource) {
   const { workspaceId, userId, allowedProjects, filters } = scope;
   const { projectId, status, assigneeId, after, before } = filters;
-  const activity = type === 'activity';
+  const activity = kind === 'activity' || kind === 'comment' || kind === 'exitNote';
+  const type: SearchType = activity ? 'activity' : kind;
   const project = activity ? sql`i."projectId"` : sql`d."projectId"`;
-  const time = activity ? sql`d."createdAt"` : sql`d."updatedAt"`;
+  const time = kind === 'activity' ? sql`d."createdAt"` : kind === 'exitNote' ? sql`d."endedAt"` : sql`d."updatedAt"`;
   const member = (workspace: Prisma.Sql) => sql`EXISTS (SELECT 1 FROM "Workspace" w WHERE w.id = ${workspace}
     AND (w."ownerId" = ${userId} OR EXISTS (SELECT 1 FROM "WorkspaceMember" m
       WHERE m."workspaceId" = w.id AND m."userId" = ${userId} AND m.status)))`;
@@ -28,9 +31,10 @@ function source(scope: SearchScope, type: SearchType) {
   const dates = sql`
     ${after ? sql`AND ${time} >= ${new Date(after).toISOString()}::timestamp` : Prisma.empty}
     ${before ? sql`AND ${time} <= ${new Date(before).toISOString()}::timestamp` : Prisma.empty}`;
-  const identity = sql`d.id, ${type}::text AS type, ${project} AS "projectId", ${time} AS "updatedAt"`;
-  if (type === 'note') return {
-    identity, table: sql`"Note"`, joins: Prisma.empty,
+  const sourceKind = kind === 'comment' ? sql`CASE WHEN d."parentId" IS NULL THEN 'comment' ELSE 'reply' END` : sql`${kind}::text`;
+  const identity = sql`d.id, ${type}::text AS type, ${sourceKind} AS "sourceKind", ${project} AS "projectId", ${time} AS "updatedAt"`;
+  if (kind === 'note') return {
+    identity, type, sourceKind, table: sql`"Note"`, joins: Prisma.empty,
     eligible: sql`NOT d."isEncrypted" AND d.scope IN ('WORKSPACE','PROJECT','PUBLIC')
       AND d.type NOT IN ('ENV_VARS','API_KEYS','CREDENTIALS')
       AND (d."workspaceId" = ${workspaceId} OR (d."workspaceId" IS NULL AND d."projectId" IS NOT NULL)) ${dates}`,
@@ -53,17 +57,40 @@ function source(scope: SearchScope, type: SearchType) {
         WHERE ps.id = ${issue}."statusId" AND ${member(sql`sp."workspaceId"`)}
         ${status ? sql`AND (ps.id = ${status} OR lower(ps.name) = lower(${status}))` : Prisma.empty}))`;
   if (!activity) return {
-    identity, table: sql`"Issue"`, joins: Prisma.empty, eligible: sql`d."workspaceId" = ${workspaceId} ${dates}`, where,
+    identity, type, sourceKind, table: sql`"Issue"`, joins: Prisma.empty, eligible: sql`d."workspaceId" = ${workspaceId} ${dates}`, where,
     title: sql`d.title`, body: sql`coalesce(d.description, '')`,
     prefixTitle: sql`left(d.title, 8192)`, prefixBody: sql`left(coalesce(d.description, ''), 8192)`,
     overflow: sql`length(d.title) > 8192 OR length(d.description) > 8192`,
   };
+  const parent = sql`JOIN "Issue" i ON i.id = d."issueId"`;
+  // A comment's text, in full; the title is empty, as in the migration's expressions.
+  if (kind === 'comment') return {
+    // Comments have no workspace column: narrow candidates to the workspace's live issues before ranking.
+    identity, type, sourceKind, table: sql`"IssueComment"`, joins: parent,
+    eligible: sql`EXISTS (SELECT 1 FROM "Issue" p WHERE p.id = d."issueId" AND p."workspaceId" = ${workspaceId} AND p."deletedAt" IS NULL) ${dates}`,
+    // A reply qualifies only under a comment of the same issue.
+    where: sql`${where} AND i."workspaceId" = ${workspaceId} AND (d."parentId" IS NULL
+      OR EXISTS (SELECT 1 FROM "IssueComment" pc WHERE pc.id = d."parentId" AND pc."issueId" = d."issueId"))`,
+    title: sql`''`, body: sql`d.content`, prefixTitle: sql`''`, prefixBody: sql`left(d.content, 8192)`,
+    overflow: sql`length(d.content) > 8192`,
+  };
+  if (kind === 'exitNote') return {
+    identity, type, sourceKind, table: sql`"AgentRun"`, joins: parent,
+    eligible: sql`d.state = 'finished' AND d."endedAt" IS NOT NULL AND d.note <> '' AND d."workspaceId" = ${workspaceId} ${dates}`,
+    where: sql`${where} AND i."workspaceId" = ${workspaceId}`,
+    title: sql`''`, body: sql`coalesce(d.note, '')`, prefixTitle: sql`''`, prefixBody: sql`left(coalesce(d.note, ''), 8192)`,
+    overflow: sql`length(d.note) > 8192`,
+  };
   return {
-    identity, table: sql`"BoardItemActivity"`, eligible: sql`d."workspaceId" = ${workspaceId} AND d."itemType" = 'ISSUE' ${dates}`,
+    // Comment pointers are read at their source instead.
+    identity, type, sourceKind, table: sql`"BoardItemActivity"`, eligible: sql`d."workspaceId" = ${workspaceId} AND d."itemType" = 'ISSUE'
+      AND d.action NOT IN (${Prisma.join([...MIRRORED_ACTIONS])}) ${dates}`,
     joins: sql`JOIN "Issue" i ON i.id = d."itemId" AND (d."projectId" IS NULL OR d."projectId" = i."projectId")`,
     where: sql`${where} AND i."workspaceId" = ${workspaceId}`,
     title: sql`concat_ws(' ', i."issueKey", d.action, d."fieldName")`,
-    body: sql`concat_ws(' ', d.details, d."oldValue", d."newValue")`,
+    // The prefix candidates may still hold a copied note; ranking reads the event without it.
+    body: sql`concat_ws(' ', CASE WHEN d.action = ${EXIT_NOTE_EVENT} THEN regexp_replace(d.details, ${COPIED_NOTE}, '"content":""', 'g')
+      ELSE d.details END, d."oldValue", d."newValue")`,
     prefixTitle: sql`left(d.action, 8192) || ' ' || left(coalesce(d."fieldName", ''), 8192)`,
     prefixBody: sql`left(coalesce(d.details, ''), 8192) || ' ' || left(coalesce(d."oldValue", ''), 8192) || ' ' || left(coalesce(d."newValue", ''), 8192)`,
     overflow: sql`length(d.action) > 8192 OR length(d."fieldName") > 8192 OR length(d.details) > 8192
@@ -74,7 +101,8 @@ function source(scope: SearchScope, type: SearchType) {
 export async function vectorScope(scope: SearchScope, limit: number) {
   const documents = union(scope.types.map(type => {
     const s = source(scope, type);
-    return sql`SELECT ${s.identity} FROM ${s.table} d ${s.joins} WHERE ${s.eligible} AND ${s.where}`;
+    const embedded = type === 'activity' ? sql`AND d.action NOT IN (${Prisma.join([...LEXICAL_ONLY_ACTIONS])})` : Prisma.empty;
+    return sql`SELECT ${s.identity} FROM ${s.table} d ${s.joins} WHERE ${s.eligible} ${embedded} AND ${s.where}`;
   }));
   const [{ total }] = await prisma.$queryRaw<{ total: number }[]>(sql`SELECT count(*)::int AS total FROM (${documents}) candidates`);
   const rows = total && total <= limit
@@ -122,17 +150,18 @@ function keywordCandidates(tokens: Prisma.Sql, text: string) {
   return sql`${positive} = 'T' OR (${tokens}) @@ replace(${positive}, ' <-> ', ' & ')::tsquery`;
 }
 
-function candidates(scope: SearchScope, type: SearchType, query: SearchQuery) {
-  const s = source(scope, type);
+function candidates(scope: SearchScope, kind: LexicalSource, query: SearchQuery) {
+  const s = source(scope, kind);
   const text = query.query;
-  const identifier = sql`lower(d.id) = lower(${text}) ${type === 'issue' ? sql`OR lower(d."issueKey") = lower(${text})` : Prisma.empty}`;
-  const fields = sql`d.id, ${type}::text AS type, (${identifier}) IS TRUE AS "exactIdentifier", ${s.title} AS title, ${s.body} AS body`;
+  const identifier = sql`lower(d.id) = lower(${text}) ${kind === 'issue' ? sql`OR lower(d."issueKey") = lower(${text})` : Prisma.empty}`;
+  const fields = sql`d.id, ${s.type}::text AS type, ${s.sourceKind} AS "sourceKind",
+    (${identifier}) IS TRUE AS "exactIdentifier", ${s.title} AS title, ${s.body} AS body`;
   const from = sql`FROM ${s.table} d ${s.joins} WHERE ${s.eligible} AND ${s.where}`;
   if (query.mode === 'exact' && text.includes('\n')) return sql`SELECT ${fields} ${from}`;
 
   const pattern = '%' + text.replace(/[\\%_]/g, '\\$&') + '%';
   // concat_ws skips absent activity fields while the prefix index pads them.
-  const prefixPattern = type === 'activity' ? pattern.replaceAll(' ', '%') : pattern;
+  const prefixPattern = kind === 'activity' ? pattern.replaceAll(' ', '%') : pattern;
   const fuzzy = query.mode === 'fuzzy' ? fuzzyCandidates(text) : null;
   const match = fuzzy ? sql`${fuzzy(s.prefixTitle)} OR ${fuzzy(s.prefixBody)}`
     : query.mode === 'exact'
@@ -143,7 +172,7 @@ function candidates(scope: SearchScope, type: SearchType, query: SearchQuery) {
   const ids = sql`SELECT d.id FROM ${s.table} d WHERE ${s.eligible} AND (${identifier} OR ${match})
     UNION SELECT d.id FROM ${s.table} d WHERE ${s.eligible} AND (${s.overflow})`;
   // The mutable parent key is not in the activity expression index.
-  const parent = type !== 'activity' ? Prisma.empty : sql`UNION SELECT a.id FROM "BoardItemActivity" a
+  const parent = kind !== 'activity' ? Prisma.empty : sql`UNION SELECT a.id FROM "BoardItemActivity" a
     JOIN "Issue" p ON p.id = a."itemId" WHERE p."workspaceId" = ${scope.workspaceId} AND p."deletedAt" IS NULL AND
     ${fuzzy ? sql`(${fuzzy(sql`p."issueKey"`)})` : query.mode === 'exact' ? sql`(lower(p."issueKey") LIKE lower(${pattern}) OR
       (strpos(${text}, ' ') > 0 AND right(lower(p."issueKey"), strpos(${text}, ' ') - 1) = lower(split_part(${text}, ' ', 1))))`
@@ -195,18 +224,18 @@ function fuzzyScore(text: string) {
   const overlap = (field: Prisma.Sql) => sql`(SELECT count(*)::float FROM unnest(grams) gram
     WHERE strpos(${field}, gram) > 0) / greatest(1, cardinality(grams))`;
   const padded = (field: Prisma.Sql) => sql`'  ' || regexp_replace(lower(${field}), '[^[:alnum:]_]+', '   ', 'g') || ' '`;
-  return sql`normalized AS MATERIALIZED (SELECT id, type, "exactIdentifier",
+  return sql`normalized AS MATERIALIZED (SELECT id, type, "sourceKind", "exactIdentifier",
     ${padded(sql`title`)} AS ft, ${padded(sql`body`)} AS fb FROM documents),
     grams AS (SELECT ARRAY(SELECT DISTINCT substring('  ' || word || ' ' FROM n FOR 3)
       FROM regexp_split_to_table(lower(${text}), '[^[:alnum:]_]+') AS word
       CROSS JOIN LATERAL generate_series(1, char_length(word) + 1) AS n WHERE word <> '') AS grams),
-    ranked AS MATERIALIZED (SELECT id, type, "exactIdentifier",
+    ranked AS MATERIALIZED (SELECT id, type, "sourceKind", "exactIdentifier",
       greatest(${overlap(sql`ft`)}, ${overlap(sql`fb`)}) AS score FROM normalized CROSS JOIN grams)`;
 }
 
 export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = query.offset, take = query.limit + 1) {
   const text = query.query;
-  const documents = union(scope.types.map(type => candidates(scope, type, query)));
+  const documents = union(scope.types.flatMap(type => LEXICAL_SOURCES[type]).map(kind => candidates(scope, kind, query)));
   // PostgreSQL 17 can stop at 255 positions for one lexeme even below the
   // prefix limit. Recheck saturated vectors before trusting phrase matches
   // or exclusions.
@@ -215,7 +244,7 @@ export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = qu
     ? sql`OR EXISTS (SELECT 1 FROM unnest(tokens) WHERE cardinality(positions) >= 255)` : Prisma.empty;
   const singleVectorLimit = checkPositions ? 8192 : 30000;
   const ranking = query.mode === 'exact' ? sql`ranked AS (
-    SELECT id, type, "exactIdentifier", CASE WHEN lower(title) = lower(${text}) THEN 2 ELSE 1 END AS score
+    SELECT id, type, "sourceKind", "exactIdentifier", CASE WHEN lower(title) = lower(${text}) THEN 2 ELSE 1 END AS score
     FROM documents WHERE "exactIdentifier" OR strpos(lower(title || E'\\n' || body), lower(${text})) > 0)`
     : query.mode === 'fuzzy' ? fuzzyScore(text)
       : sql`search AS MATERIALIZED (SELECT websearch_to_tsquery('simple', ${text}) AS terms),
@@ -236,13 +265,13 @@ export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = qu
           WHERE "exactIdentifier" OR patterns IS NULL OR CASE WHEN alternatives
             THEN lower(title || ' ' || body) LIKE ANY(patterns)
             ELSE lower(title || ' ' || body) LIKE ALL(patterns) END),
-        ranked AS MATERIALIZED (SELECT id, type, "exactIdentifier", CASE
+        ranked AS MATERIALIZED (SELECT id, type, "sourceKind", "exactIdentifier", CASE
           WHEN tokens IS NULL ${saturated} THEN ${longScore()}::float
           WHEN tokens @@ terms THEN ts_rank_cd(tokens, terms)::float END AS score FROM parsed)`;
   return sql`WITH documents AS MATERIALIZED (${documents}), ${ranking}
-    SELECT id, type, coalesce(score, 0) AS score, "exactIdentifier" FROM ranked
+    SELECT id, type, "sourceKind", coalesce(score, 0) AS score, "exactIdentifier" FROM ranked
     ${query.mode === 'fuzzy' ? sql`WHERE "exactIdentifier" OR score >= 0.5` : sql`WHERE "exactIdentifier" OR score IS NOT NULL`}
-    ORDER BY "exactIdentifier" DESC, score DESC, type, id LIMIT ${take} OFFSET ${offset}`;
+    ORDER BY "exactIdentifier" DESC, score DESC, type, "sourceKind", id LIMIT ${take} OFFSET ${offset}`;
 }
 
 export async function searchLexical(query: SearchQuery, scope: SearchScope, offset?: number, take?: number): Promise<RankedDocument[]> {

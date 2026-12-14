@@ -58,7 +58,8 @@ test('lexical search executes against PostgreSQL: exact, full-text, fuzzy, isola
     'CREATE TABLE "ContextFolder" (id text, "deletedAt" timestamp)',
     'CREATE TABLE "NoteShare" ("noteId" text, "userId" text)',
     'CREATE TABLE "AgentSeat" (id text PRIMARY KEY, "userId" text, "workspaceId" text, "projectId" text, "retiredAt" timestamp)',
-    'CREATE TABLE "IssueComment" (id text, "parentId" text, "issueId" text)',
+    'CREATE TABLE "IssueComment" (id text, "parentId" text, "issueId" text, content text, "updatedAt" timestamp DEFAULT now())',
+    'CREATE TABLE "AgentRun" (id text PRIMARY KEY, "workspaceId" text, "issueId" text, state text, note text, "endedAt" timestamp)',
     "ALTER TABLE \"Issue\" ALTER COLUMN \"projectId\" SET DEFAULT 'initial'",
   ]) await prisma.$executeRawUnsafe(statement);
   await prisma.$executeRaw`INSERT INTO "Workspace" (id, "ownerId") VALUES ('w','alice')`;
