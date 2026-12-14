@@ -26,11 +26,18 @@ export function cosineSimilarity(a: number[], b: number[]) {
   return dot / Math.sqrt(aa * bb);
 }
 
-export async function searchVectors(query: string, documents: SearchDocument[]) {
-  const coverage: VectorCoverage = { status: 'unavailable', reason: null, total: documents.length,
+// Four retrieval batches bound memory even at the maximum embedding dimension.
+export function vectorLimit() {
+  return process.env.QDRANT_URL && process.env.EMBEDDING_API_URL ? 4 * 256 : 0;
+}
+
+export async function searchVectors(query: string, documents: SearchDocument[], total = documents.length) {
+  const coverage: VectorCoverage = { status: 'unavailable', reason: null, total,
     checked: 0, ready: null, missing: null, stale: null, invalid: null, modelUnverified: null, checkedAt: new Date().toISOString() };
   const unavailable = (reason: string) => ({ results: [] as RankedDocument[], coverage: { ...coverage, status: 'unavailable' as const, reason } });
   if (!process.env.QDRANT_URL || !process.env.EMBEDDING_API_URL) return unavailable('not_configured');
+  if (total > vectorLimit()) return unavailable('vector_scope_too_large');
+  if (total !== documents.length) return unavailable('scope_changed');
   if (!documents.length) return unavailable('empty_scope');
   const embedding = createEmbeddingService();
   if (!embedding || !Number.isSafeInteger(embedding.dimensions) || embedding.dimensions < 1 || embedding.dimensions > 4096) return unavailable('invalid_embedding_configuration');
