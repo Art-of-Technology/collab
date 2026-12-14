@@ -133,6 +133,20 @@ test('lexical search executes against PostgreSQL: exact, full-text, fuzzy, isola
       assert.ok(ranked[0].score > ranked[1].score);
     }
   });
+  await prisma.$executeRaw`INSERT INTO "Issue" (id,title,description,"workspaceId") VALUES
+    ('adjacent','other',repeat('echo ',300) || 'tailmarker','w'),
+    ('separated','other',repeat('echo ',300) || 'gap tailmarker','w')`;
+  await t.test('short bodies match a quoted phrase after 256 repetitions only when adjacent', async () => {
+    assert.deepEqual(ids(await search('"echo tailmarker"', 'keyword')), ['adjacent']);
+    assert.deepEqual(ids(await search('unblocked OR "echo tailmarker"', 'hybrid')).sort(), ['activity', 'adjacent']);
+  });
+  await t.test('short bodies enforce quoted exclusions after 256 repetitions', async () => {
+    assert.deepEqual(ids(await search('tailmarker -"echo tailmarker"', 'keyword')), ['separated']);
+    const negativeOnly = ids(await search('-"echo tailmarker"', 'keyword'));
+    assert.ok(negativeOnly.includes('separated'));
+    assert.ok(!negativeOnly.includes('adjacent'));
+  });
+  await prisma.$executeRaw`DELETE FROM "Issue" WHERE id IN ('adjacent', 'separated')`;
   await t.test('overflow phrases ignore long separators for matches and exclusions', async () => {
     await prisma.$executeRaw`INSERT INTO "Issue" (id,title,description,"workspaceId") VALUES
       ('spaced','other',repeat(' ',7000) || 'gapalpha' || repeat(' ',6000) || 'gapbeta' || repeat(' ',20000),'w'),

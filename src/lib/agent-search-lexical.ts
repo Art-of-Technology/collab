@@ -107,6 +107,19 @@ function fuzzyCandidates(text: string) {
   };
 }
 
+// Hyphenated words can also produce a phrase operator.
+const mayHavePhrase = (text: string) => text.includes('"') || text.includes('-');
+
+function keywordCandidates(tokens: Prisma.Sql, text: string) {
+  const terms = sql`websearch_to_tsquery('simple', ${text})`;
+  if (!mayHavePhrase(text)) return sql`(${tokens}) @@ ${terms}`;
+  // Even a short prefix can lose positions. Require only the positive words
+  // of each alternative in GIN. Relaxing adjacency inside a negation would
+  // discard valid hits, so drop negations first. T means no required words.
+  const positive = sql`querytree(${terms})`;
+  return sql`${positive} = 'T' OR (${tokens}) @@ replace(${positive}, ' <-> ', ' & ')::tsquery`;
+}
+
 function candidates(scope: SearchScope, type: SearchType, query: SearchQuery) {
   const s = source(scope, type);
   const text = query.query;
@@ -122,7 +135,7 @@ function candidates(scope: SearchScope, type: SearchType, query: SearchQuery) {
   const match = fuzzy ? sql`${fuzzy(s.prefixTitle)} OR ${fuzzy(s.prefixBody)}`
     : query.mode === 'exact'
     ? sql`lower(${s.prefixTitle}) LIKE lower(${pattern}) OR lower(${s.prefixBody}) LIKE lower(${prefixPattern})`
-    : sql`(${vector(s.prefixTitle, s.prefixBody)}) @@ websearch_to_tsquery('simple', ${text})`;
+    : keywordCandidates(vector(s.prefixTitle, s.prefixBody), text);
   // Keep the partial overflow scan separate: length() in the GIN disjunction
   // otherwise forces a table scan. Recheck the complete source before ranking.
   const ids = sql`SELECT d.id FROM ${s.table} d WHERE ${s.eligible} AND (${identifier} OR ${match})
@@ -140,7 +153,7 @@ function candidates(scope: SearchScope, type: SearchType, query: SearchQuery) {
 }
 
 // A single tsvector can exceed PostgreSQL's size or position limits. For
-// oversized documents evaluate each websearch clause across overlapping spans.
+// affected documents evaluate each websearch clause across overlapping spans.
 // A phrase must match together, an exclusion must hold over the entire row.
 function longScore() {
   // Position the simple dictionary's lexemes before filtering. A phrase can
@@ -192,9 +205,13 @@ function fuzzyScore(text: string) {
 export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = query.offset, take = query.limit + 1) {
   const text = query.query;
   const documents = union(scope.types.map(type => candidates(scope, type, query)));
-  // A tsvector keeps only 256 positions per lexeme. Even a modest overflow
-  // row can lose the only occurrence adjacent to the rest of a quoted phrase.
-  const singleVectorLimit = text.includes('"') ? 8192 : 30000;
+  // PostgreSQL 17 can stop at 255 positions for one lexeme even below the
+  // prefix limit. Recheck saturated vectors before trusting phrase matches
+  // or exclusions.
+  const checkPositions = mayHavePhrase(text);
+  const saturated = checkPositions
+    ? sql`OR EXISTS (SELECT 1 FROM unnest(tokens) WHERE cardinality(positions) >= 255)` : Prisma.empty;
+  const singleVectorLimit = checkPositions ? 8192 : 30000;
   const ranking = query.mode === 'exact' ? sql`ranked AS (
     SELECT id, type, "exactIdentifier", CASE WHEN lower(title) = lower(${text}) THEN 2 ELSE 1 END AS score
     FROM documents WHERE "exactIdentifier" OR strpos(lower(title || E'\\n' || body), lower(${text})) > 0)`
@@ -202,7 +219,7 @@ export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = qu
       : sql`parsed AS MATERIALIZED (SELECT *, websearch_to_tsquery('simple', ${text}) AS terms,
           CASE WHEN length(title) + length(body) <= ${singleVectorLimit} THEN ${vector(sql`title`, sql`body`)} END AS tokens FROM documents),
         ranked AS MATERIALIZED (SELECT id, type, "exactIdentifier", CASE
-          WHEN tokens IS NULL THEN ${longScore()}::float
+          WHEN tokens IS NULL ${saturated} THEN ${longScore()}::float
           WHEN tokens @@ terms THEN ts_rank_cd(tokens, terms)::float END AS score FROM parsed)`;
   return sql`WITH documents AS MATERIALIZED (${documents}), ${ranking}
     SELECT id, type, coalesce(score, 0) AS score, "exactIdentifier" FROM ranked
