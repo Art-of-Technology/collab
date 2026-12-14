@@ -500,11 +500,13 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
         const installation = context.installation?.id;
         if (context.app.slug !== AGENT_APP_SLUG || !installation?.startsWith('system_')) throw trialScope();
         const [access] = await tx.$queryRaw<{ tokenExpiresAt: Date | null }[]>`
-          SELECT a."tokenExpiresAt" FROM "AppToken" a
+          SELECT a."tokenExpiresAt" FROM "App" app
+          JOIN "AppToken" a ON a."appId" = app.id
           JOIN "WorkspaceMember" m ON m."workspaceId" = a."workspaceId" AND m."userId" = a."userId"
-          WHERE a.id = ${installation.slice('system_'.length)} AND a."appId" = ${context.app.id}
+          WHERE app.id = ${context.app.id} AND app.slug = ${context.app.slug} AND app."isSystemApp" AND app.status = 'PUBLISHED'
+            AND a.id = ${installation.slice('system_'.length)} AND a."installationId" IS NULL
             AND a."workspaceId" = ${trial.workspaceId} AND a."runnerId" = ${trial.id} AND a."userId" = ${me}
-            AND NOT a."isRevoked" AND m.status FOR SHARE OF a, m`;
+            AND NOT a."isRevoked" AND m.status FOR SHARE OF app, a, m`;
         if (!access?.tokenExpiresAt || access.tokenExpiresAt <= new Date()) throw trialScope();
         trialExpiresAt = access.tokenExpiresAt;
       }

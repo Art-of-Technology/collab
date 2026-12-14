@@ -104,12 +104,14 @@ test('the company trial allows one checkout on its selected seat', async t => {
   await t.test('checkout rechecks membership and the authorizing token after waits', async () => {
     await trial('checked', 'dev');
     await issue('20', 'dev');
+    const regular = await prisma.appInstallation.create({ data: { appId: 'agent', workspaceId: 'w', installedById: 'dev', scopes: [] } });
     const who = caller('dev', 'checked');
     for (const installation of [undefined, { id: 'checked' }, { id: 'system_revoked' }]) {
       await assert.rejects(start({ ...who, installation }, '20'), scope);
     }
     for (const [table, id, field, invalid, restored] of [
       ['workspaceMember', 'dev', 'status', false, true],
+      ['appToken', 'checked', 'installationId', regular.id, null],
       ['appToken', 'checked', 'isRevoked', true, false],
       ['appToken', 'checked', 'tokenExpiresAt', new Date(0), future],
     ]) {

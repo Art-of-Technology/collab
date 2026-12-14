@@ -623,6 +623,25 @@ test('runs: checkout, the lease, lost runs and who may clear them', async t => {
     }
   });
 
+  for (const [field, changed, original] of [
+    ['isSystemApp', false, true],
+    ['status', 'SUSPENDED', 'PUBLISHED'],
+    ['slug', 'renamed-agent', 'collab-agent'],
+  ]) {
+    await t.test(`a trial waits for the agent app's ${field} change and refuses checkout without spending it`, async () => {
+      const trial = await runnerToken('app-' + field, 'company', null, shared.id);
+      const target = await issue(shared);
+      const change = (db, value) => db.app.update({ where: { id: 'agent-app' }, data: { [field]: value } });
+      try {
+        await refused(during(tx => change(tx, changed), '"App"%FOR SHARE', target, trial), 403, 'runner_trial_scope');
+        assert.equal((await raw.agentRunner.findUniqueOrThrow({ where: { id: trial.runner.id } })).trialUsedAt, null);
+        assert.equal(await raw.agentRun.count({ where: { issueId: target.id } }), 0);
+        assert.equal(await statusOf(target), target.statusId);
+      } finally { await change(raw, original); }
+      assert.equal((await checkout(trial.token, target))[0], 200);
+    });
+  }
+
   await t.test('an insert referencing the parent can finish while a trial waits for the project', async () => {
     const trial = await runnerToken('child-insert', 'company', null, shared.id);
     const target = await issue(shared);
