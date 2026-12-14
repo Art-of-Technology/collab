@@ -755,3 +755,51 @@ test('a new run between reads cannot inherit an ask or escalate a person wait', 
   assert.deepEqual((await read()).items, []);
   assert.deepEqual((await read()).items.map(row => [row.issue.id, row.kind]), [['new-ask', 'question'], ['old-ask', 'over_cap']]);
 });
+
+test('more than 20 authorized asks survive sorting and filtering exactly once, with unreadable rows and reply targets protected', async () => {
+  const ids = Array.from({ length: 22 }, (_, i) => `ask-${i}`);
+  for (const [i, id] of ids.entries()) {
+    const days = i - 25;
+    await waiting(id, { days });
+    await seatComment(id, i === 20 ? 'Reply on REL-52 with `yes`.' : 'Reply `yes`.', { createdAt: date(days) });
+  }
+  await issue('visible-target', { issueKey: 'REL-52' });
+  await waiting('private-ask', { issueKey: 'REL-53', statusId: 'foreign-status' });
+  await seatComment('private-ask', 'Private question. Reply `yes`.');
+  await waiting('restricted-reply');
+  await seatComment('restricted-reply', 'Reply on REL-53 with `yes`.');
+  await waiting('review', { pullRequest: 'team/repo#7' });
+
+  for (const kind of [undefined, 'question']) {
+    const result = await read({ kind });
+    assert.deepEqual(result.counts, { question: 23, review: 1, failed: 0, due: 0 });
+    assert.equal(result.items.length, 20);
+    const next = await read({ kind, offset: 20, prefixHash: result.prefixHash });
+    assert.deepEqual(next.counts, result.counts);
+    assert.deepEqual([...result.items, ...next.items].map(row => row.issue.id), [...ids, 'restricted-reply', ...(kind ? [] : ['review'])]);
+    assert.doesNotMatch(JSON.stringify([result, next]), /private-ask|Private question|REL-53/);
+    const [linked, newest, restricted] = next.items;
+    assert.equal(linked.ask, 'elsewhere');
+    assert.deepEqual(linked.replyOn, { id: 'visible-target', issueKey: 'REL-52' });
+    assert.equal(newest.canAct, true);
+    assert.equal(newest.ask, 'here');
+    assert.equal(restricted.ask, 'none');
+    assert.equal(restricted.replyOn, null);
+    assert.deepEqual(restricted.options, []);
+  }
+
+  const first = await read();
+  await raw.issue.update({ where: { id: ids[0] }, data: { statusId: 'foreign-status' } });
+  assert.deepEqual((await read({ offset: 20, prefixHash: first.prefixHash })).items, []);
+
+  await waiting('replacement', { days: -26 });
+  await seatComment('replacement', 'Reply `yes`.', { createdAt: date(-26) });
+  const fresh = await read();
+  assert.deepEqual(fresh.counts, first.counts);
+  assert.equal(fresh.items.at(-1).id, first.items.at(-1).id);
+  assert.notEqual(fresh.prefixHash, first.prefixHash);
+  assert.deepEqual((await read({ offset: 20, prefixHash: first.prefixHash })).items, []);
+  const last = await read({ offset: 20, prefixHash: fresh.prefixHash });
+  assert.deepEqual([...fresh.items, ...last.items].map(row => row.issue.id),
+    ['replacement', ...ids.slice(1), 'restricted-reply', 'review']);
+});

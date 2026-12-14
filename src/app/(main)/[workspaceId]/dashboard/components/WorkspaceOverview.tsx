@@ -8,7 +8,7 @@ import type {
 import AgentsNowPanel from './AgentsNowPanel';
 import DashboardRefresh from './DashboardRefresh';
 import DueSoonPanel from './DueSoonPanel';
-import NeedsYouPanel from './NeedsYouPanel';
+import NeedsYouPanel, { type LoadMoreAction } from './NeedsYouPanel';
 import ProjectsPanel from './ProjectsPanel';
 import RelativeTime from './RelativeTime';
 import ShippedPanel from './ShippedPanel';
@@ -22,6 +22,7 @@ type Props = Filters & {
   issues: WorkspaceIssueOverview;
   repositories: RepositoryOverview;
   needsYou: NeedsYouOverview | null;
+  loadMoreAction: LoadMoreAction;
   agentsNow: AgentsNowOverview | null;
   shipped: ShippedOverview | null;
 };
@@ -106,7 +107,7 @@ function workingSeatsByProject(agentsNow: AgentsNowOverview | null) {
 }
 
 export default function WorkspaceOverview({
-  workspaceSlug, scope, kind, q, dormant, page, updatedAt, now, issues, repositories, needsYou, agentsNow, shipped,
+  workspaceSlug, scope, kind, q, dormant, page, updatedAt, now, issues, repositories, needsYou, loadMoreAction, agentsNow, shipped,
 }: Props) {
   const dashboardPath = `/${encodeURIComponent(workspaceSlug)}/dashboard`;
   function overviewHref(changes?: Partial<Filters>) {
@@ -140,7 +141,7 @@ export default function WorkspaceOverview({
 
     <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
       <div id="issues-overview" className="min-w-0">
-        {needsYou !== null ? <NeedsYouPanel data={needsYou} kind={kind} workspaceSlug={workspaceSlug} now={now} kindHrefs={{
+        {needsYou !== null ? <NeedsYouPanel data={needsYou} loadMoreAction={loadMoreAction} kind={kind} workspaceSlug={workspaceSlug} now={now} kindHrefs={{
           all: overviewHref({ kind: undefined }),
           question: overviewHref({ kind: 'question' }),
           review: overviewHref({ kind: 'review' }),
