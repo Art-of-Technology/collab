@@ -39,11 +39,12 @@ async function retiredTrials(db: DB, runnerIds: string[]) {
 async function trialDelivery(db: DB, runnerId: string, seatId: string) {
   const current = await db.agentRunner.findFirst({ where: { id: runnerId, trialSeatId: seatId, removedAt: null },
     select: { trialUsedAt: true, runs: {
-      where: { seatId, endedAt: null, state: { in: ['running', 'waiting'] }, leaseUntil: { gte: new Date() } },
-      take: 1, select: { id: true },
+      where: { seatId, endedAt: null, state: { in: ['running', 'waiting'] } },
+      take: 1, select: { leaseUntil: true },
     } } });
   if (!current || (await retiredTrials(db, [runnerId])).has(runnerId)) throw new HandoffError('runner_refused', 'This runner credential is not accepted', 401);
-  return { usedAt: current.trialUsedAt, deliver: !current.trialUsedAt || current.runs.length > 0 };
+  const leaseUntil = current.runs[0]?.leaseUntil;
+  return { usedAt: current.trialUsedAt, deliver: !current.trialUsedAt || (leaseUntil != null && leaseUntil >= new Date()) };
 }
 
 const hash = (credential: string) => createHash('sha256').update(credential).digest('hex');
@@ -356,11 +357,7 @@ export async function fetchedBy(db: DB, userIds: string[]): Promise<Map<string, 
 /** All non-revoked token holders for each seat, with each runner's own reading. */
 export async function seatRunners(db: DB, seatIds: string[]) {
   const now = new Date();
-  return seatRunnerHolders(await runnerRooms(db, seatIds, now), now);
-}
-
-/** Use the same readings for a seat's capacity and its list of token holders. */
-export function seatRunnerHolders(sources: Awaited<ReturnType<typeof runnerRooms>>, now: Date) {
+  const sources = await runnerRooms(db, seatIds, now);
   return new Map(Array.from(sources, ([seatId, rows]) => [seatId, rows.filter(row => row.tokens).map(row => ({
     runnerId: row.id, name: row.name, kind: row.kind,
     tokenState: !row.usable ? 'expired' as const : row.usable > 1 ? 'renewing' as const : 'held' as const,
@@ -499,63 +496,68 @@ export async function fetchSeats(credential: string, have: string[],
       if (error.code !== 'owner_inactive') answer.push({ ...holding, problem: error.code });
     }
   }
-  // The runner and its person are asked again on their rows, as for a token: a runner removed or replaced, or a
-  // person switched off, since this ask began stores nothing.
-  if (report.state || report.rooms?.length || report.ended?.length) await prisma.$transaction(async tx => {
-    // The state is read on the row this holds: reports of one runner come one at a time, so "until now" is what the one before left.
-    const [held] = await tx.$queryRaw<{ state: string | null; trialUsedAt: Date | null }[]>`
-      SELECT "state", "trialUsedAt" FROM "AgentRunner" WHERE "id" = ${runner.id} AND "removedAt" IS NULL FOR UPDATE`;
-    if (!held) throw refused();
-    if (ownerId !== null) {
-      await tx.$queryRaw`SELECT "id" FROM "WorkspaceMember" WHERE "userId" = ${ownerId} AND "workspaceId" = ${workspaceId} FOR SHARE`;
-      if (!await tx.workspace.findFirst({ where: inWorkspace(workspaceId, ownerId), select: { id: true } })) throw refused();
-    }
-    const ids = seats.map(seat => seat.id);
-    await lockSeats(tx, ids);
-    if (trialSeatId && (await retiredTrials(tx, [runner.id])).has(runner.id)) throw refused();
-    const at = new Date();
-    const current = await tx.agentSeat.findMany({ where: { id: { in: ids }, ...mine }, select: roomFields });
-    const allowed = new Set(current.map(seat => seat.id));
-    const sources = await runnerRooms(tx, [...allowed], at);
-    const before = new Map(current.map(seat => [seat.id, bestRoom(sources.get(seat.id)!, at).saysNoRoom]));
-    const reported = new Set<string>();
-    if (report.state) await tx.agentRunner.update({ where: { id: runner.id }, data: { state: report.state } });
-    for (const { seat: seatId, room, program } of report.rooms ?? []) {
-      if (held.trialUsedAt || !allowed.has(seatId)) {
-        notStored.push(seatId);
-        continue;
-      }
-      reported.add(seatId);
-      const key = { seatId, runnerId: runner.id };
-      await tx.agentSeatRoom.upsert({ where: { seatId_runnerId: key }, create: { ...key, room, program, at }, update: { room, program, at } });
-    }
-    await refreshRoom(tx, workspaceId, current, at, before, reported);
-    // A trial can report its own finished run after delivery stops, so check the eligible seat independently of the reply.
-    const ours = { seatId: { in: ids }, seat: mine, ...(trialSeatId && { runnerId: runner.id }) };
-    for (const { run: id, program } of report.ended ?? []) {
-      if (!(await tx.agentRun.updateMany({ where: { id, ...ours, program: null }, data: { program } })).count
-        && !await tx.agentRun.count({ where: { id, ...ours } })) runsNotStored.push(id);
-    }
+  const revokeTrialToken = async (id: string) => prisma.appToken.updateMany({
+    where: { id, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() },
   });
-  // A runner keeping a token skips the mint checks. Recheck the whole company response in one read
-  // so an owner leaving during this ask also drops held tokens and any fallback answers.
-  if (company && answer.length) {
-    const current = await prisma.agentSeat.findMany({ where: { ...mine, id: { in: answer.map(row => row.id) } },
-      select: { id: true, ownerId: true, userId: true } });
-    const original = new Map(seats.map(seat => [seat.id, seat]));
-    const eligible = new Set(current.filter(row => {
-      const seat = original.get(row.id);
-      return seat && seat.ownerId === row.ownerId && seat.userId === row.userId;
-    }).map(row => row.id));
-    answer = answer.filter(row => eligible.has(row.id));
+  let trial;
+  try {
+    // The runner and its person are asked again on their rows, as for a token: a runner removed or replaced, or a
+    // person switched off, since this ask began stores nothing.
+    if (report.state || report.rooms?.length || report.ended?.length) await prisma.$transaction(async tx => {
+      // The state is read on the row this holds: reports of one runner come one at a time, so "until now" is what the one before left.
+      const [held] = await tx.$queryRaw<{ state: string | null; trialUsedAt: Date | null }[]>`
+        SELECT "state", "trialUsedAt" FROM "AgentRunner" WHERE "id" = ${runner.id} AND "removedAt" IS NULL FOR UPDATE`;
+      if (!held) throw refused();
+      if (ownerId !== null) {
+        await tx.$queryRaw`SELECT "id" FROM "WorkspaceMember" WHERE "userId" = ${ownerId} AND "workspaceId" = ${workspaceId} FOR SHARE`;
+        if (!await tx.workspace.findFirst({ where: inWorkspace(workspaceId, ownerId), select: { id: true } })) throw refused();
+      }
+      const ids = seats.map(seat => seat.id);
+      await lockSeats(tx, ids);
+      if (trialSeatId && (await retiredTrials(tx, [runner.id])).has(runner.id)) throw refused();
+      const at = new Date();
+      const current = await tx.agentSeat.findMany({ where: { id: { in: ids }, ...mine }, select: roomFields });
+      const allowed = new Set(current.map(seat => seat.id));
+      const sources = await runnerRooms(tx, [...allowed], at);
+      const before = new Map(current.map(seat => [seat.id, bestRoom(sources.get(seat.id)!, at).saysNoRoom]));
+      const reported = new Set<string>();
+      if (report.state) await tx.agentRunner.update({ where: { id: runner.id }, data: { state: report.state } });
+      for (const { seat: seatId, room, program } of report.rooms ?? []) {
+        if (held.trialUsedAt || !allowed.has(seatId)) {
+          notStored.push(seatId);
+          continue;
+        }
+        reported.add(seatId);
+        const key = { seatId, runnerId: runner.id };
+        await tx.agentSeatRoom.upsert({ where: { seatId_runnerId: key }, create: { ...key, room, program, at }, update: { room, program, at } });
+      }
+      await refreshRoom(tx, workspaceId, current, at, before, reported);
+      // A trial can report its own finished run after delivery stops, so check the eligible seat independently of the reply.
+      const ours = { seatId: { in: ids }, seat: mine, ...(trialSeatId && { runnerId: runner.id }) };
+      for (const { run: id, program } of report.ended ?? []) {
+        if (!(await tx.agentRun.updateMany({ where: { id, ...ours, program: null }, data: { program } })).count
+          && !await tx.agentRun.count({ where: { id, ...ours } })) runsNotStored.push(id);
+      }
+    });
+    // A runner keeping a token skips the mint checks. Recheck the whole company response in one read
+    // so an owner leaving during this ask also drops held tokens and any fallback answers.
+    if (company && answer.length) {
+      const current = await prisma.agentSeat.findMany({ where: { ...mine, id: { in: answer.map(row => row.id) } },
+        select: { id: true, ownerId: true, userId: true } });
+      const original = new Map(seats.map(seat => [seat.id, seat]));
+      const eligible = new Set(current.filter(row => {
+        const seat = original.get(row.id);
+        return seat && seat.ownerId === row.ownerId && seat.userId === row.userId;
+      }).map(row => row.id));
+      answer = answer.filter(row => eligible.has(row.id));
+    }
+    trial = trialSeatId ? await trialDelivery(prisma, runner.id, trialSeatId) : null;
+  } catch (error) {
+    if (issuedTrialTokenId) await revokeTrialToken(issuedTrialTokenId).catch(() => undefined);
+    throw error;
   }
-  const trial = trialSeatId ? await trialDelivery(prisma, runner.id, trialSeatId) : null;
   const delivered = trial && !trial.deliver ? [] : answer;
-  // A trial has one seat. If it disappeared after issuance, retire only this response's undelivered token.
-  if (issuedTrialTokenId && !delivered.length) {
-    await prisma.appToken.updateMany({ where: { id: issuedTrialTokenId, runnerId: runner.id, isRevoked: false },
-      data: { isRevoked: true, revokedAt: new Date() } });
-  }
+  if (issuedTrialTokenId && !delivered.length) await revokeTrialToken(issuedTrialTokenId);
   return { runner: { id: runner.id, name: runner.name, workspaceId, ownerId, ...(company && { kind: 'company' as const }),
     ...(trial && { trial: { seatId: trialSeatId, usedAt: trial.usedAt } }) },
     seats: delivered, ...(notStored.length > 0 && { refused: notStored }),

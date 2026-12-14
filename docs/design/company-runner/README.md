@@ -69,8 +69,6 @@ The schema in `prisma/schema.prisma` and the migration add `AgentRunner.kind` (`
 
 Connect an ordinary company runner using `POST /api/workspaces/[workspaceId]/agent-runners` with `{ code, kind: "company" }`. `listRunners` returns `company: [{ id, name, admittedAt, lastSeenAt, state, seats }]` and `mayManageCompany`. See the [one-seat trial](#optional-one-seat-trial-clb-1551-through-clb-1555) for the extra request and response fields. `seatRunners(db, seatIds)` returns `[{ runnerId, name, kind, tokenState, room }]` for each seat. See `tests/agents/runners.test.cjs` and `tests/agents/room.test.cjs`.
 
-For the agents page (CLB-1554), use one batch from `runnerRooms` and the same timestamp for `seatRunnerHolders` and `bestRoom`. This keeps the list of token holders and the capacity reading in sync.
-
 ### `agent-runs` to `issue-run-view` and to stech's runner
 
 Checkout keeps the free-text `runner` input from older runners and stores it in `AgentRun.runner`. It also accepts an optional `account` (text, at most 64 characters). A seat with a live run returns `409 seat_running`. A used trial returns `409 runner_trial_used` even after its run ends.
