@@ -498,6 +498,12 @@ test('Seats tab: a spent or removed trial cannot supply cached room', async () =
   assert.equal(view.seats[0].noRunner, true);
   assert.doesNotMatch(await page({ view }).open(), /80%|TrialProgram/);
   assert.equal(view.seats[0].room.kind, 'unknown');
+  Object.assign(row, { room: 0, roomProgram: 'PersonalProgram', roomAt: now });
+  const empty = await readSeats('manager', 'team');
+  assert.equal(empty.seats[0].room.kind, 'no_room');
+  const html = await page({ view: empty }).open();
+  assert.match(html, /no room/);
+  assert.doesNotMatch(html, /80%|TrialProgram/);
   Object.assign(row, { room: 35, roomProgram: 'PersonalProgram', roomAt: now });
   const current = await readSeats('manager', 'team');
   assert.match(await page({ view: current }).open(), /35%/);
