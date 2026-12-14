@@ -688,19 +688,54 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     (await seat(name, 'developer', ownerId, { workspaceId: 'lv', actorId: primary, projectId, byRunner })).seat;
   const ada = await poolSeat('ada', lvMember), ben = await poolSeat('ben', lvAdmin, another);
 
-  await t.test('a checkout completing during a held-token refresh stops trial delivery in that response', async () => {
+  const heldTrial = async () => {
     const pending = await pair('one-use');
     const [status, body] = await admit(lvAdmin, { code: pending.code, kind: 'company', trial: { seatId: ada.id } }, 'lv');
     assert.equal(status, 201);
     const [initial, answer] = await ask(pending.credential);
     assert.equal(initial, 200);
     assert.deepEqual(answer.seats.map(row => row.id), [ada.id]);
-    const spent = () => prisma.agentRunner.update({ where: { id: body.runner.id }, data: { trialUsedAt: new Date() } });
-    const [code, refreshed] = await afterRead(prisma.appToken, 'findMany', spent, () => ask(pending.credential, [answer.seats[0].tokenId]));
+    const { tokenId } = answer.seats[0];
+    return { runnerId: body.runner.id, tokenId, refresh: () => ask(pending.credential, [tokenId]) };
+  };
+
+  await t.test('a trial spent without a live run during refresh returns no held seat', async () => {
+    const { runnerId, refresh } = await heldTrial();
+    const spent = () => prisma.agentRunner.update({ where: { id: runnerId }, data: { trialUsedAt: new Date() } });
+    const [code, refreshed] = await afterRead(prisma.appToken, 'findMany', spent, refresh);
     assert.equal(code, 200);
     assert.deepEqual(refreshed.seats, []);
     assert.ok(refreshed.runner.trial.usedAt);
-    assert.equal(await remove(lvAdmin, body.runner.id), 200);
+    assert.equal(await remove(lvAdmin, runnerId), 200);
+  });
+
+  await t.test('checkout during refresh keeps only the held trial seat until the run lease expires', async () => {
+    const { checkout } = load('src/lib/agent-runs.ts', {
+      ...deps, '@/lib/agent-tokens': tokens,
+      '@/lib/permissions': load('src/lib/permissions.ts', { './prisma': { prisma } }, { console }),
+      '@/lib/forge/legacy-write-guard': { assertLegacyIssueWriteAllowed: async () => {} },
+      '@/lib/issue-comment-acks': { recordCommentAcks: async () => {} },
+    }, globals);
+    const { runnerId, tokenId, refresh } = await heldTrial();
+    const issue = await prisma.issue.create({ data: { workspaceId: 'lv', projectId: project, assigneeId: ada.userId, title: 'Trial', issueKey: 'PA-1' } });
+    const caller = { user: { id: ada.userId }, workspace: { id: 'lv' }, app: { id: 'agent-app', slug: 'collab-agent' },
+      installation: { id: 'system_' + tokenId }, token: { runnerId } };
+    const start = () => checkout(caller, { issue: issue.id, generation: 'g', runner: 'one-use' });
+    const [code, refreshed] = await afterRead(prisma.appToken, 'findMany', start, refresh);
+    assert.equal(code, 200);
+    const { trialUsedAt } = await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } });
+    assert.deepEqual(refreshed.runner.trial, { seatId: ada.id, usedAt: trialUsedAt.toISOString() });
+    assert.equal(refreshed.runner.ownerId, null);
+    assert.deepEqual(refreshed.seats.map(row => [row.id, row.ownerId, row.tokenId, row.token]), [[ada.id, lvMember, tokenId, undefined]]);
+    const run = await prisma.agentRun.findFirstOrThrow({ where: { runnerId, seatId: ada.id, state: 'running', endedAt: null } });
+    await prisma.agentRun.update({ where: { id: run.id }, data: { leaseUntil: new Date(0) } });
+    const [status, expired] = await refresh();
+    assert.equal(status, 200);
+    assert.deepEqual(expired.seats, []);
+    assert.deepEqual(expired.runner.trial, refreshed.runner.trial);
+    assert.equal(await prisma.appToken.count({ where: { runnerId } }), 1);
+    await prisma.issue.delete({ where: { id: issue.id } });
+    assert.equal(await remove(lvAdmin, runnerId), 200);
   });
 
   await t.test('company runner: it fetches a token for every owned runner-run seat of the workspace and none for a seat without an owner, a hand-run seat, a retired seat or an archived project', async () => {

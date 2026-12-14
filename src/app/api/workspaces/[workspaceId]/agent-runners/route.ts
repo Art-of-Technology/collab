@@ -10,7 +10,7 @@ const noStore = { 'Cache-Control': 'no-store' };
 const code = z.string().trim().min(8).max(32);
 const bodySchema = z.union([
   z.object({ code, kind: z.literal('person').optional(), ownerId: z.string().min(1).max(128).nullable().optional() }).strict(),
-  z.object({ code, kind: z.literal('company'), trial: z.object({ seatId: z.string().min(1).max(128).regex(/^\S+$/) }).strict().optional() }).strict(),
+  z.object({ code, kind: z.literal('company'), trial: z.object({ seatId: z.string() }).strict().optional() }).strict(),
 ]);
 
 // Runners are connected and removed by a signed-in person only: no agent token reaches these routes.
