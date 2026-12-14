@@ -33,7 +33,7 @@ curl -H "Authorization: Bearer $COLLAB_TOKEN" https://collab.example.com/api/app
 ## The loop
 
 1. Read the inbox. If it is empty, wait and read again. Nothing is pushed to a runner.
-2. Check out the first issue. On `409 seat_running`, stop checking out issues for this seat and read its inbox again later. On `409 repository_required`, keep the issue and try again after a seat pick or project default resolves. For other `409` replies, try the next issue of the same read.
+2. Check out the first issue. On `409 seat_running`, stop checking out issues for this seat and read its inbox again later. On `409 repository_required`, keep the issue and try again after a seat pick or project default resolves. On `409 runner_trial_used`, stop checkout. Resume only the original run if it is still active. On `403 runner_trial_scope`, stop and check the selected seat with a manager. For other `409` replies, try the next issue of the same read.
 3. Start a fresh session for the issue. Give it the issue key, the run id, the generation and the repository the checkout named. Put the [instructions](#the-instructions) from the run context at its start, in their order.
 4. Renew the lease while the session lives. A lease lasts 60 seconds from each renewal; renew well inside that.
 5. The session reads the run context, does the work and finishes the run with an exit note.
@@ -230,7 +230,7 @@ The session that did the work finishes the run. Needs `issues:write`. A `waiting
 - A lead may omit both fields only if at least one open child in the same project is assigned to a person or seat at finish. With no open children or only unassigned ones, an unnamed `blocked` finish returns `422 exit_state_required`. Assign a child or name who acts next and retry.
 - `done` carries none of the three.
 - A review or security request that finishes `done` carries `verdict`, `pullRequest` and `headCommit`; no other finish takes `verdict` or `reviewed`. Collab stores the verdict, the pull request and the commit as fields, on the request's timeline and on that of the issue it was filed for. See [Security review](/docs/agents/seats#security-review).
-- A release seat may add `alsoFinish`: 1 to 20 other release requests to finish with the same note. See [Finish a run](/docs/agents/seats#finish-a-run).
+- A release seat can use `alsoFinish` to [finish other release requests with the same note](/docs/agents/seats#finish-a-run). Omit it for a one-seat trial.
 
 ```json
 {
@@ -252,6 +252,7 @@ The reply is `{ "run": { ... }, "statusUnmapped": false }`. `statusUnmapped` is 
 | 422 | `exit_note_required` | `missing`: the headings not found, or the fields to correct | The note lacks a heading; `pullRequest` or `headCommit` is malformed or comes without the other; `nextStep` is malformed; `in_review` or `blocked` has no next step; or `ask` is malformed, with the place in `missing`, such as `ask.questions.0.options`. |
 | 422 | `exit_state_required` | `missing`: the fields to supply | The outcome lacks what it waits for, a review or security request finishes `done` without `verdict`, `pullRequest` or `headCommit`, or the finish names something that cannot bring the issue back: a request or blocker that is done or not linked, a person who is not an active member, a status outside the outcome's group. Also `ask` without `askedUser`, and `askedUser` without `ask` on a deployment that requires it. |
 | 400 | `invalid_request` | | A field has the wrong type, the outcome does not take it, an unknown key is supplied, or `usage` is not complete. |
+| 403 | `runner_trial_scope` | | The request includes `alsoFinish` and a trial runner either started the run or submitted the finish request. Finish the run alone. |
 | 409 | `run_fenced` | | The run is not the one working the issue any more. If the generation matches and the run had not finished already, the note is kept on the issue's timeline as a late exit note. |
 | 404 | `not_found` | | The run is not the caller's, or its issue is in Trash. |
 
@@ -529,17 +530,17 @@ A seat's status change, assignment, comment, mention and ack can now reach peopl
 
 ## A runner fetches its seats
 
-A company response sets `runner.kind` to `company` and `runner.ownerId` to null. Use the `ownerId` on each seat, including held seats and responses with a `problem`. Two seats on the same runner can have different owners. A personal response still identifies its owner with `runner.ownerId`.
+For a company runner, `POST /api/runner/seats` sets `runner.kind` to `company` and `runner.ownerId` to null. Use the `ownerId` on each seat, including held seats and responses with a `problem`. Two seats on the same runner can have different owners. A personal response still identifies its owner with `runner.ownerId`.
 
-Collab can return a seat with a null `project` for work across a workspace. A runner that needs a project key must skip that seat. For the first Stech trial, select a seat belonging to one project in both products.
+Collab can return a seat with a null `project` for work across a workspace. A runner that needs a project key must skip that seat. See the [seat selection steps for the first Stech pool test](/docs/agents/admit-a-runner#first-stech-pool-test).
 
 For a [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial), the response adds `runner.trial` with `seatId` and `usedAt`. A null `usedAt` means the allowance is unused. The first committed checkout sets it. A response can contain at most that seat, including on refresh or renewal. An empty list never authorizes a substitute.
 
-After checkout, Collab returns the selected seat only while the trial runner’s own run is `running` or `waiting` with a valid lease. This applies whether the runner holds the token or needs a new one. Finish that run alone. A batch with `alsoFinish` is refused with `403 runner_trial_scope` when the trial started the run or submits the batch.
+After checkout, Collab returns the selected seat only while the trial runner’s own run is `running` or `waiting` with a valid lease. This applies whether the runner holds the token or needs a new one. [Finish that run alone](#finish-the-run-patch-runsid).
 
-Once the run ends or its lease expires, `seats` is empty. The trial runner can still [report the program its own run used](#report-the-program-a-run-used) if the selected seat remains eligible. A used trial contributes no capacity to another start. Ordinary company and personal runners omit `runner.trial`.
+Once the run ends or its lease expires, `seats` is empty. The trial runner can still [report the program its own run used](#report-the-program-a-run-used) if the selected seat remains eligible. With the [trial capacity rules](#report-room) in place, a used trial contributes no capacity to another start. Ordinary company and personal runners omit `runner.trial`.
 
-A runner can get its seats' tokens from Collab instead of having them entered by hand. These two calls are under `/api/runner`, not `/api/apps/auth`, and neither takes a seat's token. People's steps are on [Connect a runner](/docs/agents/admit-a-runner).
+A runner can get its seats' tokens from Collab instead of having them entered by hand. The calls below use `/api/runner` and take no seat token. People's steps are on [Connect a runner](/docs/agents/admit-a-runner).
 
 | Call | Carries | Does |
 | --- | --- | --- |
@@ -621,7 +622,7 @@ Both `state` and `rooms` are optional. In an entry of `rooms`, all three fields 
 
 Collab keeps reports separately for each runner. When several runners serve a seat, the largest recent figure from an eligible working runner with a usable token counts.
 
-A [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial) can contribute a figure only for the selected seat and only until its first checkout commits. After that, even a fresh report cannot make the trial available for another start. Other eligible runners keep their own figures. Retiring a seat ends its trial. A replacement seat cannot inherit the allowance.
+Once the trial capacity rules are released, a [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial) can contribute a figure only for the selected seat and only until its first checkout commits. After that, even a fresh report cannot make the trial available for another start. Other eligible runners keep their own figures. Retiring a seat ends its trial. A replacement seat cannot inherit the allowance.
 
 **One-seat trial limitation.** A check-in without `state` can leave an earlier reassignment timer running if `rooms` is missing or empty. Send the current state and accurate capacity readings on every call. See [when waiting work can move early](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes).
 
@@ -681,7 +682,7 @@ Nothing is renewed for a seat run by hand. Those tokens keep the expiry they wer
 | Error | When |
 | --- | --- |
 | `403 runner_pending` | No person has connected the runner yet. Ask again. |
-| `401 runner_refused` | The credential is unknown, the runner was removed, replaced or said goodbye, its person left the workspace, or the pairing ran out after 15 minutes. Stop every seat and pair again. |
+| `401 runner_refused` | The credential is unknown, the runner was removed, replaced or said goodbye, its person left the workspace, or the pairing ran out after 15 minutes. Stop every seat. For a trial, check with the owner before pairing again. A retired seat ends its trial. For other runners, pair again. |
 | `429 pairing_busy` | 50 pairings are waiting on this server. Try `pair` again in a few minutes. |
 | `400 invalid_request` | A field is missing or wrong, or the body has a key the call does not know. |
 | `413 body_too_large` | The body is over 64 KiB. |

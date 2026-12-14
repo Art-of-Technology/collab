@@ -24,7 +24,7 @@ const { AgentRunnersView } = load('src/components/agents/AgentRunnersView.tsx', 
   calls.push([url, options.method ?? 'GET', options.body ? JSON.parse(options.body) : undefined]);
   const [status, body] = answers.shift();
   if (status === 0) throw new Error('Reply lost');
-  return { ok: status < 400, status, json: async () => body };
+  return { ok: status < 400, status, json: async () => { if (body === undefined) throw new SyntaxError(); return body; } };
 } });
 
 const mac = { id: 'r1', name: 'mac', ownerId: 'me', ownerName: 'Ada', admittedAt: '2026-11-16T10:00:00.000Z', lastSeenAt: null, seats: 2 };
@@ -91,7 +91,7 @@ const manage = { runners: [], company: [], mayManageCompany: true, trialSeats: [
 const limited = { ...pool, seats: 1, trial: { seatId: chosen.id, usedAt: null } };
 const spent = { ...limited, seats: 0, trial: { seatId: chosen.id, usedAt: '2026-12-12T12:05:00Z' } };
 
-test('a trial needs one eligible seat before Connect and a refusal preserves the selection', async () => {
+test('a trial needs one eligible seat before Connect and an invalid code preserves the selection', async () => {
   const root = await render([], [200, manage]);
   try {
     const section = companySection(), connect = action(section, 'Connect');
@@ -108,12 +108,12 @@ test('a trial needs one eligible seat before Connect and a refusal preserves the
     const preview = section.querySelector('[role=status]');
     for (const value of [chosen.name, chosen.role, chosen.project.name, chosen.id]) assert.ok(preview.textContent.includes(value), value);
     const sent = { code: 'AAAA-BBBB', kind: 'company', trial: { seatId: chosen.id } };
-    answers = [[422, { error: 'This seat is unavailable.' }]];
+    answers = [[400, { error: 'Check your code.' }]];
     await click(connect);
     assert.deepEqual(calls.at(-1)[2], sent);
     assert.equal(select.value, chosen.id);
     assert.equal(input.value, 'AAAA-BBBB');
-    assert.equal(notices.at(-1).description, 'This seat is unavailable.');
+    assert.equal(notices.at(-1).description, 'Check your code.');
     answers = [[201, { runner: limited, replaced: [] }], [200, { ...manage, company: [limited] }]];
     await click(connect);
     assert.deepEqual(calls.at(-2)[2], sent);
@@ -121,6 +121,54 @@ test('a trial needs one eligible seat before Connect and a refusal preserves the
     assert.equal(connect.disabled, true);
     assert.match(section.textContent, /1 run available/);
     assert.ok(section.querySelector('tbody').textContent.includes(chosen.name));
+  } finally { await React.act(async () => root.unmount()); }
+});
+
+test('after a rejected trial seat, recheck the list and require another choice even for a reused ID', async () => {
+  for (const reply of [[200, { ...manage, trialSeats: [{ ...chosen, project: { id: 'p2', name: 'Other' } }] }], [200, manage], [0]]) {
+    const root = await render([], [200, manage]);
+    try {
+      const section = companySection(), connect = action(section, 'Connect');
+      const input = section.querySelector('#company-runner-code');
+      await click(section.querySelector('#company-trial'));
+      const select = section.querySelector('#company-trial-seat');
+      await choose(select, chosen.id);
+      await type(input, 'AAAA-BBBB');
+      answers = [[422, { code: 'trial_seat_unavailable', error: 'This seat is unavailable.' }], reply];
+      await click(connect);
+      assert.deepEqual(calls.map(call => call[1]), ['GET', 'POST', 'GET']);
+      assert.equal(input.value, 'AAAA-BBBB');
+      assert.equal(section.querySelector('#company-trial').checked, true);
+      assert.equal(select.value, '');
+      assert.equal(connect.disabled, true);
+      if (reply[0] === 0) assert.equal(select.disabled, true);
+      else {
+        assert.ok(select.textContent.includes(reply[1].trialSeats[0].project.name));
+        await choose(select, chosen.id);
+        assert.equal(connect.disabled, false);
+      }
+      assert.equal(calls.length, 3);
+    } finally { await React.act(async () => root.unmount()); }
+  }
+});
+
+test('a personal connection succeeds independently of an unfinished company trial', async () => {
+  const root = await render([], [200, manage]);
+  try {
+    const section = companySection(), input = document.querySelector('#runner-code');
+    await click(section.querySelector('#company-trial'));
+    const select = section.querySelector('#company-trial-seat');
+    await choose(select, chosen.id);
+    await type(section.querySelector('#company-runner-code'), 'AAAA-BBBB');
+    await type(input, 'k7qf-m2xd');
+    answers = [[201, { runner: mac, replaced: [] }], [200, { ...manage, runners: [mac] }]];
+    await click(button('Connect'));
+    assert.deepEqual(calls[1][2], { code: 'k7qf-m2xd' });
+    assert.equal(input.value, '');
+    assert.equal(notices.at(-1).title, 'mac is connected');
+    assert.doesNotMatch(notices.at(-1).description, /One run/);
+    assert.equal(select.value, chosen.id);
+    assert.equal(section.querySelector('#company-runner-code').value, 'AAAA-BBBB');
   } finally { await React.act(async () => root.unmount()); }
 });
 
@@ -153,6 +201,28 @@ test('a lost response refreshes the runner list without resubmitting or widening
     assert.equal(action(section, 'Connect').disabled, true);
     assert.equal(section.querySelector('#company-trial').checked, true);
     assert.equal(section.querySelector('#company-all').checked, false);
+  } finally { await React.act(async () => root.unmount()); }
+});
+
+test('a lost reply and a broken list response keep the connection unconfirmed', async () => {
+  const root = await render([], [200, manage]);
+  try {
+    const section = companySection(), connect = action(section, 'Connect');
+    await click(section.querySelector('#company-trial'));
+    await choose(section.querySelector('#company-trial-seat'), chosen.id);
+    await type(section.querySelector('#company-runner-code'), 'AAAA-BBBB');
+    answers = [[0], [200]];
+    await click(connect);
+    assert.deepEqual(calls.map(call => call[1]), ['GET', 'POST', 'GET']);
+    assert.match(notices.at(-1).description, /unconfirmed/);
+    assert.doesNotMatch(section.textContent, /No company runner is connected/);
+    assert.match(section.textContent, /Company runners could not be verified/);
+    assert.equal(connect.disabled, true);
+    assert.equal(section.querySelector('#company-runner-code').value, 'AAAA-BBBB');
+    assert.equal(section.querySelector('#company-trial').checked, true);
+    await click(section.querySelector('#company-all'));
+    assert.equal(connect.disabled, true);
+    assert.equal(calls.length, 3);
   } finally { await React.act(async () => root.unmount()); }
 });
 

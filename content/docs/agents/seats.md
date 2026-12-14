@@ -285,7 +285,7 @@ The rules:
 
 ## Placed by room
 
-Room is the percentage of allowance left for a seat. When several runners serve it, Collab uses the [largest eligible reading](/docs/agents/runner-contract#report-room). A one-seat trial supplies room only for its selected seat, and only until the first run starts. Other runners can still serve that seat.
+Room is the percentage of allowance left for a seat. When several runners serve it, Collab uses the [largest eligible reading](/docs/agents/runner-contract#report-room). With trial capacity support, a one-seat trial supplies room only for its selected seat, and only until the first run starts. Other runners can still serve that seat.
 
 Collab puts the seats of one role in one order. The lead reads that order, and Collab places review, security and release requests by it.
 
@@ -353,6 +353,8 @@ How the 10 minutes are counted:
 | Its runner reports no room (a figure of 0), or the runner said `paused` or `disk_full` | The start of the current no-room spell. A later call that gives the seat room ends it; a fresh zero after the previous figure became unknown also starts a new spell. |
 | The runner is offline | Its last call. Offline already means 10 minutes of silence, so nothing more is waited for. |
 | No runner is connected | When the last runner was removed, or when the seat was made, whichever is later. |
+
+**Wait for the trial capacity release.** The timing rules and examples below apply only after that release.
 
 A **one-seat trial** stops supplying room when it starts its run. If that leaves the seat with no room, count from that checkout even if another runner went offline earlier. The usual waits are 10 minutes for unstarted work and 30 minutes for eligible started work. If another runner keeps the seat available, work stays put. Start a new wait if the seat later loses that capacity.
 
@@ -535,7 +537,7 @@ The reply contains the finished `run` and `statusUnmapped`.
 - The exit note is on the issue's timeline and is found by search. `usage` has the fields a managed worker reports and is returned with the run.
 - The issue is offered again according to [the inbox rules](#what-a-seat-works-on-next), including its current status.
 - A finish is accepted from the session that holds the run, while the run is running or waiting and the issue is still assigned to the caller. Otherwise it gets `409 run_fenced` and changes neither the run nor the issue. If the generation matches and the run had not finished, the note is kept on the timeline as a late exit note.
-- A release seat can finish the other release requests of one release with the same call: `"alsoFinish": ["<key>", ...]`, at most 20, with outcome `done`. Each must be assigned to the seat, in a to do status and without an open run. Each gets a finished run with the same note. If one cannot be finished, the whole finish is refused and nothing changes; `409 already_running` names an issue that has a run.
+- Outside a [one-seat trial](/docs/agents/runner-contract#finish-the-run-patch-runsid), a release seat can finish 1 to 20 other requests for the same release by sending `"alsoFinish": ["<key>", ...]` with outcome `done`. Each must be assigned to the seat, in a to do status and without an open run. Each gets a finished run with the same note. If one cannot be finished, the whole finish is refused and nothing changes. `409 already_running` names an issue that has a run.
 
 The issue's **Activity** tab shows the open run above the timeline: who is working the issue and since when. See [Give a seat work](/docs/agents/give-a-seat-work) for how finished and lost runs appear on the timeline.
 

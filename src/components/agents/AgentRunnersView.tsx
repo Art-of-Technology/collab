@@ -20,7 +20,7 @@ interface TrialSeat { id: string; name: string; role: string; project: { id: str
 const seatLabel = (seat: TrialSeat) => [seat.project?.name ?? 'Whole workspace', seat.name, seat.role].join(' · ');
 interface RunnerList {
   runners: (Runner & { ownerId: string; ownerName: string | null })[];
-  company: (Runner & { state: string | null })[];
+  company: (Runner & { state: string | null })[] | null;
   mayManageCompany: boolean;
   trialSeats?: TrialSeat[];
 }
@@ -43,10 +43,9 @@ function Runners({ workspaceId, me, people }: Props) {
   const runners = list?.runners ?? null;
   const [companyCode, setCompanyCode] = useState('');
   const [scope, setScope] = useState<'trial' | 'all' | null>(null);
-  const [seatId, setSeatId] = useState('');
+  const [selected, setSelected] = useState<TrialSeat | null>(null);
   const choices = list?.mayManageCompany ? list.trialSeats ?? [] : [];
-  const selected = scope === 'trial' ? choices.find(seat => seat.id === seatId) : undefined;
-  const ready = list?.mayManageCompany && (scope === 'all' || selected) && companyCode.replace(/[^a-z0-9]/gi, '').length >= 8;
+  const ready = list?.mayManageCompany && list.company !== null && (scope === 'all' || selected) && companyCode.replace(/[^a-z0-9]/gi, '').length >= 8;
   const [code, setCode] = useState('');
   const [ownerId, setOwnerId] = useState(me);
   const [busy, setBusy] = useState(false);
@@ -55,9 +54,17 @@ function Runners({ workspaceId, me, people }: Props) {
   const failed = (description: string) => toast({ title: 'Error', description, variant: 'destructive' });
 
   const load = useCallback(async () => {
-    const response = await fetch(url).catch(() => null);
-    if (response?.ok) setList(await response.json());
-    else failed('The runners could not be loaded.');
+    const next: RunnerList | null = await fetch(url).then(r => r.ok ? r.json() : null).catch(() => null);
+    if (!next || !Array.isArray(next.runners) || (next.mayManageCompany && !Array.isArray(next.company))) {
+      setSelected(null);
+      setList(current => current && { ...current, company: null, trialSeats: undefined });
+      failed('The runners could not be loaded. Refresh the page before trying again.');
+      return;
+    }
+    setList(next);
+    setSelected(previous => previous && next.mayManageCompany && next.trialSeats?.some(seat =>
+      seat.id === previous.id && seat.name === previous.name && seat.role === previous.role &&
+      seat.project?.id === previous.project?.id && seat.project?.name === previous.project?.name) ? previous : null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url]);
   useEffect(() => { void load(); }, [load]);
@@ -68,8 +75,9 @@ function Runners({ workspaceId, me, people }: Props) {
       const response = await request;
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
-        if (connectingCompany && response.status >= 500) await load();
-        failed(body.error ?? fallback);
+        if (connectingCompany && response.status === 422) setSelected(null);
+        if (connectingCompany && (response.status === 422 || response.status >= 500)) await load();
+        failed(body?.error ?? fallback);
         return null;
       }
       await load();
@@ -93,16 +101,16 @@ function Runners({ workspaceId, me, people }: Props) {
     const body = await call(fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(request) }), 'Connection unconfirmed. Check the runner list before trying again.', company);
     if (!body) return;
-    if (selected && body.runner.trial?.seatId !== selected.id) {
+    if (company && selected && body.runner.trial?.seatId !== selected.id) {
       failed('The runner did not confirm the selected trial seat. Remove the connection before using it.');
       return;
     }
     if (company) {
       setCompanyCode('');
-      setSeatId('');
+      setSelected(null);
       setScope(null);
     } else setCode('');
-    if (selected) {
+    if (company && selected) {
       toast({ title: `${body.runner.name} is connected`, description: `One run for ${seatLabel(selected)}.` });
       return;
     }
@@ -198,7 +206,7 @@ function Runners({ workspaceId, me, people }: Props) {
                 <span className="text-muted-foreground dark:text-collab-400">One run for the seat you choose. The first start uses the trial, even if the run stops early.</span></span>
             </label>
             <label className="flex cursor-pointer items-start gap-3 rounded-md border p-3 text-sm has-[:checked]:border-blue-600 dark:has-[:checked]:border-blue-400 has-[:checked]:bg-muted/40">
-              <input id="company-all" type="radio" name="company-scope" checked={scope === 'all'} onChange={() => { setScope('all'); setSeatId(''); }}
+              <input id="company-all" type="radio" name="company-scope" checked={scope === 'all'} onChange={() => { setScope('all'); setSelected(null); }}
                 className="mt-1 h-4 w-4 shrink-0 accent-blue-700 focus-visible:ring-2 focus-visible:ring-blue-600 dark:accent-blue-400" />
               <span><span className="block font-medium">All eligible seats</span>
                 <span className="text-muted-foreground dark:text-collab-400">The runner can work every eligible seat across this workspace, including seats added later.</span></span>
@@ -206,7 +214,7 @@ function Runners({ workspaceId, me, people }: Props) {
           </div>
           {scope === 'trial' && <div className="min-w-0 space-y-2 pt-2">
             <Label htmlFor="company-trial-seat">Trial seat</Label>
-            <select id="company-trial-seat" required value={selected?.id ?? ''} onChange={event => setSeatId(event.target.value)}
+            <select id="company-trial-seat" required value={selected?.id ?? ''} onChange={event => setSelected(choices.find(seat => seat.id === event.target.value) ?? null)}
               className="block h-10 w-full min-w-0 max-w-full rounded-md border border-input bg-background px-3 text-sm focus-visible:ring-2 focus-visible:ring-blue-600"
               disabled={!choices.length}>
               <option value="">Choose one seat</option>
@@ -215,8 +223,9 @@ function Runners({ workspaceId, me, people }: Props) {
             <p role="status" className="break-words text-sm text-muted-foreground dark:text-collab-400">
               {selected ? <><strong className="font-medium text-foreground">{seatLabel(selected)}</strong>
                 <span className="block break-all font-mono text-xs">{selected.id}</span></>
-                : !choices.length ? 'No eligible seats. Check that a runner-managed seat has an active owner and an active project.'
-                  : seatId ? 'The previous seat is unavailable. Choose another seat to continue.' : 'Check the project, seat and role before connecting.'}
+                : !list.trialSeats ? 'Refresh the page to check eligible seats.'
+                  : !choices.length ? 'No eligible seats. Check that a runner-managed seat has an active owner and an active project.'
+                    : 'Check the project, seat and role before connecting.'}
             </p>
           </div>}
         </fieldset>
@@ -229,7 +238,9 @@ function Runners({ workspaceId, me, people }: Props) {
           <Button type="submit" variant="primary" className="bg-blue-700 hover:bg-blue-800" disabled={busy || !ready}>Connect</Button>
         </div>
       </form>}
-      {list && (!list.company?.length
+      {list && (list.company === null
+        ? <p role="status" className="rounded-lg border p-4 text-sm">Company runners could not be verified. Refresh the page before connecting again.</p>
+        : !list.company?.length
         ? <p className="rounded-lg border p-6 text-sm text-muted-foreground dark:text-collab-400">No company runner is connected yet.</p>
         : <div className="overflow-x-auto rounded-lg border">
           <table className="block w-full text-left text-sm lg:table">
