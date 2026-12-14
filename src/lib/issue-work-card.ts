@@ -92,7 +92,10 @@ const startsNothing = (value: string) => /^nothing\b/i.test(value);
 const ISSUE_KEY = /\b[A-Z][A-Z0-9]{1,9}-[A-Z]{0,4}\d{1,7}\b/g;
 // Anything written like an issue key, so a key that is not one is noticed instead of left out.
 const KEY_LIKE = /\b[A-Z][A-Za-z0-9]*-[A-Za-z]*\d+\b/g;
-const INTERFACE = /(?<![\w@.])[A-Za-z][A-Za-z0-9]{0,63}@\d{1,6}(?![\w@])/g;
+// An interface version, Name@N, as in Card@1.
+const INTERFACE = /^[A-Za-z][A-Za-z0-9]{0,63}@\d{1,6}$/;
+// Anything written like an interface, so one that is not a supported Name@N is noticed instead of left out.
+const INTERFACE_LIKE = /[\w.-]+@[\w.@-]+/g;
 const CONTEXT_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 // A path that leaves the repository: absolute, a parent step (even with punctuation after it), a URL or a backslash.
@@ -142,9 +145,11 @@ function readContext(lines: Item[]) {
   const match = /^([^.\s]+)\s*\.\s*May change:\s*([\s\S]*)$/i.exec(value);
   if (!match || unfilled(value) || !CONTEXT_NAME.test(match[1]) || match[1].length > 64) return null;
   const change = match[2].trim();
-  if (/^nothing\b/i.test(change)) return { context: match[1], mode: 'no-write' as const, paths: [] };
   const paths = changedPaths(change);
-  return paths && paths.length ? { context: match[1], mode: 'write' as const, paths } : null;
+  if (!paths) return null;
+  // "Nothing" beside a declared path contradicts itself, so neither reading is taken.
+  if (/^nothing\b/i.test(change)) return paths.length ? null : { context: match[1], mode: 'no-write' as const, paths };
+  return paths.length ? { context: match[1], mode: 'write' as const, paths } : null;
 }
 
 function readNeeds(lines: Item[]) {
@@ -159,7 +164,8 @@ function readNeeds(lines: Item[]) {
 function readInterfaces(lines: Item[]) {
   if (lines.length > 1) return null;
   const value = lines.length ? labelled(lines[0].text)!.value : '';
-  return [...new Set(value.match(INTERFACE) ?? [])];
+  const interfaces = (value.match(INTERFACE_LIKE) ?? []).map(token => token.replace(/[.-]+$/, ''));
+  return interfaces.every(name => INTERFACE.test(name)) ? [...new Set(interfaces)] : null;
 }
 
 function readTests(lines: Item[], items: Item[]) {
@@ -230,7 +236,9 @@ export function readWorkCard(description: unknown, trusted: WorkCardTrusted): Wo
   const produces = readInterfaces(lines.produces);
   const found: Record<WorkCardField, unknown> = { context, needs, tests, size };
   const missing = WORK_CARD_FIELDS.filter(field => found[field] === null);
-  if (missing.length || !context || !needs || !tests || size === null || !consumes || !produces) return fail('incomplete', missing);
+  if (missing.length || !context || !needs || !tests || size === null) return fail('incomplete', missing);
+  // Consumes and Produces may be left out, but one written that cannot be read spoils the card.
+  if (!consumes || !produces) return fail('unreadable');
 
   return {
     ok: true,
