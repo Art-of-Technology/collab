@@ -186,6 +186,32 @@ test('a read tool reaches its API route with the same credentials, the workspace
     authorization: 'Bearer full', body: undefined, params: {}, user: 'agent', workspace: 'w1' }]);
 });
 
+test('search follows nextOffset beyond 50000 and rejects offsets outside the API range', async () => {
+  const f = fixture();
+  f.respond['GET search'] = () => Response.json({ pagination: { nextOffset: f.calls.at(-1).query.offset === '50000' ? 50001 : null } });
+  const search = offset => f.call('full', 'search', { query: 'release', offset });
+  const first = await search(50000);
+  assert.equal(first.data.pagination.nextOffset, 50001);
+  const next = await search(first.data.pagination.nextOffset);
+  assert.equal(next.isError, false);
+  assert.equal(f.calls[1].query.offset, '50001');
+  assert.equal(next.data.pagination.nextOffset, null);
+  assert.equal((await search(Number.MAX_SAFE_INTEGER - 50)).isError, false);
+  for (const offset of [-1, 1.5, Number.MAX_SAFE_INTEGER - 49]) {
+    assert.equal((await search(offset)).isError, true);
+  }
+  assert.equal(f.calls.length, 3);
+});
+
+test('folder and context offsets remain capped at 50000', async () => {
+  const f = fixture();
+  for (const [name, args] of Object.entries({ folders_list: {}, folders_get: { id: 'folder1' }, context_get: { projectId: 'p1' } })) {
+    assert.equal((await f.call('full', name, { ...args, offset: 50000 })).isError, false);
+    assert.equal((await f.call('full', name, { ...args, offset: 50001 })).isError, true);
+  }
+  assert.equal(f.calls.length, 3);
+});
+
 test('a write tool sends exactly its arguments as the body, and path arguments become route parameters', async () => {
   const f = fixture();
   const created = await f.call('full', 'issues_create', { workspaceId: 'w1', title: 'Fix login', projectId: 'p1', labels: ['label-1'], priority: 'high' });
