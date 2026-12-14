@@ -205,7 +205,11 @@ test('search follows nextOffset beyond 50000 and rejects offsets outside the API
 
 test('folder and context offsets remain capped at 50000', async () => {
   const f = fixture();
+  const listed = await f.modern('full', 'tools/list');
+  const maxOffset = name => listed.body.result.tools.find(tool => tool.name === name).inputSchema.properties.offset.maximum;
+  assert.equal(maxOffset('search'), Number.MAX_SAFE_INTEGER - 50);
   for (const [name, args] of Object.entries({ folders_list: {}, folders_get: { id: 'folder1' }, context_get: { projectId: 'p1' } })) {
+    assert.equal(maxOffset(name), 50000, name);
     assert.equal((await f.call('full', name, { ...args, offset: 50000 })).isError, false);
     assert.equal((await f.call('full', name, { ...args, offset: 50001 })).isError, true);
   }
