@@ -53,7 +53,8 @@ test('seat setup: one command gives an existing project its seats and switches i
     return true;
   });
   const plain = value => JSON.parse(JSON.stringify(value));
-  const preview = async (context, project) => plain(await setup.seatSetupState(context, project));
+  const older = ['developer', 'reviewer', 'release', 'security'];
+  const preview = async (context, project, input = {}) => plain(await setup.seatSetupState(context, project, input));
   const apply = async (context, project, input = {}) => plain(await setup.setupSeats(context, project, input));
   const admit = async name => {
     const started = await runners.startPairing(name);
@@ -97,8 +98,9 @@ test('seat setup: one command gives an existing project its seats and switches i
     assert.deepEqual(seen.project, { id: S, name: 'Seatlense', issuePrefix: 'SE', mode: 'handoffs' });
     assert.deepEqual(seen.seats.map(seat => [seat.role, seat.name, seat.exists]), [
       ['developer', 'Seatlense Developer', false], ['reviewer', 'Seatlense Reviewer', false],
-      ['release', 'Seatlense Release', false], ['security', 'Seatlense Security', false]]);
-    assert.deepEqual(seen.missing, ['developer', 'reviewer', 'release', 'security']);
+      ['release', 'Seatlense Release', false], ['security', 'Seatlense Security', false],
+      ['lead', 'Seatlense Lead', false], ['planner', 'Workspace Planner', false]]);
+    assert.deepEqual(seen.missing, [...older, 'lead', 'planner']);
     assert.deepEqual([seen.runner.name, seen.runner.yours], ['mac', false]);
     assert.deepEqual(seen.claims.map(claim => [claim.issueKey, claim.agent]), [['SE-1', 'worker']]);
     // Read twice over, nothing was made and the project still gives agents work by handoffs.
@@ -115,7 +117,7 @@ test('seat setup: one command gives an existing project its seats and switches i
   });
 
   await t.test('it creates the missing seats for the runner, switches the project and carries the claims over', async () => {
-    const done = await apply(asPerson(owner), 'SE');
+    const done = await apply(asPerson(owner), 'SE', { roles: older });
     assert.deepEqual(done.created, ['Seatlense Developer', 'Seatlense Reviewer', 'Seatlense Release', 'Seatlense Security']);
     assert.deepEqual([done.project.mode, done.carriedOver], ['seats', ['SE-1']]);
     assert.deepEqual((await seatRows(S)).map(seat => [seat.role, seat.byRunner, seat.ownerId, seat.isDefault]),
@@ -140,7 +142,7 @@ test('seat setup: one command gives an existing project its seats and switches i
   await t.test('the runner fetches each seat, and the reply then says which it has', async () => {
     const fetched = plain(await runners.fetchSeats(credential, []));
     assert.deepEqual(fetched.seats.map(seat => seat.name).sort(), ['Seatlense Developer', 'Seatlense Release', 'Seatlense Reviewer', 'Seatlense Security']);
-    const again = await apply(asPerson(owner), 'SE');
+    const again = await apply(asPerson(owner), 'SE', { roles: older });
     assert.deepEqual([again.created, again.carriedOver], [[], []]);
     assert.deepEqual(again.seats.map(seat => [seat.role, seat.runner, seat.state]),
       [['developer', 'mac', 'held'], ['release', 'mac', 'held'], ['reviewer', 'mac', 'held'], ['security', 'mac', 'held']]);
@@ -169,12 +171,12 @@ test('seat setup: one command gives an existing project its seats and switches i
   await t.test('a seat of a role that already exists is left alone, whoever made it', async () => {
     const made = await seats.createSeat({ workspaceId: 'w', actorId: owner, projectId: E, role: 'release', ownerId: person, name: 'Local release', expiresInDays: 30 });
     assert.ok(made.token.token, 'made by hand, with a token a person saw');
-    const seen = await preview(asPerson(person), 'EL');
+    const seen = await preview(asPerson(person), 'EL', { roles: older });
     assert.deepEqual(seen.seats.map(seat => [seat.role, seat.name, seat.exists]), [
       ['developer', 'Elsewhere Developer', false], ['reviewer', 'Elsewhere Reviewer', false],
       ['release', 'Local release', true], ['security', 'Elsewhere Security', false]]);
     assert.equal(seen.runner.yours, true);
-    const done = await apply(asPerson(person), 'EL');
+    const done = await apply(asPerson(person), 'EL', { roles: older });
     assert.deepEqual(done.created, ['Elsewhere Developer', 'Elsewhere Reviewer', 'Elsewhere Security']);
     assert.deepEqual((await seatRows(E)).map(seat => [seat.role, seat.name, seat.byRunner]),
       [['developer', 'Elsewhere Developer', true], ['release', 'Local release', false], ['reviewer', 'Elsewhere Reviewer', true], ['security', 'Elsewhere Security', true]]);
@@ -206,4 +208,78 @@ test('seat setup: one command gives an existing project its seats and switches i
     });
   });
 
+  const defaults = [...older, 'lead', 'planner'];
+  const fresh = async (workspaceId, userId = owner) => {
+    await prisma.workspace.create({ data: { id: workspaceId, name: workspaceId, slug: workspaceId, ownerId: owner } });
+    await prisma.workspaceMember.create({ data: { workspaceId, userId: person } });
+    const started = await runners.startPairing(workspaceId);
+    await runners.admitRunner({ workspaceId, actorId: owner, code: started.code, ownerId: userId });
+    const project = async name => prisma.project.create({ data: { workspaceId, name, slug: name.toLowerCase(), issuePrefix: name.toUpperCase(),
+      statuses: { create: ['to_do', 'in_progress', 'done'].map((status, order) => ({ name: status, displayName: status, category: status, order })) } } });
+    const alpha = await project('Alpha');
+    const context = { ...asPerson(userId), workspace: { id: workspaceId } };
+    const rows = () => prisma.agentSeat.findMany({ where: { workspaceId, retiredAt: null }, orderBy: { name: 'asc' } });
+    return { context, alpha, project, rows };
+  };
+
+  await t.test('default setup makes six seats', async () => {
+    const { context, alpha, rows } = await fresh('empty');
+    assert.deepEqual([...setup.SETUP_ROLES], defaults);
+    assert.deepEqual((await preview(context, alpha.id)).missing, defaults);
+    const names = ['Alpha Developer', 'Alpha Reviewer', 'Alpha Release', 'Alpha Security', 'Alpha Lead', 'Workspace Planner'];
+    assert.deepEqual((await apply(context, alpha.id)).created, names);
+    const made = await rows();
+    assert.deepEqual(made.map(row => row.name), names.sort());
+    assert.ok(made.every(row => row.byRunner && row.ownerId === owner && row.projectId === (row.role === 'planner' ? null : alpha.id)));
+  });
+
+  await t.test('a project with the four older seats gets only a lead and the planner', async () => {
+    const { context, alpha, rows } = await fresh('older');
+    await apply(context, alpha.id, { roles: older });
+    const before = await rows();
+    assert.equal(before.length, 4);
+    assert.deepEqual((await preview(context, alpha.id)).missing, ['lead', 'planner']);
+    assert.deepEqual((await apply(context, alpha.id)).created, ['Alpha Lead', 'Workspace Planner']);
+    assert.deepEqual((await rows()).filter(row => older.includes(row.role)), before);
+  });
+
+  await t.test('an existing lead or planner is kept', async () => {
+    const { context, alpha, rows } = await fresh('local');
+    for (const [role, name] of [['lead', 'Boss'], ['planner', 'Alpha Planner']]) {
+      await seats.createSeat({ workspaceId: 'local', actorId: owner, projectId: alpha.id, role, name, ownerId: owner, byRunner: true, expiresInDays: 30 });
+    }
+    const seen = await preview(context, alpha.id);
+    assert.deepEqual(seen.seats.filter(row => row.exists).map(row => row.name), ['Boss', 'Alpha Planner']);
+    assert.deepEqual((await apply(context, alpha.id)).created, ['Alpha Developer', 'Alpha Reviewer', 'Alpha Release', 'Alpha Security']);
+    assert.deepEqual((await rows()).filter(row => !older.includes(row.role)).map(row => row.name), ['Alpha Planner', 'Boss']);
+  });
+
+  await t.test('a second project gets no second planner', async () => {
+    const { context, alpha, project, rows } = await fresh('shared');
+    await apply(context, alpha.id);
+    const beta = await project('Beta');
+    assert.deepEqual((await apply(context, beta.id)).created, ['Beta Developer', 'Beta Reviewer', 'Beta Release', 'Beta Security', 'Beta Lead']);
+    assert.deepEqual((await rows()).filter(row => row.role === 'planner').map(row => row.projectId), [null]);
+  });
+
+  await t.test('without the workspace permission the default setup leaves the planner out', async () => {
+    const { context, alpha, rows } = await fresh('limited', person);
+    const seen = await preview(context, alpha.id);
+    assert.equal(seen.blocked, null);
+    assert.deepEqual(seen.missing, [...older, 'lead']);
+    const planner = seen.seats.find(row => row.role === 'planner');
+    assert.equal(planner.create, false);
+    assert.match(planner.reason, /permission to manage workspace permissions/);
+    assert.equal((await apply(context, alpha.id)).created.length, 5);
+    assert.deepEqual((await rows()).map(row => row.role).sort(), [...older, 'lead'].sort());
+    assert.deepEqual((await preview(context, alpha.id)).missing, []);
+  });
+
+  await t.test('naming planner in --roles without the permission is still refused', async () => {
+    const { context, alpha, rows } = await fresh('explicit', person);
+    const input = { roles: ['planner'] };
+    assert.equal((await setup.seatSetupState(context, alpha.id, input)).blocked, 'workspace_scope_forbidden');
+    await refuses(apply(context, alpha.id, input), 'workspace_scope_forbidden', 403);
+    assert.deepEqual(await rows(), []);
+  });
 });
