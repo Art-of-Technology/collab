@@ -374,10 +374,12 @@ test('runs: checkout, the lease, lost runs and who may clear them', async t => {
     assert.equal((await checkout(personToken, target))[0], 200);
   });
 
-  const waitForBlocked = async (pid, lock = '') => {
+  const waitForBlocked = async (tx, pid, lock = '') => {
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
-      const rows = await raw.$queryRaw`SELECT pid FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid)) AND query LIKE ${`%${lock}%`}`;
+      await tx.$executeRaw`SELECT pg_stat_clear_snapshot()`;
+      const rows = await tx.$queryRaw`SELECT pid FROM pg_locks JOIN pg_stat_activity USING (pid)
+        WHERE NOT granted AND ${pid} = ANY(pg_blocking_pids(pid)) AND query LIKE ${`%${lock}%`}`;
       if (rows.length) return rows[0].pid;
       await new Promise(resolve => setTimeout(resolve, 20));
     }
@@ -385,7 +387,7 @@ test('runs: checkout, the lease, lost runs and who may clear them', async t => {
   };
   const waitForCheckout = async (tx, lock) => {
     const [{ pid }] = await tx.$queryRaw`SELECT pg_backend_pid() AS pid`;
-    return waitForBlocked(pid, lock);
+    return waitForBlocked(tx, pid, lock);
   };
 
   /** Holds `change` open in a transaction, starts a checkout, shows it waits on `lock`, then lets the change commit. */
@@ -687,7 +689,7 @@ test('runs: checkout, the lease, lost runs and who may clear them', async t => {
           const firstPid = await waitForCheckout(tx, '"Project"');
           if (first === 'checkout') switching = carry();
           else taking = checkout(trial.token, target);
-          await waitForBlocked(firstPid, 'pg_advisory_xact_lock');
+          await waitForBlocked(tx, firstPid, 'pg_advisory_xact_lock');
         }, { timeout: 15000 });
         const [reply, result] = await Promise.all([taking, switching]);
         const { trialUsedAt } = await raw.agentRunner.findUniqueOrThrow({ where: { id: trial.runner.id } });
