@@ -44,6 +44,7 @@ async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: { 
     SELECT r."trialUsedAt" AS "usedAt", s."userId", s."ownerId",
       (SELECT MAX(j."leaseUntil") FROM "AgentRun" j
         JOIN "Issue" i ON i.id = j."issueId" AND i."deletedAt" IS NULL
+        JOIN "Project" p ON p.id = i."projectId" AND p."workspaceId" = r."workspaceId" AND p."isArchived" IS NOT TRUE
         WHERE j."runnerId" = r.id AND j."seatId" = r."trialSeatId"
         AND j."endedAt" IS NULL AND j.state IN ('running', 'waiting')) AS "leaseUntil"
     FROM "AgentRunner" r
@@ -450,6 +451,7 @@ export async function fetchSeats(credential: string, have: string[],
   }
 
   const { trialSeatId } = runner;
+  if (trialSeatId && (await retiredTrials(prisma, [runner.id])).has(runner.id)) throw refused();
   const mine = eligibleSeats(workspaceId, ownerId, trialSeatId);
   const seats = await prisma.agentSeat.findMany({ where: mine, orderBy: { createdAt: 'asc' },
     select: { id: true, userId: true, ownerId: true, name: true, role: true, project: { select: { id: true, name: true, issuePrefix: true } } } });
@@ -459,17 +461,13 @@ export async function fetchSeats(credential: string, have: string[],
   const renewFrom = new Date(now.getTime() + RUNNER_RENEW_DAYS * 86_400_000);
   let answer = [];
   let issuedTrialTokenId: string | null = null;
-  const deliver = !trialSeatId || (await trialDelivery(prisma, runner.id, trialSeatId)).deliver;
   for (const { userId, ownerId: seatOwner, ...details } of seats) {
     if (!seatOwner) continue;
     // A company runner can hold seats owned by different people. A personal runner already names its owner.
     const seat = company ? { ...details, ownerId: seatOwner } : details;
     // The newest of the seat's tokens that the runner says it holds.
     const kept = held.find(token => token.userId === userId && have.includes(token.id));
-    // An extension committed during the first read may only be visible on the final read.
-    // Keep an existing seat as a candidate without minting on an inactive lease.
-    if (!deliver && !kept) continue;
-    if (kept && (!deliver || (kept.tokenExpiresAt && kept.tokenExpiresAt > renewFrom))) {
+    if (kept?.tokenExpiresAt && kept.tokenExpiresAt > renewFrom) {
       answer.push({ ...seat, tokenId: kept.id, expiresAt: kept.tokenExpiresAt });
       continue;
     }
