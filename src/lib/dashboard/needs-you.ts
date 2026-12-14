@@ -1,4 +1,5 @@
 import 'server-only';
+import { createHash } from 'crypto';
 import type { Prisma } from '@prisma/client';
 import { waitsOn } from '@/lib/agent-heartbeat';
 import { AUTOMATIC_RUN_LIMIT, automaticRunCounts, NOT_DONE } from '@/lib/agent-runs';
@@ -196,12 +197,14 @@ async function heartbeatCandidates(workspaceId: string, readableIssues: Prisma.I
 }
 
 export async function loadNeedsYou({
-  actorId, workspaceId, scope, kind, now = new Date(),
+  actorId, workspaceId, scope, kind, offset = 0, prefixHash, now = new Date(),
 }: {
   actorId: string;
   workspaceId: string;
   scope: DashboardScope;
   kind?: NeedsYouFilter;
+  offset?: number;
+  prefixHash?: string;
   now?: Date;
 }): Promise<NeedsYouOverview> {
   if (!actorId || !workspaceId) return { kind: 'denied' };
@@ -533,9 +536,14 @@ export async function loadNeedsYou({
       byProject.set(projectId, (byProject.get(projectId) ?? 0) + 1);
     }
     const oldest = rows.find(row => row.ask !== 'none');
-    const items = rows.filter(row => !kind || filterOf(row.kind) === kind)
+    const matching = rows.filter(row => !kind || filterOf(row.kind) === kind)
       .sort((a, b) => kindOrder[a.kind] - kindOrder[b.kind] || Number(a.ask === 'none') - Number(b.ask === 'none')
-        || (a.dueDate ?? a.since).localeCompare(b.dueDate ?? b.since) || a.id.localeCompare(b.id)).slice(0, 20);
+        || (a.dueDate ?? a.since).localeCompare(b.dueDate ?? b.since) || a.id.localeCompare(b.id));
+    // A replacement earlier in the list can leave both counts and the last visible ID unchanged.
+    const fingerprint = (end: number) => createHash('sha256').update(JSON.stringify(
+      matching.slice(0, end).map(row => [row.id, row.runId, row.since, row.dueDate]),
+    )).digest('hex');
+    const items = offset === 0 || fingerprint(offset) === prefixHash ? matching.slice(offset, offset + 20) : [];
     const reviewProjects = [...new Set(items.filter(item => item.kind === 'review').map(item => item.issue.project.id))];
     const repoProjects = { ...projectWhere, id: { in: reviewProjects } } satisfies Prisma.ProjectWhereInput;
     const [connections, github, assign, forgeBindings] = await Promise.all([
@@ -569,7 +577,7 @@ export async function loadNeedsYou({
     return {
       kind: 'ready', generatedAt: now.toISOString(),
       oldestQuestion: oldest?.seat ? { seatName: oldest.seat.name, since: oldest.since } : null,
-      items, counts, byProject: Object.fromEntries(byProject), waitingSeats: [...waitingSeats.values()],
+      items, prefixHash: fingerprint(offset + items.length), counts, byProject: Object.fromEntries(byProject), waitingSeats: [...waitingSeats.values()],
     };
   } catch {
     console.error('Workspace Needs you overview unavailable');

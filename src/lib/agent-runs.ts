@@ -23,7 +23,7 @@ export const LEASE_MS = 60_000;
 export const CHILD_IDLE_MS = 2 * 60 * 60_000;
 /** The states of a run whose session is taken to be alive. */
 const LIVE = ['running', 'waiting'];
-type Caller = Pick<AppAuthContext, 'user' | 'workspace'> & Partial<Pick<AppAuthContext, 'token'>>;
+type Caller = Pick<AppAuthContext, 'user' | 'workspace'> & Partial<Pick<AppAuthContext, 'token' | 'installation'>>;
 type DB = Prisma.TransactionClient | typeof prisma;
 const PRIORITIES = ['urgent', 'high', 'medium', 'low'];
 /** Inbox order: issues to resume, in review with something new, blocked with something new, then the rest. */
@@ -428,16 +428,21 @@ async function markLost(workspaceId: string) {
 
 const trialScope = () => new HandoffError('runner_trial_scope', 'This trial allows one run for the selected seat only', 403);
 
-// Runner reports take the runner before the seat. Lock only a scoped runner, in that same order.
-// Admission fixes the scope for life, so an ordinary runner cannot become a trial between reads.
-async function lockRunnerTrial(tx: Prisma.TransactionClient, workspaceId: string, runnerId?: string | null) {
+// Admission fixes the scope for life, so only trial runners need a lock here.
+// Token renewal locks the account before the runner. Runner reports lock the runner before the seat.
+// Take the project advisory lock before the issue to match mode switches that carry over claims.
+async function lockRunnerTrial(tx: Prisma.TransactionClient, context: Caller, projectId: string) {
+  const runnerId = context.token?.runnerId;
   if (!runnerId) return;
-  const [trial] = await tx.$queryRaw<{ id: string; workspaceId: string; trialSeatId: string; trialUsedAt: Date | null; removedAt: Date | null }[]>`
-    SELECT "id", "workspaceId", "trialSeatId", "trialUsedAt", "removedAt"
-    FROM "AgentRunner" WHERE "id" = ${runnerId} AND "trialSeatId" IS NOT NULL FOR UPDATE`;
-  if (!trial) return;
-  if (trial.workspaceId !== workspaceId || trial.removedAt) throw trialScope();
-  if (trial.trialUsedAt) throw new HandoffError('runner_trial_used', 'This runner has already started its trial run', 409);
+  const trial = await tx.agentRunner.findUnique({ where: { id: runnerId }, select: { id: true, workspaceId: true, trialSeatId: true } });
+  if (!trial?.trialSeatId) return;
+  if (trial.workspaceId !== context.workspace.id) throw trialScope();
+  await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${context.user.id} FOR KEY SHARE`;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext(${`agent-seat:${projectId}`}))`;
+  const [state] = await tx.$queryRaw<{ trialUsedAt: Date | null; removedAt: Date | null }[]>`
+    SELECT "trialUsedAt", "removedAt" FROM "AgentRunner" WHERE "id" = ${runnerId} FOR UPDATE`;
+  if (!state || state.removedAt) throw trialScope();
+  if (state.trialUsedAt) throw new HandoffError('runner_trial_used', 'This runner has already started its trial run', 409);
   return trial;
 }
 
@@ -446,11 +451,12 @@ async function lockRunnerTrial(tx: Prisma.TransactionClient, workspaceId: string
  * project, with a 60 second lease, or a person, with none. An agent token that is not a seat starts none. The issue
  * moves to its project's first "in progress" status unless it is in one or the project has none. The reply names the
  * repository of the issue's project, so the runner needs none of its own, or null where Collab works none out.
+ * The runner identified by the token spends its trial only when the run commits. A lost lease never restores it.
  */
 export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 'token'>, input: z.infer<typeof checkoutSchema>) {
   const me = context.user.id;
   await markLost(context.workspace.id);
-  const found = await prisma.issue.findFirst({ where: { workspaceId: context.workspace.id, OR: [{ id: input.issue }, { issueKey: input.issue }] }, select: { id: true } });
+  const found = await prisma.issue.findFirst({ where: { workspaceId: context.workspace.id, OR: [{ id: input.issue }, { issueKey: input.issue }] }, select: { id: true, projectId: true } });
   if (!found) throw new HandoffError('not_found', 'Issue not found', 404);
   // As on every other issue write: a Forge-connected project's issues change through its Forge board.
   await forgeGuard(found.id);
@@ -462,14 +468,19 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
     const started = await prisma.$transaction(async tx => {
       seatStarted = false;
       moved = null;
-      const trial = await lockRunnerTrial(tx, context.workspace.id, context.token?.runnerId);
+      const trial = await lockRunnerTrial(tx, context, found.projectId);
+      let trialExpiresAt: Date | undefined;
       // The seat's row, then the issue: the order retiring a seat takes them in. Held to the end, so a seat is not
       // retired and an issue is not reassigned between these checks and the run.
       await tx.$queryRaw`SELECT "id" FROM "AgentSeat" WHERE "userId" = ${me} FOR SHARE`;
-      await tx.$queryRaw`SELECT "id" FROM "Issue" WHERE "id" = ${found.id} FOR UPDATE`;
+      // Child creation may hold the project while referencing this parent. Keep that
+      // key share compatible while preventing reassignment of the issue under checkout.
+      if (trial) await tx.$queryRaw`SELECT "id" FROM "Issue" WHERE "id" = ${found.id} FOR NO KEY UPDATE`;
+      else await tx.$queryRaw`SELECT "id" FROM "Issue" WHERE "id" = ${found.id} FOR UPDATE`;
       const issue = await tx.issue.findFirst({ where: { id: found.id, workspaceId: context.workspace.id },
         select: { id: true, projectId: true, assigneeId: true, statusId: true, firstStartedAt: true, projectStatus: { select: { name: true, ...statusSelect.select } } } });
       if (!issue) throw new HandoffError('not_found', 'Issue not found', 404);
+      if (trial && issue.projectId !== found.projectId) throw trialScope();
       await seatWriteGuard(tx, context, issue.projectId);
       if (issue.assigneeId !== me) throw new HandoffError('not_assigned', 'Only the assignee of an issue starts a run on it', 403);
       const seat = await seatFor(tx, context);
@@ -477,14 +488,33 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
         if (!seat?.byRunner || !seat.ownerId || seat.id !== trial.trialSeatId || seat.workspaceId !== trial.workspaceId) throw trialScope();
         // A seat token can outlive a change in eligibility. Keep the project and the owner's
         // authority stable through the insert, including for seats of the whole workspace.
-        const eligible = await tx.$queryRaw<{ id: string }[]>`
-          SELECT p.id FROM "Project" p JOIN "Workspace" w ON p."workspaceId" = w.id
+        const [workspace] = await tx.$queryRaw<{ ownerId: string }[]>`
+          SELECT w."ownerId" FROM "Project" p JOIN "Workspace" w ON p."workspaceId" = w.id
           WHERE p.id = ${issue.projectId} AND w.id = ${trial.workspaceId} AND p."isArchived" IS NOT TRUE
-            AND (w."ownerId" = ${seat.ownerId} OR EXISTS (
-              SELECT 1 FROM "WorkspaceMember" m WHERE m."workspaceId" = w.id
-                AND m."userId" = ${seat.ownerId} AND m.status FOR SHARE
-            )) FOR SHARE OF p, w`;
-        if (!eligible.length) throw trialScope();
+          FOR SHARE OF p, w`;
+        if (!workspace) throw trialScope();
+        if (workspace.ownerId !== seat.ownerId) {
+          // A transfer can create the outgoing owner's membership while we wait for the workspace lock.
+          // Read it in a separate statement so that commit is visible.
+          const [member] = await tx.$queryRaw<{ id: string }[]>`
+            SELECT id FROM "WorkspaceMember" WHERE "workspaceId" = ${trial.workspaceId}
+              AND "userId" = ${seat.ownerId} AND status FOR SHARE`;
+          if (!member) throw trialScope();
+        }
+        // The virtual installation identifies the presented AppToken. The app's system status,
+        // the token and the seat account's membership can all change while checkout waits.
+        const installation = context.installation?.id;
+        if (context.app.slug !== AGENT_APP_SLUG || !installation?.startsWith('system_')) throw trialScope();
+        const [access] = await tx.$queryRaw<{ tokenExpiresAt: Date | null }[]>`
+          SELECT a."tokenExpiresAt" FROM "App" app
+          JOIN "AppToken" a ON a."appId" = app.id
+          JOIN "WorkspaceMember" m ON m."workspaceId" = a."workspaceId" AND m."userId" = a."userId"
+          WHERE app.id = ${context.app.id} AND app.slug = ${context.app.slug} AND app."isSystemApp" AND app.status = 'PUBLISHED'
+            AND a.id = ${installation.slice('system_'.length)} AND a."installationId" IS NULL
+            AND a."workspaceId" = ${trial.workspaceId} AND a."runnerId" = ${trial.id} AND a."userId" = ${me}
+            AND NOT a."isRevoked" AND m.status FOR SHARE OF app, a, m`;
+        if (!access?.tokenExpiresAt || access.tokenExpiresAt <= new Date()) throw trialScope();
+        trialExpiresAt = access.tokenExpiresAt;
       }
       // Runs are for seats and people; an agent without a seat would hold a run without a lease.
       if (!seat && context.app.slug === AGENT_APP_SLUG) throw new HandoffError('seat_required', 'An agent token takes an issue only as a seat', 403);
@@ -510,7 +540,10 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
       const reason = items[0]?.reason;
       if (!reason && capped(issue.id)) throw new HandoffError('automatic_run_limit', 'Three automatic runs already started in the last 24 hours', 409);
       const now = new Date();
-      if (trial) await tx.agentRunner.update({ where: { id: trial.id }, data: { trialUsedAt: now } });
+      if (trial) {
+        if (!trialExpiresAt || trialExpiresAt <= now) throw trialScope();
+        await tx.agentRunner.update({ where: { id: trial.id }, data: { trialUsedAt: now } });
+      }
       const run = await tx.agentRun.create({ data: { workspaceId: context.workspace.id, issueId: issue.id, seatId: seat?.id, userId: me, reason,
         runner: input.runner, runnerId: context.token?.runnerId ?? null, account: input.account, generation: input.generation,
         leaseUntil: seat ? new Date(now.getTime() + LEASE_MS) : null }, select: RUN });
@@ -553,7 +586,7 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
     }
     return started;
   } catch (error) {
-    // Different issues lock different rows, so two checkouts can pass the seat check together.
+    // The trial lock serializes one runner's checkouts. Different runners can still race for the same seat on different issues.
     const { code, meta } = error as Prisma.PrismaClientKnownRequestError;
     if (code === 'P2002') {
       if (Array.isArray(meta?.target) && meta.target.includes('seatId')) throw seatRunning();
@@ -587,7 +620,7 @@ export async function actOnRun(context: Caller, runId: string, input: z.infer<ty
   const me = context.user.id;
   const own = { id: runId, workspaceId: context.workspace.id, userId: me };
   await markLost(context.workspace.id);
-  const run = await prisma.agentRun.findFirst({ where: own, select: { issueId: true, seatId: true, runner: true, leaseUntil: true, seat: { select: { role: true } } } });
+  const run = await prisma.agentRun.findFirst({ where: own, select: { issueId: true, seatId: true, runner: true, runnerId: true, leaseUntil: true, seat: { select: { role: true } } } });
   if (!run) throw new HandoffError('not_found', 'Run not found', 404);
   const live = { ...own, generation: input.generation, endedAt: null };
   if (input.event === 'ask') return askOnRun(context, { ...live, issueId: run.issueId, seatId: run.seatId }, input.ask);
@@ -760,7 +793,7 @@ const ISSUE = { id: true, issueKey: true, projectId: true, assigneeId: true, sta
  * written to the request's timeline and to that of the issue it was filed for.
  * Returns whether the project had no status to move the issue to.
  */
-async function finish(context: Caller, run: { id: string; issueId: string; seatId: string | null; runner: string; seat: { role: string } | null }, input: Finish) {
+async function finish(context: Caller, run: { id: string; issueId: string; seatId: string | null; runner: string; runnerId: string | null; seat: { role: string } | null }, input: Finish) {
   const me = context.user.id, workspaceId = context.workspace.id;
   const absent = NOTE_HEADINGS.filter(heading => !new RegExp(`^## ${heading}[ \\t]*$`, 'm').test(input.note));
   if (absent.length) throw incomplete('exit_note_required', `The exit note needs each of these as a heading on its own line: ${absent.map(heading => `## ${heading}`).join(', ')}`, absent);
@@ -778,12 +811,14 @@ async function finish(context: Caller, run: { id: string; issueId: string; seatI
   if (input.alsoFinish && input.outcome !== 'done') throw incomplete('exit_state_required', 'Other issues are finished with a run only when it is done', ['alsoFinish']);
 
   const also = input.alsoFinish ?? [];
-  // A batch inserts a separate run for each extra issue. Check both the runner that
-  // started this run and the one finishing it, since a seat can use several runners.
-  const runnerId = context.token?.runnerId;
-  if (also.length && await prisma.agentRunner.findFirst({ where: {
-    trialSeatId: { not: null }, OR: [{ runs: { some: { id: run.id } } }, ...(runnerId ? [{ id: runnerId }] : [])],
-  }, select: { id: true } })) throw trialScope();
+  // Each extra issue creates another run. Keep both runner identities even if the
+  // original issue moves through Trash between the two reads.
+  if (also.length) {
+    const ids = [run.runnerId, context.token?.runnerId].filter((id): id is string => !!id);
+    if (ids.length && await prisma.agentRunner.findFirst({
+      where: { id: { in: ids }, trialSeatId: { not: null } }, select: { id: true },
+    })) throw trialScope();
+  }
   const extras = also.length ? await prisma.issue.findMany({ where: { workspaceId, OR: [{ id: { in: also } }, { issueKey: { in: also } }] }, select: { id: true } }) : [];
   if (extras.length !== also.length) throw new HandoffError('not_found', 'alsoFinish names an issue that is not in this workspace, or one issue twice', 404);
   const issueIds = [run.issueId, ...extras.map(extra => extra.id)];

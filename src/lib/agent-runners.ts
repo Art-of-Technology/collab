@@ -22,11 +22,27 @@ export const RUNNER_STATES = ['working', 'paused', 'disk_full'] as const;
 // No 0, O, 1, I, L or U: the code is read off one screen and typed into another.
 const ALPHABET = 'ABCDEFGHJKMNPQRSTVWXYZ23456789';
 
+// A reused name keeps its seat ID. Compare retirement events with those seen under the seat lock
+// at admission so an offline runner cannot inherit a replacement seat.
+async function retiredTrials(db: DB, runnerIds: string[]) {
+  const rows = runnerIds.length ? await db.$queryRaw<{ id: string }[]>`
+    SELECT DISTINCT r.id FROM "AgentRunner" r
+    JOIN "AppAuditLog" e ON e."workspaceId" = r."workspaceId" AND e.action = 'agent_seat.retired'
+      AND e.details->>'seatId' = r."trialSeatId"
+    LEFT JOIN "AppAuditLog" a ON a."workspaceId" = r."workspaceId" AND a.action = 'agent_runner.admitted'
+      AND a.details->>'runnerId' = r.id
+    WHERE r.id = ANY(${runnerIds}) AND ((a.details->'priorRetirements') ? e.id) IS NOT TRUE` : [];
+  return new Set(rows.map(row => row.id));
+}
+
 // Once the trial is used, only a live run on that runner still needs its seat.
 async function trialDelivery(db: DB, runnerId: string, seatId: string) {
   const current = await db.agentRunner.findFirst({ where: { id: runnerId, trialSeatId: seatId, removedAt: null },
-    select: { trialUsedAt: true, runs: { where: { seatId, endedAt: null, state: { in: ['running', 'waiting'] } }, take: 1, select: { id: true } } } });
-  if (!current) throw new HandoffError('runner_refused', 'This runner credential is not accepted', 401);
+    select: { trialUsedAt: true, runs: {
+      where: { seatId, endedAt: null, state: { in: ['running', 'waiting'] }, leaseUntil: { gte: new Date() } },
+      take: 1, select: { id: true },
+    } } });
+  if (!current || (await retiredTrials(db, [runnerId])).has(runnerId)) throw new HandoffError('runner_refused', 'This runner credential is not accepted', 401);
   return { usedAt: current.trialUsedAt, deliver: !current.trialUsedAt || current.runs.length > 0 };
 }
 
@@ -170,8 +186,12 @@ export async function admitRunner(input: { workspaceId: string; actorId: string;
     if (!runner) throw new HandoffError('code_not_found', 'No runner is waiting with this code. A code works once and for 15 minutes: start the pairing on the runner again', 404);
     const before = ownerId === null ? [] : await tx.agentRunner.findMany({ where: { workspaceId, kind: 'person', ownerId, removedAt: null, id: { not: runner.id } }, select: { id: true, name: true, kind: true } });
     for (const old of before) await end(tx, workspaceId, actorId, old, 'replaced');
+    // Transaction start times can predate a wait for the seat lock. Record which retirements were already visible.
+    const priorRetirements = trialSeatId ? await tx.appAuditLog.findMany({ where: { workspaceId, action: 'agent_seat.retired',
+      details: { path: ['seatId'], equals: trialSeatId } }, select: { id: true } }) : [];
     await tx.appAuditLog.create({ data: { workspaceId, actorId, action: 'agent_runner.admitted',
-      details: { runnerId: runner.id, name: runner.name, kind, ownerId, ...(trialSeatId && { trialSeatId }), replaced: before.map(old => old.id) } } });
+      details: { runnerId: runner.id, name: runner.name, kind, ownerId, ...(trialSeatId && { trialSeatId,
+        priorRetirements: priorRetirements.map(row => row.id) }), replaced: before.map(old => old.id) } } });
     return { runner: { ...runner, kind, ownerId, ...(trialSeatId && { trial: { seatId: trialSeatId, usedAt: null } }) }, replaced: before.map(old => old.name) };
   });
 }
@@ -203,7 +223,7 @@ export async function removeRunner(input: RunnerAction) {
   }));
 }
 
-/** Revoke only this runner's tokens. Its next ask gets fresh ones. */
+/** Revoke only this runner's tokens. Renewal never resets a trial or changes its selected seat. */
 export async function renewRunnerTokens(input: RunnerAction) {
   const find = await managedRunner(input);
   return prisma.$transaction(async tx => {
@@ -292,8 +312,9 @@ export async function listRunners(workspaceId: string, viewerId: string) {
   const bound = company.flatMap(row => row.trialSeatId ? [row.trialSeatId] : []);
   const current = manager ? choices : bound.length ? await prisma.agentSeat.findMany({ where: { ...eligible, id: { in: bound } }, select: { id: true } }) : [];
   const selectable = new Set(current.map(seat => seat.id));
+  const retired = await retiredTrials(prisma, company.filter(row => row.trialSeatId).map(row => row.id));
   return { owner, mayManageCompany, ...(mayManageCompany && { trialSeats: choices }),
-    company: company.map(({ id, name, admittedAt, lastSeenAt, state, trialSeatId, trialUsedAt }) => ({
+    company: company.filter(row => !retired.has(row.id)).map(({ id, name, admittedAt, lastSeenAt, state, trialSeatId, trialUsedAt }) => ({
       id, name, admittedAt, lastSeenAt, state, seats: trialSeatId ? Number(!trialUsedAt && selectable.has(trialSeatId)) : count,
       ...(trialSeatId && { trial: { ...(mayManageCompany && { seatId: trialSeatId }), usedAt: trialUsedAt } }),
     })),
@@ -373,8 +394,8 @@ export async function revokeProjectRunnerTokens(tx: Prisma.TransactionClient, wo
 }
 
 /**
- * What a runner asks with its credential: the seats that are its to run, which are the seats made for a runner, not
- * retired, in its workspace and owned by its person or, for company runners, any active member. `have` lists the ids of the tokens the runner
+ * A personal runner can fetch its owner's eligible seats. An ordinary company runner can serve several owners.
+ * A trial must pass `trialDelivery` even when it skips minting. `have` lists the IDs of the tokens the runner
  * holds. A seat for which it holds a usable token with more than `RUNNER_RENEW_DAYS` left is answered without one. A
  * seat for which it holds none gets a new token: a first ask, a lost file and a lost answer all read the same. Inside
  * the renewal window the ask carries a new token as well, so the seat holds a working new token before the old one
@@ -387,13 +408,12 @@ export async function revokeProjectRunnerTokens(tx: Prisma.TransactionClient, wo
  * is never decrypted to be sent again.
  *
  * The ask may carry a `report` (CLB-774): the runner's own state, and per seat the room it has left and the program it
- * would run next. A figure is stored, with the time it arrived, only for a seat this ask lists; any other seat's id is
- * answered under `refused` and nothing is stored for it, so a seat retired since the runner's last ask does not cost
- * the runner its answer. A report also opens or ends each seat's spell without room (`markNoRoom` in
+ * would run next. Recheck eligibility under lock before storing a figure with its arrival time. Checkout can
+ * commit during the ask, ending room reports while the trial run still needs its token. `refused` lists the seat IDs.
+ * A report also opens or ends each seat's spell without room (`markNoRoom` in
  * src/lib/agent-seats.ts), which is how Collab later knows for how long a seat has had none (CLB-780). A report may
- * also name, under `ended`, the program each run of these seats used (CLB-779); the first program stored for a run
- * stays, and a run that is not of a seat this ask lists, or does not exist, is answered under `refusedRuns`. An ask
- * without a report makes no report writes and is answered as before. The credential does nothing else.
+ * also name, under `ended`, the program a run used (CLB-779). The first program stored for a run stays. Unknown
+ * or ineligible run IDs go under `refusedRuns`. A heartbeat alone leaves saved figures and no-room spells unchanged.
  */
 export async function fetchSeats(credential: string, have: string[],
   report: { state?: typeof RUNNER_STATES[number]; rooms?: { seat: string; room: number; program: string }[]; ended?: { run: string; program: string }[] } = {}) {
@@ -410,7 +430,9 @@ export async function fetchSeats(credential: string, have: string[],
   if (company !== (ownerId === null)) throw refused();
   // A personal runner runs under a person's logins: when that person is no longer in the workspace it gets nothing.
   if (ownerId !== null && !await prisma.workspace.findFirst({ where: inWorkspace(workspaceId, ownerId), select: { id: true } })) throw refused();
-  if (!runner.lastSeenAt || runner.lastSeenAt.getTime() < now.getTime() - 60_000) await prisma.agentRunner.updateMany({ where: { id: runner.id }, data: { lastSeenAt: now } });
+  if (!runner.lastSeenAt || runner.lastSeenAt.getTime() < now.getTime() - 60_000) {
+    await prisma.agentRunner.updateMany({ where: { id: runner.id, removedAt: null }, data: { lastSeenAt: now } });
+  }
 
   // The seats that are this runner's to run. A figure is stored under the same conditions, stated again on the seat's row.
   const { trialSeatId } = runner;
@@ -473,7 +495,6 @@ export async function fetchSeats(credential: string, have: string[],
       if (error.code !== 'owner_inactive') answer.push({ ...holding, problem: error.code });
     }
   }
-  // Include tokens minted on this very ask when choosing the best figure.
   // The runner and its person are asked again on their rows, as for a token: a runner removed or replaced, or a
   // person switched off, since this ask began stores nothing.
   if (report.state || report.rooms?.length || report.ended?.length) await prisma.$transaction(async tx => {
@@ -487,6 +508,7 @@ export async function fetchSeats(credential: string, have: string[],
     }
     const ids = seats.map(seat => seat.id);
     await lockSeats(tx, ids);
+    if (trialSeatId && (await retiredTrials(tx, [runner.id])).has(runner.id)) throw refused();
     const at = new Date();
     const current = await tx.agentSeat.findMany({ where: { id: { in: ids }, ...mine }, select: roomFields });
     const allowed = new Set(current.map(seat => seat.id));
@@ -504,8 +526,8 @@ export async function fetchSeats(credential: string, have: string[],
       await tx.agentSeatRoom.upsert({ where: { seatId_runnerId: key }, create: { ...key, room, program, at }, update: { room, program, at } });
     }
     await refreshRoom(tx, workspaceId, current, at, before, reported);
-    // The program a run used (CLB-779), for a run of a seat this ask lists, under the same conditions. The first value stays.
-    const ours = { seatId: { in: seats.map(seat => seat.id) }, seat: mine, ...(trialSeatId && { runnerId: runner.id }) };
+    // A trial can report its own finished run after delivery stops, so check the eligible seat independently of the reply.
+    const ours = { seatId: { in: ids }, seat: mine, ...(trialSeatId && { runnerId: runner.id }) };
     for (const { run: id, program } of report.ended ?? []) {
       if (!(await tx.agentRun.updateMany({ where: { id, ...ours, program: null }, data: { program } })).count
         && !await tx.agentRun.count({ where: { id, ...ours } })) runsNotStored.push(id);
