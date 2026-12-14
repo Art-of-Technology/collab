@@ -268,21 +268,25 @@ const adoptedTokens = new Set<string>();
  * takes over when the runner starts using it, and a renewal it never uses leaves the old token working to its own
  * expiry. Once per token per process; it is the same write every time, so a lost one costs only a later request.
  */
-async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userId: string | null; tokenExpiresAt: Date | null }) {
+async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userId: string | null; tokenExpiresAt: Date | null; createdAt: Date }) {
   const { id, runnerId, userId, accessToken, tokenExpiresAt } = token;
   if (adoptedTokens.has(id)) return true;
   let adopted = false;
   const stillMatches = await prisma.$transaction(async tx => {
-    if (!(await tx.$queryRaw<unknown[]>`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`).length) return false;
+    // Only a replacement competes with a renewal. The initial token must leave
+    // the seat account available until checkout takes its own locks in order.
+    const older = { runnerId, userId, isRevoked: false, createdAt: { lt: token.createdAt } };
+    const replacing = await tx.appToken.findFirst({ where: older, select: { id: true } });
+    if (replacing && !(await tx.$queryRaw<unknown[]>`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`).length) return false;
     const current = await tx.appToken.findUnique({
-      where: { id, runnerId, userId, accessToken, tokenExpiresAt, isRevoked: false },
-      select: { createdAt: true },
+      where: { id, runnerId, userId, accessToken, tokenExpiresAt, createdAt: token.createdAt, isRevoked: false },
+      select: { id: true },
     });
     if (!current) return false;
     if (tokenExpiresAt && tokenExpiresAt < new Date()) return true;
     try {
-      await tx.appToken.updateMany({
-        where: { runnerId, userId, isRevoked: false, createdAt: { lt: current.createdAt } },
+      if (replacing) await tx.appToken.updateMany({
+        where: older,
         data: { isRevoked: true, revokedAt: new Date() },
       });
       adopted = true;
