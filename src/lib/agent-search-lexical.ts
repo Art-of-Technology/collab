@@ -65,7 +65,9 @@ function source(scope: SearchScope, kind: LexicalSource) {
   const parent = sql`JOIN "Issue" i ON i.id = d."issueId"`;
   // A comment's text, in full; the title is empty, as in the migration's expressions.
   if (kind === 'comment') return {
-    identity, type, sourceKind, table: sql`"IssueComment"`, eligible: sql`TRUE ${dates}`, joins: parent,
+    // Comments have no workspace column: narrow candidates to the workspace's live issues before ranking.
+    identity, type, sourceKind, table: sql`"IssueComment"`, joins: parent,
+    eligible: sql`EXISTS (SELECT 1 FROM "Issue" p WHERE p.id = d."issueId" AND p."workspaceId" = ${workspaceId} AND p."deletedAt" IS NULL) ${dates}`,
     // A reply qualifies only under a comment of the same issue.
     where: sql`${where} AND i."workspaceId" = ${workspaceId} AND (d."parentId" IS NULL
       OR EXISTS (SELECT 1 FROM "IssueComment" pc WHERE pc.id = d."parentId" AND pc."issueId" = d."issueId"))`,
