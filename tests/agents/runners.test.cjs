@@ -33,7 +33,8 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
   const tokens = load('src/lib/agent-tokens.ts', { crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/apps/crypto': crypto }, { Buffer, Date });
   const assignee = load('src/lib/issue-assignee.ts', { './agent-handoffs': handoffs });
   const seats = load('src/lib/agent-seats.ts', { '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens, '@/lib/issue-assignee': assignee }, { Date });
-  const runners = load('src/lib/agent-runners.ts', { '@/lib/agent-seats': seats, crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens }, { Date });
+  const loadRunners = clock => load('src/lib/agent-runners.ts', { '@/lib/agent-seats': seats, crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens }, { Date: clock });
+  const runners = loadRunners(Date);
   const middleware = load('src/lib/apps/auth-middleware.ts', { crypto: require('node:crypto'), 'next/server': response,
     '@/lib/apps/crypto': crypto, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'), '@/lib/post-access': load('src/lib/post-access.ts'),
     '@/lib/auth-error-diagnostics': load('src/lib/auth-error-diagnostics.ts'), '@/lib/prisma': { prisma } }, globals);
@@ -696,7 +697,8 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     assert.equal(initial, 200);
     assert.deepEqual(answer.seats.map(row => row.id), [ada.id]);
     const { tokenId } = answer.seats[0];
-    return { runnerId: body.runner.id, tokenId, refresh: () => ask(pending.credential, [tokenId]), replace: () => ask(pending.credential) };
+    return { runnerId: body.runner.id, tokenId, credential: pending.credential,
+      refresh: () => ask(pending.credential, [tokenId]), replace: () => ask(pending.credential) };
   };
 
   await t.test('a trial spent without a live run during refresh returns no held seat', async () => {
@@ -716,7 +718,8 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
       '@/lib/forge/legacy-write-guard': { assertLegacyIssueWriteAllowed: async () => {} },
       '@/lib/issue-comment-acks': { recordCommentAcks: async () => {} },
     }, globals);
-    const { runnerId, tokenId, refresh, replace } = await heldTrial();
+    const trial = await heldTrial();
+    const { runnerId, tokenId } = trial;
     const issue = await prisma.issue.create({ data: { workspaceId: 'lv', projectId: project, assigneeId: ada.userId, title: 'Trial', issueKey: 'PA-1' } });
     const caller = { user: { id: ada.userId }, workspace: { id: 'lv' }, app: { id: 'agent-app', slug: 'collab-agent' },
       installation: { id: 'system_' + tokenId }, token: { runnerId } };
@@ -725,7 +728,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
       await prisma.issue.delete({ where: { id: issue.id } });
       assert.equal(await remove(lvAdmin, runnerId), 200);
     });
-    return { runnerId, tokenId, start, refresh, replace };
+    return { ...trial, start };
   };
 
   await t.test('a run finishing just after renewal cancels only the undisclosed replacement', async t => {
@@ -740,6 +743,20 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     }, refresh);
     assert.equal(status, 200);
     assert.deepEqual(answer.seats, []);
+    assert.deepEqual(await active(), [{ id: tokenId }]);
+  });
+
+  await t.test('a failed state report after renewal preserves the error and only the held token', async t => {
+    const { runnerId, tokenId, credential, start } = await trialAtCheckout(t);
+    const { run } = await start();
+    await prisma.appToken.update({ where: { id: tokenId }, data: { tokenExpiresAt: new Date(Date.now() + 86_400_000) } });
+    const active = () => prisma.appToken.findMany({ where: { runnerId, isRevoked: false }, select: { id: true } });
+    const failure = new Error('state report timed out');
+    await assert.rejects(afterRead(prisma, '$transaction', async () => {
+      assert.equal((await active()).length, 2);
+      await prisma.agentRun.update({ where: { id: run.id }, data: { state: 'finished', endedAt: new Date() } });
+      prisma.$transaction = async () => { throw failure; };
+    }, () => runners.fetchSeats(credential, [tokenId], { state: 'working' })), error => error === failure);
     assert.deepEqual(await active(), [{ id: tokenId }]);
   });
 
@@ -758,6 +775,24 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     assert.deepEqual(expired.seats, []);
     assert.deepEqual(expired.runner.trial, refreshed.runner.trial);
     assert.equal(await prisma.appToken.count({ where: { runnerId } }), 1);
+  });
+
+  await t.test('a lease expiring during the final retirement check prevents held trial delivery', async t => {
+    const { credential, tokenId, start } = await trialAtCheckout(t);
+    const { run } = await start();
+    let now = run.leaseUntil.getTime();
+    const timed = loadRunners(class extends Date {
+      constructor(value = now) { super(value); }
+      static now() { return now; }
+    });
+    const refresh = () => timed.fetchSeats(credential, [tokenId]);
+    assert.equal((await refresh()).seats[0].tokenId, tokenId);
+    let checks = 0;
+    const expired = await afterRead(prisma, '$queryRaw', () => {
+      if (++checks === 2) now++;
+    }, refresh);
+    assert.equal(expired.seats.length, 0);
+    assert.ok(expired.runner.trial.usedAt);
   });
 
   await t.test('a run ending while renewal or replacement waits prevents issuance', async t => {
