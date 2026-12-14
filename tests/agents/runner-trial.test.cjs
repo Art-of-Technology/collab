@@ -136,6 +136,17 @@ test('one seat for a company trial', async t => {
     assert.equal(live.runner.trial.usedAt.getTime(), used.getTime());
     assert.equal((await row('owner')).seats, 0);
     const renewed = await caller(live.seats[0]);
+
+    const tokenCount = () => prisma.appToken.count({ where: { runnerId: runner.id } });
+    const before = await tokenCount();
+    for (const state of ['running', 'waiting']) {
+      await prisma.agentRun.update({ where: { id: run.id }, data: { state, leaseUntil: new Date(0) } });
+      assert.equal((await fetch([live.seats[0].tokenId])).seats.length, 0, `expired ${state} lease returned a held seat`);
+      assert.equal((await fetch()).seats.length, 0, `expired ${state} lease returned a fresh token`);
+    }
+    assert.equal(await tokenCount(), before);
+    await prisma.agentRun.update({ where: { id: run.id }, data: { state: run.state, leaseUntil: run.leaseUntil } });
+
     await actOnRun(renewed, run.id, { event: 'renew', generation: 'g' });
     await assert.rejects(claim(renewed), { code: 'runner_trial_used' });
     await actOnRun(renewed, run.id, { event: 'finish', generation: 'g', outcome: 'done',
