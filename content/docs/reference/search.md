@@ -48,7 +48,7 @@ Each request reads the records as they are now, so results can shift between pag
 
 - `--max-tokens` caps the whole reply (default 8000, from 1024 to 64000). A budget too small for the first result gets `422 budget_too_small`: raise it.
 - A title is cut at 300 characters and an excerpt at 1200. Fetch the issue or Note for the full text.
-- A search over more than 50,000 records gets `422 scope_too_large`: narrow it by project, type or date.
+- CLI 0.17.5 and later accept search offsets above 50,000. For large scopes, hybrid may fall back to keyword search.
 
 ## What a result contains
 

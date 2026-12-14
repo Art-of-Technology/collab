@@ -106,7 +106,7 @@ export const commands = {
     requiredQuery: ['query'], defaults: { mode: 'hybrid', limit: 20, offset: 0, maxTokens: 8000 },
     defaultDescriptions: { type: 'all (server default)' },
     description: 'status and assigneeId filter issues and their activity; neither can be used with type=note. after must not follow before.',
-    constraints: { ...retrievalBounds, query: { trim: true, minLength: 1, maxLength: 500 },
+    constraints: { ...retrievalBounds, offset: { minimum: 0, maximum: Number.MAX_SAFE_INTEGER - 50 }, query: { trim: true, minLength: 1, maxLength: 500 },
       projectId: retrievalIdentifier, status: retrievalIdentifier, assigneeId: retrievalIdentifier,
       mode: { enum: ['exact', 'keyword', 'semantic', 'hybrid', 'fuzzy'] }, type: { enum: ['all', 'issue', 'note', 'activity'] },
       after: { format: 'date-time' }, before: { format: 'date-time' } },

@@ -20,9 +20,9 @@ Run `collab --help` immediately in the same terminal. The installer selects the 
 
 Requires macOS 13+ or Linux with glibc (ARM64 or x64), Windows 10+ x64 / x86 (32-bit), or Windows 11+ ARM64 with PowerShell 5.1+. Alpine/musl is not supported. Installs to `~/.local/bin` on macOS/Linux or `%LOCALAPPDATA%\Collab\bin` on Windows. The Unix installer adds its environment file to Bash/Zsh startup files without replacing existing contents.
 
-The [release process](#validation-and-release) publishes [CLI 0.17.4 assets and installer source](https://github.com/Art-of-Technology/collab/releases/tag/cli-v0.17.4) after qualification. These include `install.sh`, `install.ps1`, archives and SHA-256 sidecars for inspection or manual downloads; a source version bump alone does not make the downloads available.
+The [release process](#validation-and-release) publishes [CLI 0.17.5 assets and installer source](https://github.com/Art-of-Technology/collab/releases/tag/cli-v0.17.5) after qualification. These include `install.sh`, `install.ps1`, archives and SHA-256 sidecars for inspection or manual downloads; a source version bump alone does not make the downloads available.
 
-Version 0.17.4 adds catalogue role selection and multi-project previews to `seat setup`.
+Version 0.17.5 accepts search continuations beyond 50,000 results.
 
 Version 0.17.3 adds `run ask` to send a question to the seat’s owner and `run show` to read the answer.
 
@@ -157,7 +157,7 @@ Hybrid reports keyword fallback in `metadata.fallback` when semantic search is u
 
 With a selected project, `context get` returns status counts, assigned owners, blockers, directed dependencies and parents, recent changes and relevant Notes. Dependencies include readable same-workspace neighbors one level deep. Completed endpoints are excluded from active blockers; legacy status completion can be unknown. Notes prioritize AI context, its priority, pins and recent updates. Personal, secret and encrypted Notes are excluded. `--since` defaults to seven days ago and filters recent changes. This reads the canonical database without an index dependency.
 
-Search defaults to 20 results, context to 10 per section; `--limit` accepts 1–50. Follow `pagination.nextOffset` with `--offset` for search, or each context section's own next offset. Context sections may advance differently after budget trimming. `total: null` means unknown, and pages may shift with concurrent edits. `--all` is intentionally unavailable for these bounded commands. A scope above 50,000 readable records returns `scope_too_large`; narrow a search by project, type or dates. Project context supports up to 50,000 issues and relation/neighbor records per query.
+Search defaults to 20 results, context to 10 per section; `--limit` accepts 1–50. Follow `pagination.nextOffset` with `--offset` for search, or each context section's own next offset. Context sections may advance differently after budget trimming. `total: null` means unknown, and pages may shift with concurrent edits. `--all` is intentionally unavailable for these bounded commands. Search accepts offsets above 50,000. Project context supports up to 50,000 issues and relation/neighbor records per query.
 
 `--max-tokens` defaults to 8,000, using whole-response UTF-8 bytes as a conservative token upper bound. The range is 1,024–64,000 for search and 2,048–64,000 for context. Text is excerpted and tail results may be removed; inspect `metadata.budget`. An insufficient minimum budget returns `budget_too_small`. IDs, links, timestamps and search match types remain in the returned JSON. Read a Note by ID for complete instructions.
 

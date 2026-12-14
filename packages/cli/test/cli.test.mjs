@@ -1249,11 +1249,25 @@ test('context selects bounded project pipeline by default and keeps explicit leg
   }
 });
 
+test('search follows nextOffset beyond 50000', async t => {
+  const f = await fixture(t, (req, res) => {
+    const offset = new URL(req.url, 'http://localhost').searchParams.get('offset');
+    res.end(JSON.stringify({ pagination: { nextOffset: offset === '50000' ? 50001 : null } }));
+  });
+  const args = ['search', '--query', 'release', '--offset'];
+  const first = await f.run([...args, '50000']);
+  const next = await f.run([...args, String(first.data.pagination.nextOffset)]);
+  assert.equal(next.code, 0);
+  assert.equal(new URL(f.calls[1].url, f.url).searchParams.get('offset'), '50001');
+  assert.equal(next.data.pagination.nextOffset, null);
+});
+
 test('invalid retrieval bounds and modes fail before HTTP dispatch', async t => {
   const f = await fixture(t);
   for (const args of [
     ['search'], ['search', '--query', ' '], ['search', '--query', 'x'.repeat(501)], ['search', '--query', 'x', '--mode', 'vectorish'],
-    ['search', '--query', 'x', '--type', 'secret'], ['search', '--query', 'x', '--limit', '51'], ['search', '--query', 'x', '--offset', '50001'],
+    ['search', '--query', 'x', '--type', 'secret'], ['search', '--query', 'x', '--limit', '51'], ['search', '--query', 'x', '--offset', String(Number.MAX_SAFE_INTEGER - 49)],
+    ['context', 'get', '--project', 'p', '--offset', '50001'],
     ['search', '--query', 'x', '--max-tokens', '1000'], ['search', '--query', 'x', '--max-tokens', '64001'],
     ['search', '--query', 'x', '--after', 'yesterday'], ['search', '--query', 'x', '--after', '2026-02-01T00:00:00Z', '--before', '2026-01-01T00:00:00Z'],
     ['search', '--query', 'x', '--all'], ['context', 'get', '--include-pipeline', 'true'], ['context', 'get', '--limit', '5'],

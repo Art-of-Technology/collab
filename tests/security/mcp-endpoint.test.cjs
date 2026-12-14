@@ -186,6 +186,19 @@ test('a read tool reaches its API route with the same credentials, the workspace
     authorization: 'Bearer full', body: undefined, params: {}, user: 'agent', workspace: 'w1' }]);
 });
 
+test('search follows nextOffset beyond 50000 and rejects offsets outside the API range', async () => {
+  const f = fixture();
+  f.respond['GET search'] = () => Response.json({ pagination: { nextOffset: f.calls.length === 1 ? 50001 : null } });
+  const search = offset => f.call('full', 'search', { query: 'release', offset });
+  const first = await search(50000);
+  const next = await search(first.data.pagination.nextOffset);
+  assert.equal(next.isError, false);
+  assert.equal(f.calls[1].query.offset, '50001');
+  assert.equal(next.data.pagination.nextOffset, null);
+  assert.equal((await search(Number.MAX_SAFE_INTEGER - 49)).isError, true);
+  assert.equal(f.calls.length, 2);
+});
+
 test('a write tool sends exactly its arguments as the body, and path arguments become route parameters', async () => {
   const f = fixture();
   const created = await f.call('full', 'issues_create', { workspaceId: 'w1', title: 'Fix login', projectId: 'p1', labels: ['label-1'], priority: 'high' });
