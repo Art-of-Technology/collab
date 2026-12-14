@@ -124,7 +124,7 @@ function services(raw, getServerSession = async () => ({ user: { id: 'reader', e
   const web = load('src/actions/search.ts', {
     ...deps, '@/lib/request-session': { getServerSession },
     '@/lib/agent-search': normal, '@/lib/agent-search-query': query,
-    '@/lib/auth-options': {}, '@/lib/workspace-helpers': { getWorkspaceId: async () => 'w' },
+    '@/lib/auth-options': {},
   }, { console });
   const runs = load('src/lib/agent-runs.ts', {
     ...deps, '@/lib/agent-seats': {}, '@/lib/permissions': {}, '@/lib/agent-tokens': {},

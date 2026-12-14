@@ -1,5 +1,6 @@
 const { before, after, test } = require('node:test');
 const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
 const { JSDOM } = require('jsdom');
 const { load } = require('../security/helpers.cjs');
 const { seed, services, queryCases, expectedIds } = require('./workspace-fixture.cjs');
@@ -10,7 +11,9 @@ const query = require('@tanstack/react-query');
 let db;
 before(async () => {
   db = await seed();
+  db.psql(readFileSync('prisma/migrations/20261214000100_workspace_search/migration.sql', 'utf8'));
   const { prisma } = db;
+  await prisma.issue.update({ where: { id: 'hidden-foreign' }, data: { title: 'hiddenprobe private decision' } });
   await prisma.workspace.update({ where: { id: 'w' }, data: { slug: 'team' } });
   await prisma.user.update({ where: { id: 'reader' }, data: { name: 'company pool skyreader' } });
   await prisma.post.create({ data: {
@@ -25,7 +28,7 @@ function browser(t) {
   const dom = new JSDOM('<main></main>');
   Object.assign(global, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
   const root = createRoot(document.querySelector('main'));
-  const client = new query.QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  const client = new query.QueryClient({ defaultOptions: { queries: { staleTime: 60000, retry: false } } });
   t.after(async () => {
     await React.act(() => root.unmount());
     client.clear();
@@ -38,7 +41,6 @@ function browser(t) {
     '@/actions/search': { searchContent }, '@/lib/auth': { getAuthSession: async () => session },
     'next-auth/react': { useSession: () => ({ data: session, status: 'authenticated' }) },
     'next/navigation': { useRouter: () => ({}), useSearchParams: () => params },
-    '@/context/WorkspaceContext': { useWorkspace: () => ({ currentWorkspace: { id: 'default' } }) },
     'next/link': { default: ({ href, children }) => React.createElement('a', { href }, children) },
     '@heroicons/react/24/outline': { MagnifyingGlassIcon: 'svg', UserIcon: 'svg', TagIcon: 'svg' },
     '@/components/ui/card': { Card: 'div', CardContent: 'div' },
@@ -62,7 +64,8 @@ function browser(t) {
     const deadline = Date.now() + 15000;
     do {
       await React.act(() => new Promise(resolve => setTimeout(resolve, 15)));
-    } while (client.isFetching() && Date.now() < deadline);
+    } while (document.querySelector('[role="status"]') && Date.now() < deadline);
+    assert.equal(document.querySelector('[role="status"]'), null, 'search should finish');
     return { first, text: document.body.textContent, links: Array.from(document.links, a => a.getAttribute('href')) };
   };
 }
@@ -70,7 +73,8 @@ function browser(t) {
 test('All renders ranked work, methods and fallback alongside posts, people and tags on refresh', async t => {
   const open = browser(t);
   for (let i = 0; i < 2; i++) {
-    const { text, links } = await open(queryCases.correct);
+    const { first, text, links } = await open(queryCases.correct);
+    assert.doesNotMatch(first, /company pool update/);
     assert.deepEqual(links.filter(path => path.includes('/issues/')), expectedIds.correct.map((id, i) =>
       '/team/issues/' + ['CLB', 'STECH', 'OTHER'][i % 3] + '-' + (10000 + Number(id.slice(1)))));
     assert.match(text, /keyword/i);
@@ -93,24 +97,25 @@ test('without work matches All keeps category links and separate tabs usable', a
   const open = browser(t);
   const all = await open('skyreader');
   assert.ok(all.links.includes('/team/profile/reader'));
+  assert.ok(!all.links.some(link => link.includes('/issues/')));
   assert.match((await open('company pool', 'team', 'reader', 'posts')).text, /company pool update/);
   assert.match((await open('company pool', 'team', 'reader', 'tags')).text, /#company pool/);
 });
 
 test('repeating a query after a workspace or session switch never displays previous private results', async t => {
   const open = browser(t);
-  assert.match((await open('hiddenprobe', 'foreign', 'owner')).text, /hiddenprobe.*hiddenprobe/s);
+  assert.match((await open('hiddenprobe', 'foreign', 'owner')).text, /private decision/);
   const switched = await open('hiddenprobe', 'team', 'owner');
-  assert.ok(!switched.links.some(link => link.includes('foreign')));
+  assert.doesNotMatch(switched.first + switched.text, /private decision/);
   await open('hiddenprobe', 'foreign', 'owner');
   const denied = await open('hiddenprobe', 'foreign', 'reader');
-  assert.doesNotMatch(denied.first + denied.text, /hiddenprobe/);
+  assert.doesNotMatch(denied.first + denied.text, /private decision/);
+  assert.match(denied.text, /unavailable/i);
 });
 
 test('reopening after membership revocation hides cached work even during reauthorization', async t => {
   const open = browser(t);
   assert.match((await open(queryCases.key)).text, /Routine task 2/);
-  await open('other');
   await db.prisma.workspaceMember.updateMany({ where: { userId: 'reader' }, data: { status: false } });
   const denied = await open(queryCases.key);
   assert.doesNotMatch(denied.first + denied.text, /Routine task 2/);
