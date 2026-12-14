@@ -278,7 +278,11 @@ test('seat setup: one command gives an existing project its seats and switches i
   await t.test('naming planner in --roles without the permission is still refused', async () => {
     const { context, alpha, rows } = await fresh('explicit', person);
     const input = { roles: ['planner'] };
-    assert.equal((await setup.seatSetupState(context, alpha.id, input)).blocked, 'workspace_scope_forbidden');
+    const implicit = await preview(context, alpha.id);
+    const explicit = await preview(context, alpha.id, input);
+    assert.equal(implicit.blocked, null);
+    assert.equal(explicit.blocked, 'workspace_scope_forbidden');
+    assert.equal(implicit.seats.find(row => row.role === 'planner')?.reason, explicit.reason);
     await refuses(apply(context, alpha.id, input), 'workspace_scope_forbidden', 403);
     assert.deepEqual(await rows(), []);
   });
