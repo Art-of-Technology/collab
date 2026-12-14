@@ -795,6 +795,54 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     assert.ok(expired.runner.trial.usedAt);
   });
 
+  for (const finish of [true, false]) {
+    await t.test(`the final trial check sees a waiting run ${finish ? 'finish' : 'renew'}`, async t => {
+      const { credential, tokenId, start } = await trialAtCheckout(t);
+      const { run } = await start();
+      await prisma.agentRun.update({ where: { id: run.id }, data: { state: 'waiting' } });
+      let now = run.leaseUntil.getTime() - 1, checks = 0;
+      const timed = loadRunners(class extends Date {
+        constructor(value = now) { super(value); }
+        static now() { return now; }
+      });
+      const read = prisma.$queryRaw;
+      prisma.$queryRaw = async (...args) => {
+        if (++checks === 2) {
+          await prisma.agentRun.update({ where: { id: run.id }, data: finish
+            ? { state: 'finished', endedAt: new Date() } : { leaseUntil: new Date(now + 60_000) } });
+          if (!finish) now += 1000;
+        }
+        return read.apply(prisma, args);
+      };
+      try {
+        const reply = await timed.fetchSeats(credential, [tokenId]);
+        assert.equal(checks, 2);
+        assert.deepEqual(Array.from(reply.seats, seat => seat.tokenId), finish ? [] : [tokenId]);
+      } finally { prisma.$queryRaw = read; }
+    });
+  }
+
+  await t.test('a late renewal preserves the replacement already in use when the run finishes', async t => {
+    const { runnerId, tokenId, start, refresh, replace } = await trialAtCheckout(t);
+    const { run } = await start();
+    await prisma.appToken.update({ where: { id: tokenId }, data: { tokenExpiresAt: new Date(Date.now() + 86_400_000) } });
+    let adopting = false, adopted;
+    const [status, answer] = await afterRead(prisma.appToken, 'findMany', async () => {
+      if (adopting) return;
+      adopting = true;
+      const [code, reply] = await replace();
+      assert.equal(code, 200);
+      adopted = reply.seats[0].tokenId;
+      assert.notEqual(adopted, tokenId);
+      await prisma.appToken.update({ where: { id: tokenId }, data: { isRevoked: true, revokedAt: new Date() } });
+    }, () => afterRead(prisma, '$transaction', async () => {
+      if (adopted) await prisma.agentRun.update({ where: { id: run.id }, data: { state: 'finished', endedAt: new Date() } });
+    }, refresh));
+    assert.equal(status, 200);
+    assert.deepEqual(answer.seats, []);
+    assert.deepEqual(await prisma.appToken.findMany({ where: { runnerId, isRevoked: false }, select: { id: true } }), [{ id: adopted }]);
+  });
+
   await t.test('a run ending while renewal or replacement waits prevents issuance', async t => {
     const { runnerId, tokenId, start, refresh, replace } = await trialAtCheckout(t);
     await start();

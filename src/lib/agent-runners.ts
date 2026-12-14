@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomInt } from 'crypto';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import { HandoffError } from '@/lib/agent-handoffs';
 import { createAgentToken } from '@/lib/agent-tokens';
@@ -24,27 +24,37 @@ const ALPHABET = 'ABCDEFGHJKMNPQRSTVWXYZ23456789';
 
 // A reused name keeps its seat ID. Compare retirement events with those seen under the seat lock
 // at admission so an offline runner cannot inherit a replacement seat.
+const retiredTrial = () => Prisma.sql`EXISTS (
+  SELECT 1 FROM "AppAuditLog" e
+  LEFT JOIN "AppAuditLog" a ON a."workspaceId" = e."workspaceId" AND a.action = 'agent_runner.admitted'
+    AND a.details->>'runnerId' = r.id
+  WHERE e."workspaceId" = r."workspaceId" AND e.action = 'agent_seat.retired'
+    AND e.details->>'seatId' = r."trialSeatId" AND ((a.details->'priorRetirements') ? e.id) IS NOT TRUE
+)`;
+
 async function retiredTrials(db: DB, runnerIds: string[]) {
   const rows = runnerIds.length ? await db.$queryRaw<{ id: string }[]>`
-    SELECT DISTINCT r.id FROM "AgentRunner" r
-    JOIN "AppAuditLog" e ON e."workspaceId" = r."workspaceId" AND e.action = 'agent_seat.retired'
-      AND e.details->>'seatId' = r."trialSeatId"
-    LEFT JOIN "AppAuditLog" a ON a."workspaceId" = r."workspaceId" AND a.action = 'agent_runner.admitted'
-      AND a.details->>'runnerId' = r.id
-    WHERE r.id = ANY(${runnerIds}) AND ((a.details->'priorRetirements') ? e.id) IS NOT TRUE` : [];
+    SELECT r.id FROM "AgentRunner" r WHERE r.id = ANY(${runnerIds}) AND ${retiredTrial()}` : [];
   return new Set(rows.map(row => row.id));
 }
 
-// Once the trial is used, only a live run on that runner still needs its seat.
-async function trialDelivery(db: DB, runnerId: string, seatId: string) {
-  const current = await db.agentRunner.findFirst({ where: { id: runnerId, trialSeatId: seatId, removedAt: null },
-    select: { trialUsedAt: true, runs: {
-      where: { seatId, endedAt: null, state: { in: ['running', 'waiting'] } },
-      take: 1, select: { leaseUntil: true },
-    } } });
-  if (!current || (await retiredTrials(db, [runnerId])).has(runnerId)) throw new HandoffError('runner_refused', 'This runner credential is not accepted', 401);
-  const leaseUntil = current.runs[0]?.leaseUntil;
-  return { usedAt: current.trialUsedAt, deliver: !current.trialUsedAt || (leaseUntil != null && leaseUntil >= new Date()) };
+// Read retirement, seat ownership and the current lease together. The clock can advance during the read.
+async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: { ownerId: string | null; userId: string }) {
+  const [current] = await db.$queryRaw<{ usedAt: Date | null; leaseUntil: Date | null; userId: string | null; ownerId: string | null }[]>`
+    SELECT r."trialUsedAt" AS "usedAt", s."userId", s."ownerId",
+      (SELECT MAX(j."leaseUntil") FROM "AgentRun" j WHERE j."runnerId" = r.id AND j."seatId" = r."trialSeatId"
+        AND j."endedAt" IS NULL AND j.state IN ('running', 'waiting')) AS "leaseUntil"
+    FROM "AgentRunner" r
+    LEFT JOIN "AgentSeat" s ON s.id = r."trialSeatId" AND s."workspaceId" = r."workspaceId"
+      AND s."byRunner" AND s."retiredAt" IS NULL AND s."ownerId" IS NOT NULL
+      AND (s."projectId" IS NULL OR EXISTS (SELECT 1 FROM "Project" p WHERE p.id = s."projectId" AND p."isArchived" IS NOT TRUE))
+      AND (EXISTS (SELECT 1 FROM "Workspace" w WHERE w.id = s."workspaceId" AND w."ownerId" = s."ownerId")
+        OR EXISTS (SELECT 1 FROM "WorkspaceMember" m WHERE m."workspaceId" = s."workspaceId" AND m."userId" = s."ownerId" AND m.status))
+    WHERE r.id = ${runnerId} AND r."trialSeatId" = ${seatId} AND r."removedAt" IS NULL AND NOT ${retiredTrial()}`;
+  if (!current) throw new HandoffError('runner_refused', 'This runner credential is not accepted', 401);
+  const { usedAt, leaseUntil, userId, ownerId } = current;
+  const eligible = !!userId && (!seat || (userId === seat.userId && ownerId === seat.ownerId));
+  return { usedAt, deliver: eligible && (!usedAt || (leaseUntil != null && leaseUntil >= new Date())) };
 }
 
 const hash = (credential: string) => createHash('sha256').update(credential).digest('hex');
@@ -357,7 +367,11 @@ export async function fetchedBy(db: DB, userIds: string[]): Promise<Map<string, 
 /** All non-revoked token holders for each seat, with each runner's own reading. */
 export async function seatRunners(db: DB, seatIds: string[]) {
   const now = new Date();
-  const sources = await runnerRooms(db, seatIds, now);
+  return seatRunnerHolders(await runnerRooms(db, seatIds, now), now);
+}
+
+/** Use the same readings for a seat's capacity and its list of token holders. */
+export function seatRunnerHolders(sources: Awaited<ReturnType<typeof runnerRooms>>, now: Date) {
   return new Map(Array.from(sources, ([seatId, rows]) => [seatId, rows.filter(row => row.tokens).map(row => ({
     runnerId: row.id, name: row.name, kind: row.kind,
     tokenState: !row.usable ? 'expired' as const : row.usable > 1 ? 'renewing' as const : 'held' as const,
@@ -432,7 +446,6 @@ export async function fetchSeats(credential: string, have: string[],
     await prisma.agentRunner.updateMany({ where: { id: runner.id, removedAt: null }, data: { lastSeenAt: now } });
   }
 
-  // The seats that are this runner's to run. A figure is stored under the same conditions, stated again on the seat's row.
   const { trialSeatId } = runner;
   const mine = eligibleSeats(workspaceId, ownerId, trialSeatId);
   const seats = await prisma.agentSeat.findMany({ where: mine, orderBy: { createdAt: 'asc' },
@@ -479,7 +492,8 @@ export async function fetchSeats(credential: string, have: string[],
           // token the seat is working with; when it holds none, the newest token so far keeps working, because its
           // answer may still be on its way to the runner. Everything else ends.
           const live = await tx.appToken.findMany({ where: { runnerId: runner.id, userId: account.id, isRevoked: false }, orderBy: { createdAt: 'desc' }, select: { id: true } });
-          const spare = kept?.id ?? live[0]?.id;
+          // A simultaneous trial renewal can already have replaced the runner's previous choice.
+          const spare = kept && (!trialSeatId || live.some(token => token.id === kept.id)) ? kept.id : live[0]?.id;
           const before = live.filter(token => token.id !== spare);
           if (before.length) await tx.appToken.updateMany({ where: { id: { in: before.map(token => token.id) } }, data: { isRevoked: true, revokedAt: new Date() } });
           // A run may end while the seat, project or earlier tokens are locked. Roll back the renewal in that case.
@@ -539,9 +553,9 @@ export async function fetchSeats(credential: string, have: string[],
           && !await tx.agentRun.count({ where: { id, ...ours } })) runsNotStored.push(id);
       }
     });
-    // A runner keeping a token skips the mint checks. Recheck the whole company response in one read
-    // so an owner leaving during this ask also drops held tokens and any fallback answers.
-    if (company && answer.length) {
+    // Held tokens skip the mint checks. Trials check their single seat with the run below.
+    // For other company runners, check every owner again before returning any seats.
+    if (company && !trialSeatId && answer.length) {
       const current = await prisma.agentSeat.findMany({ where: { ...mine, id: { in: answer.map(row => row.id) } },
         select: { id: true, ownerId: true, userId: true } });
       const original = new Map(seats.map(seat => [seat.id, seat]));
@@ -551,7 +565,7 @@ export async function fetchSeats(credential: string, have: string[],
       }).map(row => row.id));
       answer = answer.filter(row => eligible.has(row.id));
     }
-    trial = trialSeatId ? await trialDelivery(prisma, runner.id, trialSeatId) : null;
+    trial = trialSeatId ? await trialDelivery(prisma, runner.id, trialSeatId, seats[0]) : null;
   } catch (error) {
     if (issuedTrialTokenId) await revokeTrialToken(issuedTrialTokenId).catch(() => undefined);
     throw error;
