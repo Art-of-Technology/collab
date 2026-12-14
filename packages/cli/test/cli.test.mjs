@@ -2362,6 +2362,19 @@ test('seat setup names the unknown role from the selection and sends no apply', 
   assert.deepEqual(f.calls.map(call => call.method), ['GET']);
 });
 
+test('seat setup help names the six default seats', async t => {
+  const f = await fixture(t);
+  const result = await f.run(['seat', 'setup', '--help']);
+  assert.equal(result.code, 0, result.stderr);
+  const description = result.data.commands['seat setup'].description;
+  const named = description.match(/The default is ([^.]+)\./);
+  assert.ok(named, description);
+  assert.deepEqual(named[1].replace(/ and /, ', ').split(', '),
+    ['developer', 'reviewer', 'release', 'security', 'lead', 'planner']);
+  assert.match(description, /Planner is shared across the workspace\./);
+  assert.equal(f.calls.length, 0);
+});
+
 test('seat setup reads the preview, creates nothing without --yes, and never prints a token', async t => {
   const preview = { project: { id: 'project-one', name: 'Seatlense', issuePrefix: 'SE', mode: 'handoffs' },
     seats: [{ role: 'developer', name: 'Seatlense Developer', exists: false }], missing: ['developer'],
