@@ -40,3 +40,21 @@ test('the pages say how an existing project gets its lead and the planner', () =
       `agents/${slug} says a project set up this way is led by its own lead`);
   }
 });
+
+test('the runner prompt accepts a planner skipped for want of permission', () => {
+  const prompt = page('bring-your-own-runner').markdown.split('```text')[1].split('```')[0];
+  const check = prompt.split(/\n7\. /)[1].split(/\n8\. /)[0].replace(/\s+/g, ' ');
+  assert.doesNotMatch(check, /all six seats must now exist/i);
+  assert.match(check, /five project seats \(developer, reviewer, release, security and lead\) must now exist/);
+  assert.match(check, /planner must exist too, unless the preview says it was not created because I may not manage the workspace's permissions/);
+});
+
+test('running setup again adds every default seat a project lacks, not only the lead and the planner', () => {
+  for (const slug of ['switch-to-seats', 'create-a-seat', 'seats']) {
+    const rerun = blocks(slug).find(block => /collab seat setup PREFIX --yes/.test(block) && /again/i.test(block));
+    assert.ok(rerun, `agents/${slug} has the rerun paragraph`);
+    assert.match(rerun, /set up when setup gave a developer, reviewer, release and security seat/, `agents/${slug}: ${rerun}`);
+    assert.match(rerun, /A project that lacks another of the six seats gets that one too/, `agents/${slug}: ${rerun}`);
+    assert.match(rerun, /planner is skipped\b.* when you may not manage the workspace's permissions/, `agents/${slug}: ${rerun}`);
+  }
+});

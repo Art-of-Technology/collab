@@ -74,8 +74,11 @@ Rules for the whole task:
    Only if I say yes, run `collab seat setup <PREFIX> --yes`. Show me the seats
    it created, the issues it carried over, and which seats the runner has not
    fetched a token for yet; that is normal until its next ask.
-7. Run `collab seat setup <PREFIX>` once more and show it to me. All six seats
-   must now exist and the project must be on seats. The preview does not carry
+7. Run `collab seat setup <PREFIX>` once more and show it to me. The five
+   project seats (developer, reviewer, release, security and lead) must now
+   exist, and the project must be on seats. The planner must exist too, unless
+   the preview says it was not created because I may not manage the
+   workspace's permissions: then tell me so. The preview does not carry
    the token state; the reply in step 6 is where that was.
 8. Stop there. Giving a seat its first issue is mine, under Assignee on the
    issue.
