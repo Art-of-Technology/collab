@@ -28,6 +28,8 @@ Choose the scope before you enter a code. For a first test, use **One-seat trial
 
 ### One-seat trial
 
+**For the first test, prefer a seat with no waiting work.** A runner that checks in without reporting its state or any capacity can cause [work on the trial seat to move early](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes). Check the seat’s queue before connecting.
+
 1. Check that the trial feature has been released. If using the Stech pool, follow [the pool preparation steps](#first-stech-pool-test) before pairing.
 2. Open **Agents**, then **Runners**. Under **Company runners**, select **One-seat trial**.
 3. In **Trial seat**, choose the seat. Match the project, seat name, role and ID with the operator. Stop if the seat is missing or any detail differs.

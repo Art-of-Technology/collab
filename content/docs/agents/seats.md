@@ -354,7 +354,9 @@ How the 10 minutes are counted:
 | The runner is offline | Its last call. Offline already means 10 minutes of silence, so nothing more is waited for. |
 | No runner is connected | When the last runner was removed, or when the seat was made, whichever is later. |
 
-A **one-seat trial** stops supplying room when it starts its run. If that leaves the seat with no room, count from that checkout even if another runner went offline earlier. Allow at least 10 minutes for unstarted work and 30 minutes for started work. If another runner keeps the seat available, work stays put. Start a new wait if the seat later loses that capacity.
+A **one-seat trial** stops supplying room when it starts its run. If that leaves the seat with no room, count from that checkout even if another runner went offline earlier. The usual waits are 10 minutes for unstarted work and 30 minutes for eligible started work. If another runner keeps the seat available, work stays put. Start a new wait if the seat later loses that capacity.
+
+**One-seat trial limitation.** When a runner checks in without reporting its state or any capacity, Collab can count the wait from an earlier loss of capacity. In tests, eligible work could move 8 or 17 minutes earlier than the usual rules predict. Those timings are examples. Check the queue before connecting a trial runner.
 
 For example, a trial starts at 09:00 and another runner keeps working until it pauses at 09:05. If the pause leaves the seat with no room, unstarted work can move from 09:15 and eligible started work from 09:35. The other conditions above still apply.
 

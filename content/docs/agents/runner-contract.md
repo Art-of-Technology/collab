@@ -621,6 +621,8 @@ Collab keeps reports separately for each runner. When several runners serve a se
 
 A [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial) can contribute a figure only for the selected seat and only until its first checkout commits. After that, even a fresh report cannot make the trial available for another start. Other eligible runners keep their own figures. Retiring a seat ends its trial. A replacement seat cannot inherit the allowance.
 
+**One-seat trial limitation.** A check-in without `state` can leave an earlier reassignment timer running if `rooms` is missing or empty. Send the current state and accurate capacity readings on every call. See [when waiting work can move early](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes).
+
 Collab reads each eligible runner’s report as follows.
 
 | A seat reads as | When |
