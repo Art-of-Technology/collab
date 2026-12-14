@@ -268,19 +268,34 @@ const adoptedTokens = new Set<string>();
  * takes over when the runner starts using it, and a renewal it never uses leaves the old token working to its own
  * expiry. Once per token per process; it is the same write every time, so a lost one costs only a later request.
  */
-async function adoptRunnerToken(token: { id: string; runnerId: string; userId: string | null; createdAt: Date }) {
-  if (adoptedTokens.has(token.id)) return;
-  try {
-    await prisma.appToken.updateMany({
-      where: { runnerId: token.runnerId, userId: token.userId, isRevoked: false, createdAt: { lt: token.createdAt } },
-      data: { isRevoked: true, revokedAt: new Date() },
+async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userId: string | null; tokenExpiresAt: Date | null }) {
+  const { id, runnerId, userId, accessToken, tokenExpiresAt } = token;
+  if (adoptedTokens.has(id)) return true;
+  let adopted = false;
+  const stillMatches = await prisma.$transaction(async tx => {
+    if (!(await tx.$queryRaw<unknown[]>`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`).length) return false;
+    const current = await tx.appToken.findUnique({
+      where: { id, runnerId, userId, accessToken, tokenExpiresAt, isRevoked: false },
+      select: { createdAt: true },
     });
-  } catch {
-    // Authentication is not refused because a token it replaces could not be ended.
-    return;
+    if (!current) return false;
+    if (tokenExpiresAt && tokenExpiresAt < new Date()) return true;
+    try {
+      await tx.appToken.updateMany({
+        where: { runnerId, userId, isRevoked: false, createdAt: { lt: current.createdAt } },
+        data: { isRevoked: true, revokedAt: new Date() },
+      });
+      adopted = true;
+    } catch {
+      // Authentication is not refused because a token it replaces could not be ended.
+    }
+    return true;
+  });
+  if (adopted) {
+    if (adoptedTokens.size >= 1000) adoptedTokens.delete(adoptedTokens.keys().next().value!);
+    adoptedTokens.add(id);
   }
-  if (adoptedTokens.size >= 1000) adoptedTokens.delete(adoptedTokens.keys().next().value!);
-  adoptedTokens.add(token.id);
+  return stillMatches;
 }
 
 async function findInstallationByAccessToken(token: string) {
@@ -414,7 +429,7 @@ async function matchAccessToken(token: string, fingerprint: string, verified?: V
           continue;
         }
 
-        if (appToken.runnerId) await adoptRunnerToken({ ...appToken, runnerId: appToken.runnerId });
+        if (appToken.runnerId && !await adoptRunnerToken({ ...appToken, runnerId: appToken.runnerId })) continue;
 
         // Return virtual installation data for system app
         return {

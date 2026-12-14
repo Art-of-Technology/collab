@@ -109,9 +109,10 @@ test('one seat for a company trial', async t => {
     assert.deepEqual((await prisma.agentSeatRoom.findMany()).map(r => r.seatId), [chosen.id]);
     const now = new Date();
     const readings = await seats.runnerRooms(prisma, [chosen.id, next.id], now);
-    const holders = await runners.seatRunners(prisma, [chosen.id, next.id]);
-    assert.deepEqual(Array.from(holders.get(chosen.id), row => [row.runnerId, row.tokenState, row.room.room]), [[runner.id, 'held', 80]]);
-    assert.equal(holders.get(next.id).length, 0);
+    for (const holders of [runners.seatRunnerHolders(readings, now), await runners.seatRunners(prisma, [chosen.id, next.id])]) {
+      assert.deepEqual(Array.from(holders.get(chosen.id), row => [row.runnerId, row.tokenState, row.room.room]), [[runner.id, 'held', 80]]);
+      assert.equal(holders.get(next.id).length, 0);
+    }
     assert.equal(seats.bestRoom(readings.get(chosen.id), now).room.room, 80);
     const kept = await fetch(held);
     assert.deepEqual(Array.from(kept.seats, seat => seat.id), [chosen.id]);
