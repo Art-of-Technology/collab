@@ -2,7 +2,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import type { RankedDocument, SearchDocument, SearchQuery, SearchType } from './agent-search-query';
 import type { SearchScope } from './agent-search-scope';
-import { COPIED_NOTE, EXIT_NOTE_EVENT, LEXICAL_SOURCES, MIRRORED_ACTIONS, type LexicalSource } from './agent-search-sources';
+import { COPIED_NOTE, EXIT_NOTE_EVENT, LEXICAL_ONLY_ACTIONS, LEXICAL_SOURCES, MIRRORED_ACTIONS, type LexicalSource } from './agent-search-sources';
 
 const sql = Prisma.sql;
 const union = (queries: Prisma.Sql[]) => Prisma.join(queries, ' UNION ALL ');
@@ -101,7 +101,8 @@ function source(scope: SearchScope, kind: LexicalSource) {
 export async function vectorScope(scope: SearchScope, limit: number) {
   const documents = union(scope.types.map(type => {
     const s = source(scope, type);
-    return sql`SELECT ${s.identity} FROM ${s.table} d ${s.joins} WHERE ${s.eligible} AND ${s.where}`;
+    const embedded = type === 'activity' ? sql`AND d.action NOT IN (${Prisma.join([...LEXICAL_ONLY_ACTIONS])})` : Prisma.empty;
+    return sql`SELECT ${s.identity} FROM ${s.table} d ${s.joins} WHERE ${s.eligible} ${embedded} AND ${s.where}`;
   }));
   const [{ total }] = await prisma.$queryRaw<{ total: number }[]>(sql`SELECT count(*)::int AS total FROM (${documents}) candidates`);
   const rows = total && total <= limit

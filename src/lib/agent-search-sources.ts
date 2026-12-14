@@ -20,7 +20,12 @@ export const MIRRORED_ACTIONS = ['COMMENTED'] as const;
  */
 export const EXIT_NOTE_EVENT = 'AGENT_RUN_FINISHED';
 export const COPIED_NOTE = String.raw`"content":"(\\.|[^"\\])*"`;
-export const withoutCopiedNote = (action: string, details: string | null) =>
+/**
+ * Activity entries left out of vector scope. The producer embeds an event's whole details, so the stored vector of a
+ * finished run's event still holds the copied note: these rank lexically only, where the note is blanked.
+ */
+export const LEXICAL_ONLY_ACTIONS = [EXIT_NOTE_EVENT] as const;
+export const withoutCopiedNote =(action: string, details: string | null) =>
   action === EXIT_NOTE_EVENT && details ? details.replace(new RegExp(COPIED_NOTE, 'g'), '"content":""') : details;
 
 export type WorkSource = {
