@@ -104,7 +104,7 @@ function fixture(actualLoaders = false) {
     '@/lib/dashboard/needs-you': { loadNeedsYou: async input => {
       state.reads.push('needs-you'); state.overviewReads.push(['needs-you', input]);
       if (state.needsYouFails) throw Error('private loader failure');
-      return null;
+      return state.needsYou ?? null;
     } },
     '@/lib/dashboard/agents-now': { loadAgentsNow: async input => {
       state.reads.push('agents-now'); state.overviewReads.push(['agents-now', input]);
@@ -210,6 +210,24 @@ test('Home passes validated filters and a stable actor to its loaders', async ()
     ['agents-now', { actorId: 'actor', workspaceId: 'ws' }],
     ['shipped', { actorId: 'actor', workspaceId: 'ws' }],
   ]);
+});
+test('Show more keeps the validated workspace and filters and rechecks the Home viewer', async () => {
+  const f = fixture();
+  const node = await f.renderSearch({ scope: 'mine', kind: 'question' });
+  const more = node.props.loadMoreAction;
+  const prefixHash = 'a'.repeat(64);
+  const page = { kind: 'ready', items: [{ id: 'question:later' }], counts: { question: 21 }, prefixHash: 'b'.repeat(64) };
+  f.state.needsYou = { ...page, byProject: { p: 21 }, waitingSeats: [{ seatId: 'seat' }], oldestQuestion: null };
+  assert.deepEqual(JSON.parse(JSON.stringify(await more(20, prefixHash))), page);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.state.overviewReads.at(-1))), ['needs-you', {
+    actorId: 'actor', workspaceId: 'ws', scope: 'mine', kind: 'question', offset: 20, prefixHash,
+  }]);
+  const reads = f.state.overviewReads.length;
+  for (const offset of [-1, '20', 1.5, Infinity]) assert.equal((await more(offset, prefixHash)).kind, 'denied');
+  assert.equal((await more(20, 'invalid')).kind, 'denied');
+  f.state.actorId = 'other';
+  assert.equal((await more(20, prefixHash)).kind, 'denied');
+  assert.equal(f.state.overviewReads.length, reads);
 });
 test('invalid dashboard filters are denied before workspace data reads', async () => {
   for (const search of [{ scope: ['mine'] }, { scope: 'admin' }, { q: ['secret'] }, { q: 'x'.repeat(101) }, { page: '0' }, { page: '1.5' }, { page: '10000' }, { kind: ['due'] }, { kind: 'all' }, { dormant: ['1'] }, { dormant: '0' }]) {
