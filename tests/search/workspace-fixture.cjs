@@ -97,7 +97,7 @@ async function seed() {
   }
 }
 
-function services(raw) {
+function services(raw, getServerSession = async () => ({ user: { id: 'reader', email: 'reader@example.test' } })) {
   const prisma = raw.$extends(load('src/lib/issue-visibility.ts').issueVisibilityExtension(Prisma.dmmf.datamodel.models));
   const context = { user: { id: 'reader' }, workspace: { id: 'w', slug: 'w' }, token: { scopes: ['issues:read', 'context:read'] } };
   const deps = { '@/lib/prisma': { prisma }, zod: require('zod') };
@@ -122,7 +122,8 @@ function services(raw) {
   };
   const normal = build(false), delayed = build(true);
   const web = load('src/actions/search.ts', {
-    ...deps, '@/lib/request-session': { getServerSession: async () => ({ user: { email: 'reader@example.test' } }) },
+    ...deps, '@/lib/request-session': { getServerSession },
+    '@/lib/agent-search': normal, '@/lib/agent-search-query': query,
     '@/lib/auth-options': {}, '@/lib/workspace-helpers': { getWorkspaceId: async () => 'w' },
   }, { console });
   const runs = load('src/lib/agent-runs.ts', {
@@ -130,7 +131,8 @@ function services(raw) {
   }, { Date });
   return {
     search: (request, provider) => (provider === 'timeout' ? delayed : normal).searchProjectContent(context, query.searchQuerySchema.parse(request)),
-    web: () => web.searchContent(queryCases.phrase, 'all'),
+    web: () => web.searchContent(queryCases.phrase, 'all', 'w'),
+    searchContent: web.searchContent,
     run: () => runs.runContext(context, related.issueId),
   };
 }
