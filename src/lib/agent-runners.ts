@@ -42,7 +42,9 @@ async function retiredTrials(db: DB, runnerIds: string[]) {
 async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: { ownerId: string | null; userId: string }) {
   const [current] = await db.$queryRaw<{ usedAt: Date | null; leaseUntil: Date | null; userId: string | null; ownerId: string | null }[]>`
     SELECT r."trialUsedAt" AS "usedAt", s."userId", s."ownerId",
-      (SELECT MAX(j."leaseUntil") FROM "AgentRun" j WHERE j."runnerId" = r.id AND j."seatId" = r."trialSeatId"
+      (SELECT MAX(j."leaseUntil") FROM "AgentRun" j
+        JOIN "Issue" i ON i.id = j."issueId" AND i."deletedAt" IS NULL
+        WHERE j."runnerId" = r.id AND j."seatId" = r."trialSeatId"
         AND j."endedAt" IS NULL AND j.state IN ('running', 'waiting')) AS "leaseUntil"
     FROM "AgentRunner" r
     LEFT JOIN "AgentSeat" s ON s.id = r."trialSeatId" AND s."workspaceId" = r."workspaceId"
@@ -318,14 +320,15 @@ export async function listRunners(workspaceId: string, viewerId: string) {
   const manager = may(viewer, 'companyRunners.manage');
   const eligible = eligibleSeats(workspaceId, null);
   const choices = manager ? await prisma.agentSeat.findMany({ where: eligible, orderBy: [{ name: 'asc' }, { id: 'asc' }],
-    select: { id: true, name: true, role: true, project: { select: { id: true, name: true } } } }) : [];
+    select: { id: true, name: true, role: true, customRole: { select: { name: true } }, project: { select: { id: true, name: true } } } }) : [];
   const mayManageCompany = manager && may(await getWorkspaceAuthority(viewerId, workspaceId), 'companyRunners.manage');
   const count = manager ? choices.length : company.length ? await prisma.agentSeat.count({ where: eligible }) : 0;
   const bound = company.flatMap(row => row.trialSeatId ? [row.trialSeatId] : []);
   const current = manager ? choices : bound.length ? await prisma.agentSeat.findMany({ where: { ...eligible, id: { in: bound } }, select: { id: true } }) : [];
   const selectable = new Set(current.map(seat => seat.id));
   const retired = await retiredTrials(prisma, company.filter(row => row.trialSeatId).map(row => row.id));
-  return { owner, mayManageCompany, ...(mayManageCompany && { trialSeats: choices }),
+  return { owner, mayManageCompany,
+    ...(mayManageCompany && { trialSeats: choices.map(({ customRole, ...seat }) => ({ ...seat, customRole: customRole?.name ?? null })) }),
     company: company.filter(row => !retired.has(row.id)).map(({ id, name, admittedAt, lastSeenAt, state, trialSeatId, trialUsedAt }) => ({
       id, name, admittedAt, lastSeenAt, state, seats: trialSeatId ? Number(!trialUsedAt && selectable.has(trialSeatId)) : count,
       ...(trialSeatId && { trial: { ...(mayManageCompany && { seatId: trialSeatId }), usedAt: trialUsedAt } }),
@@ -457,13 +460,16 @@ export async function fetchSeats(credential: string, have: string[],
   let answer = [];
   let issuedTrialTokenId: string | null = null;
   const deliver = !trialSeatId || (await trialDelivery(prisma, runner.id, trialSeatId)).deliver;
-  for (const { userId, ownerId: seatOwner, ...details } of deliver ? seats : []) {
+  for (const { userId, ownerId: seatOwner, ...details } of seats) {
     if (!seatOwner) continue;
     // A company runner can hold seats owned by different people. A personal runner already names its owner.
     const seat = company ? { ...details, ownerId: seatOwner } : details;
     // The newest of the seat's tokens that the runner says it holds.
     const kept = held.find(token => token.userId === userId && have.includes(token.id));
-    if (kept && kept.tokenExpiresAt && kept.tokenExpiresAt > renewFrom) {
+    // An extension committed during the first read may only be visible on the final read.
+    // Keep an existing seat as a candidate without minting on an inactive lease.
+    if (!deliver && !kept) continue;
+    if (kept && (!deliver || (kept.tokenExpiresAt && kept.tokenExpiresAt > renewFrom))) {
       answer.push({ ...seat, tokenId: kept.id, expiresAt: kept.tokenExpiresAt });
       continue;
     }
@@ -492,10 +498,17 @@ export async function fetchSeats(credential: string, have: string[],
           // token the seat is working with; when it holds none, the newest token so far keeps working, because its
           // answer may still be on its way to the runner. Everything else ends.
           const live = await tx.appToken.findMany({ where: { runnerId: runner.id, userId: account.id, isRevoked: false }, orderBy: { createdAt: 'desc' }, select: { id: true } });
-          // A simultaneous trial renewal can already have replaced the runner's previous choice.
-          const spare = kept && (!trialSeatId || live.some(token => token.id === kept.id)) ? kept.id : live[0]?.id;
+          let spare = kept?.id ?? live[0]?.id;
+          if (trialSeatId && kept && kept.id !== live[0]?.id) {
+            // The runner may have adopted the newer answer since the list was read.
+            // Lock the claimed token before deciding whether the newer one can be pruned.
+            const [current] = await tx.$queryRaw<{ id: string }[]>`
+              SELECT id FROM "AppToken" WHERE id = ${kept.id} AND "runnerId" = ${runner.id} AND "userId" = ${account.id}
+                AND NOT "isRevoked" AND "tokenExpiresAt" > ${new Date()} FOR UPDATE`;
+            if (!current) spare = live[0]?.id;
+          }
           const before = live.filter(token => token.id !== spare);
-          if (before.length) await tx.appToken.updateMany({ where: { id: { in: before.map(token => token.id) } }, data: { isRevoked: true, revokedAt: new Date() } });
+          if (before.length) await tx.appToken.updateMany({ where: { id: { in: before.map(token => token.id) }, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
           // A run may end while the seat, project or earlier tokens are locked. Roll back the renewal in that case.
           if (trialSeatId && (seat.id !== trialSeatId || !(await trialDelivery(tx, runner.id, trialSeatId)).deliver)) {
             throw new HandoffError('runner_trial_used', 'This trial has finished', 409);

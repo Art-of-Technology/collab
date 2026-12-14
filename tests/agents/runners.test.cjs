@@ -822,6 +822,71 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     });
   }
 
+  await t.test('an extension during the first lookup retains the held seat past the original deadline', async t => {
+    const { credential, tokenId, start } = await trialAtCheckout(t);
+    const { run } = await start();
+    let now = run.leaseUntil.getTime() - 1, extended = false;
+    const timed = loadRunners(class extends Date {
+      constructor(value = now) { super(value); }
+      static now() { return now; }
+    });
+    const answer = await afterRead(prisma, '$queryRaw', async () => {
+      if (extended) return;
+      extended = true;
+      await prisma.agentRun.update({ where: { id: run.id }, data: { leaseUntil: new Date(now + 60_000) } });
+      now += 1000;
+    }, () => timed.fetchSeats(credential, [tokenId]));
+    assert.ok(extended);
+    assert.deepEqual(Array.from(answer.seats, s => [s.id, s.tokenId, s.token]), [[ada.id, tokenId, undefined]]);
+  });
+
+  await t.test('a trial retries a lost renewal and keeps at most two answers usable', async t => {
+    const { runnerId, tokenId, start, refresh } = await trialAtCheckout(t);
+    await start();
+    await prisma.appToken.update({ where: { id: tokenId }, data: { tokenExpiresAt: new Date(Date.now() + 86_400_000) } });
+    const [firstCode, first] = await refresh();
+    const [secondCode, second] = await refresh();
+    assert.deepEqual([firstCode, secondCode], [200, 200]);
+    const [lost, retry] = [first, second].map(answer => answer.seats[0].tokenId);
+    assert.equal(new Set([tokenId, lost, retry]).size, 3);
+    const live = await prisma.appToken.findMany({ where: { runnerId, isRevoked: false }, select: { id: true } });
+    assert.deepEqual(live.map(row => row.id).sort(), [tokenId, retry].sort());
+  });
+
+  for (const failure of ['finish', 'report']) {
+    await t.test(`a replacement adopted during renewal survives a late ${failure}`, async t => {
+      const { credential, tokenId, runnerId, start, replace } = await trialAtCheckout(t);
+      const { run } = await start();
+      await prisma.appToken.update({ where: { id: tokenId }, data: { tokenExpiresAt: new Date(Date.now() + 86_400_000) } });
+      const [code, first] = await replace();
+      assert.equal(code, 200);
+      const adopted = first.seats[0].tokenId;
+      assert.notEqual(adopted, tokenId);
+      const original = prisma.$transaction;
+      const interrupted = new Error('state report interrupted');
+      let readBoth = false;
+      // A different connection adopts the first reply while this request is deciding what to keep.
+      prisma.$transaction = async (operation, ...options) => {
+        if (readBoth && failure === 'report') throw interrupted;
+        const result = await original.call(prisma, tx => afterRead(tx.appToken, 'findMany', async ({ where }) => {
+          if (readBoth || where.runnerId !== runnerId) return;
+          readBoth = true;
+          await prisma.appToken.update({ where: { id: tokenId }, data: { isRevoked: true, revokedAt: new Date() } });
+        }, () => operation(tx)), ...options);
+        if (readBoth && failure === 'finish')
+          await prisma.agentRun.update({ where: { id: run.id }, data: { state: 'finished', endedAt: new Date() } });
+        return result;
+      };
+      try {
+        const next = runners.fetchSeats(credential, [tokenId], { state: 'working' });
+        if (failure === 'report') await assert.rejects(next, error => error === interrupted);
+        else assert.equal((await next).seats.length, 0);
+      } finally { prisma.$transaction = original; }
+      assert.ok(readBoth);
+      assert.deepEqual(await prisma.appToken.findMany({ where: { runnerId, isRevoked: false }, select: { id: true } }), [{ id: adopted }]);
+    });
+  }
+
   await t.test('a late renewal preserves the replacement already in use when the run finishes', async t => {
     const { runnerId, tokenId, start, refresh, replace } = await trialAtCheckout(t);
     const { run } = await start();
