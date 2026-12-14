@@ -256,19 +256,22 @@ test('one seat for a company trial', async t => {
     assert.equal(await events('agent_seat.room_back'), 3);
   });
 
-  await t.test('a removed trial cannot follow a reused seat ID to a new owner', async () => {
+  await t.test('a trial cannot follow a retired seat name to another owner or project', async () => {
+    await prisma.project.create({ data: { id: 'second', workspaceId: 'w', name: 'Second', slug: 'second', issuePrefix: 'S' } });
     const original = await makeSeat('replacement', 'member');
     const old = await fetchTrial(original);
-    await runners.removeRunner({ workspaceId: 'w', actorId: 'owner', runnerId: old.id });
     await seats.retireSeat({ workspaceId: 'w', actorId: 'owner', seatId: original.id });
-    const replacement = await makeSeat(original.name, 'owner');
+    const { seat: replacement } = await seats.createSeat({ workspaceId: 'w', projectId: 'second', actorId: 'owner',
+      ownerId: 'owner', name: original.name, role: 'developer', byRunner: true, expiresInDays: 30 });
     assert.equal(replacement.id, original.id);
     assert.equal(replacement.ownerId, 'owner');
+    assert.equal(replacement.projectId, 'second');
     for (const have of [[], [old.tokenId]]) {
       await assert.rejects(runners.fetchSeats(old.credential, have), { code: 'runner_refused', status: 401 });
     }
     await assert.rejects(runners.fetchSeats(old.credential, [], { rooms: [room(replacement)] }), { code: 'runner_refused' });
     assert.equal(await prisma.appToken.count({ where: { runnerId: old.id, isRevoked: false } }), 0);
+    assert.equal(await prisma.agentSeatRoom.count({ where: { runnerId: old.id } }), 0);
     assert.ok(!(await runners.listRunners('w', 'owner')).company.some(row => row.id === old.id));
     const fresh = await fetchTrial(replacement);
     const held = await runners.fetchSeats(fresh.credential, [fresh.tokenId]);

@@ -22,6 +22,19 @@ export const RUNNER_STATES = ['working', 'paused', 'disk_full'] as const;
 // No 0, O, 1, I, L or U: the code is read off one screen and typed into another.
 const ALPHABET = 'ABCDEFGHJKMNPQRSTVWXYZ23456789';
 
+// A reused name keeps its seat ID. Retirement and admission both lock the seat and
+// record their events in the same transaction, even when the runner stays offline.
+async function retiredTrials(db: DB, runnerIds: string[]) {
+  const rows = runnerIds.length ? await db.$queryRaw<{ id: string }[]>`
+    SELECT DISTINCT r.id FROM "AgentRunner" r
+    JOIN "AppAuditLog" e ON e."workspaceId" = r."workspaceId" AND e.action = 'agent_seat.retired'
+      AND e.details->>'seatId' = r."trialSeatId"
+    LEFT JOIN "AppAuditLog" a ON a."workspaceId" = r."workspaceId" AND a.action = 'agent_runner.admitted'
+      AND a.details->>'runnerId' = r.id
+    WHERE r.id = ANY(${runnerIds}) AND ((a.details->'priorRetirements') ? e.id) IS NOT TRUE` : [];
+  return new Set(rows.map(row => row.id));
+}
+
 // Once the trial is used, only a live run on that runner still needs its seat.
 async function trialDelivery(db: DB, runnerId: string, seatId: string) {
   const current = await db.agentRunner.findFirst({ where: { id: runnerId, trialSeatId: seatId, removedAt: null },
@@ -29,7 +42,7 @@ async function trialDelivery(db: DB, runnerId: string, seatId: string) {
       where: { seatId, endedAt: null, state: { in: ['running', 'waiting'] }, leaseUntil: { gte: new Date() } },
       take: 1, select: { id: true },
     } } });
-  if (!current) throw new HandoffError('runner_refused', 'This runner credential is not accepted', 401);
+  if (!current || (await retiredTrials(db, [runnerId])).has(runnerId)) throw new HandoffError('runner_refused', 'This runner credential is not accepted', 401);
   return { usedAt: current.trialUsedAt, deliver: !current.trialUsedAt || current.runs.length > 0 };
 }
 
@@ -173,8 +186,12 @@ export async function admitRunner(input: { workspaceId: string; actorId: string;
     if (!runner) throw new HandoffError('code_not_found', 'No runner is waiting with this code. A code works once and for 15 minutes: start the pairing on the runner again', 404);
     const before = ownerId === null ? [] : await tx.agentRunner.findMany({ where: { workspaceId, kind: 'person', ownerId, removedAt: null, id: { not: runner.id } }, select: { id: true, name: true, kind: true } });
     for (const old of before) await end(tx, workspaceId, actorId, old, 'replaced');
+    // Transaction start times can predate a wait for the seat lock. Record which retirements were already visible.
+    const priorRetirements = trialSeatId ? await tx.appAuditLog.findMany({ where: { workspaceId, action: 'agent_seat.retired',
+      details: { path: ['seatId'], equals: trialSeatId } }, select: { id: true } }) : [];
     await tx.appAuditLog.create({ data: { workspaceId, actorId, action: 'agent_runner.admitted',
-      details: { runnerId: runner.id, name: runner.name, kind, ownerId, ...(trialSeatId && { trialSeatId }), replaced: before.map(old => old.id) } } });
+      details: { runnerId: runner.id, name: runner.name, kind, ownerId, ...(trialSeatId && { trialSeatId,
+        priorRetirements: priorRetirements.map(row => row.id) }), replaced: before.map(old => old.id) } } });
     return { runner: { ...runner, kind, ownerId, ...(trialSeatId && { trial: { seatId: trialSeatId, usedAt: null } }) }, replaced: before.map(old => old.name) };
   });
 }
@@ -295,8 +312,9 @@ export async function listRunners(workspaceId: string, viewerId: string) {
   const bound = company.flatMap(row => row.trialSeatId ? [row.trialSeatId] : []);
   const current = manager ? choices : bound.length ? await prisma.agentSeat.findMany({ where: { ...eligible, id: { in: bound } }, select: { id: true } }) : [];
   const selectable = new Set(current.map(seat => seat.id));
+  const retired = await retiredTrials(prisma, company.filter(row => row.trialSeatId).map(row => row.id));
   return { owner, mayManageCompany, ...(mayManageCompany && { trialSeats: choices }),
-    company: company.map(({ id, name, admittedAt, lastSeenAt, state, trialSeatId, trialUsedAt }) => ({
+    company: company.filter(row => !retired.has(row.id)).map(({ id, name, admittedAt, lastSeenAt, state, trialSeatId, trialUsedAt }) => ({
       id, name, admittedAt, lastSeenAt, state, seats: trialSeatId ? Number(!trialUsedAt && selectable.has(trialSeatId)) : count,
       ...(trialSeatId && { trial: { ...(mayManageCompany && { seatId: trialSeatId }), usedAt: trialUsedAt } }),
     })),
@@ -491,6 +509,7 @@ export async function fetchSeats(credential: string, have: string[],
     }
     const ids = seats.map(seat => seat.id);
     await lockSeats(tx, ids);
+    if (trialSeatId && (await retiredTrials(tx, [runner.id])).has(runner.id)) throw refused();
     const at = new Date();
     const current = await tx.agentSeat.findMany({ where: { id: { in: ids }, ...mine }, select: roomFields });
     const allowed = new Set(current.map(seat => seat.id));
