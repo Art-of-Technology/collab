@@ -535,7 +535,9 @@ Collab can return a seat with a null `project` for work across a workspace. A ru
 
 For a [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial), the response adds `runner.trial` with `seatId` and `usedAt`. A null `usedAt` means the allowance is unused. The first committed checkout sets it. A response can contain at most that seat, including on refresh or renewal. An empty list never authorizes a substitute.
 
-After first use, only a running or waiting trial run can still receive its seat. Finish that run alone. A batch with `alsoFinish` is refused with `403 runner_trial_scope` when the trial started the run or submits the batch. The runner can report the program only for its own run. A used trial contributes no capacity to another start. Ordinary company and personal runners omit `runner.trial`.
+After checkout, Collab returns the selected seat only while the trial runner’s own run is `running` or `waiting` with a valid lease. This applies whether the runner holds the token or needs a new one. Finish that run alone. A batch with `alsoFinish` is refused with `403 runner_trial_scope` when the trial started the run or submits the batch.
+
+Once the run ends or its lease expires, `seats` is empty. The trial runner can still [report the program its own run used](#report-the-program-a-run-used) if the selected seat remains eligible. A used trial contributes no capacity to another start. Ordinary company and personal runners omit `runner.trial`.
 
 A runner can get its seats' tokens from Collab instead of having them entered by hand. These two calls are under `/api/runner`, not `/api/apps/auth`, and neither takes a seat's token. People's steps are on [Connect a runner](/docs/agents/admit-a-runner).
 
@@ -584,7 +586,7 @@ curl -X POST -H "Authorization: Bearer $RUNNER_CREDENTIAL" -H "Content-Type: app
 | `refused` | Beside `runner` and `seats`, when any reported figures were not stored: the ids of those seats. See [Report room](#report-room). |
 | `refusedRuns` | Beside `runner` and `seats`, when any runs under `ended` were not eligible: the ids of those runs. See [Report the program a run used](#report-the-program-a-run-used). |
 
-A seat for which you hold no usable token gets a new one. With three overlapping asks, the first answer can arrive last with a revoked token. If a retained token is refused, ask again with what you hold to get a new one. If an answer or file is lost, ask again with what you hold.
+For each seat Collab returns, you get a new token if you hold no usable one, unless the seat has a `problem`. With three overlapping asks, the first answer can arrive last with a revoked token. If a retained token is refused or an answer or file is lost, ask again with what you hold.
 
 ### Report room
 
@@ -657,18 +659,22 @@ The issue can show whose allowance a finished or lost run used and its program: 
 | `program` | text, 1 to 64 printable ASCII characters after trimming | The program the run used, the same names as in `rooms`. |
 
 - In an entry, both fields are required and no other fields are allowed. A value outside the table is `400 invalid_request`, and nothing of that call is stored.
-- A run is stored only when it is a run of a seat this call's answer lists. The first program stored for a run stays: a later entry for the same run is ignored, not an error.
-- A run that is not of your seats, or does not exist, is not stored. The call is still answered `200`, and the answer names those runs' ids under `refusedRuns`. Every such run reads the same.
+- Personal and ordinary company runners can report a program for a run on a seat listed in the reply.
+- A trial runner can report only its own run on the selected seat. If that seat is still eligible, Collab accepts the `ended` entry even when the reply contains `"seats": []`.
+- Collab keeps the first program reported for a run and ignores later entries for it.
+- For unknown or ineligible runs, Collab returns `200` and lists their IDs under `refusedRuns`. For a trial, this includes any run another runner started on the same seat.
 - A call without `ended` is answered exactly as before.
 
 ### Renewal
 
-A fetched token lasts 30 days. Once it has a week or less left, your next ask carries a new token for that seat as well, and both work:
+A fetched token lasts 30 days. Renewal applies only to seats Collab still returns. After a trial’s first checkout, the original run must still be `running` or `waiting` with a valid lease.
+
+Once a token has a week or less left, your next ask carries a new token for that seat as well. Both tokens work.
 
 - Start using the new token. Your first request with it ends the one before, so the seat is never without a valid token.
 - Until you use it, the old token keeps working to its own expiry. A renewal nobody picks up is shown to people as "Renewal not picked up"; it stops nothing.
 - A token also ends when a second newer one is made for the same seat: you hold at most two usable tokens for a seat.
-- A runner that is away for the whole week comes back to an expired token. Ask with what you hold: a seat whose token ran out gets a new one. The seat can still run elsewhere if another runner has a usable token.
+- A runner that is away for the whole week comes back to an expired token. Ask with what you hold to get a replacement for each seat still listed. The seat can still run elsewhere if another runner has a usable token.
 
 Nothing is renewed for a seat run by hand. Those tokens keep the expiry they were made with.
 

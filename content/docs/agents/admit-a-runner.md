@@ -35,7 +35,7 @@ Choose the scope before you enter a code. For a first test, use **One-seat trial
 3. In **Trial seat**, choose the seat. Match the project, seat name, role and ID with the operator. Stop if the seat is missing or any detail differs.
 4. Start pairing on the trusted company machine. Enter its code in **Company runner code** within 15 minutes, then choose **Connect**. If the reply is unclear, refresh the list and look for that machine before retrying.
 5. Check for **1 run available** beside the selected seat. **Seat unavailable** means this runner cannot start a run. It will never substitute another seat.
-6. **Trial used** means the first run started. That run can finish. If no run was saved, Collab keeps its allowance. A run that stops early, loses its lease or has its issue deleted still counts.
+6. **Trial used** means the first run started. That run can finish. The runner keeps receiving the seat only while the run is running or waiting with a valid lease. If no run was saved, Collab keeps its allowance. A run that stops early, loses its lease or has its issue deleted still counts.
 7. To stop the test, choose **Remove**, then **Remove runner**. This disconnects the machine and revokes the tokens it fetched. Other runners stay connected.
 
 If the selected seat is retired, stop the trial. A replacement seat cannot use the old machine's allowance, even if it has the same name or ID. Check both products before arranging another test.
@@ -88,14 +88,16 @@ A seat run by hand keeps its hand-made token. A runner never gets it.
 
 ## Renewal and the end of a token
 
-A fetched token lasts 30 days, and nobody has to remember it:
+A fetched token lasts 30 days. Automatic renewal applies only to seats the runner still receives.
 
 - In its last week, the runner's next ask is answered with a new token for that seat as well. The old one keeps working until the runner uses the new one, so the seat is never without a valid token.
 - If the runner never uses the new one, nothing stops: the old token works to its own expiry, and the seat shows **Renewal not picked up**.
-- A runner that is away for the whole week leaves a token that runs out. Its next ask gets it a new token. Work waits only if no other runner can take it.
+- If the runner is away for the whole week, the token expires. The runner gets a replacement at its next check-in if it still receives the seat. Work waits only if no other runner can take it.
 - A seat run by hand is not renewed by this. Its token keeps the expiry it was made with.
 
-**Renew tokens** under **Agents**, **Runners** revokes everything that runner fetched at once, for when a token may have leaked. The runner fetches new tokens on its next ask, about a minute later, and other runners can keep working. Nothing has to be made again by hand.
+If a token may have leaked, choose **Renew tokens** under **Agents**, **Runners**. This immediately revokes all tokens that runner fetched. Other runners can keep working. At its next check-in, about a minute later, the runner gets replacements only for seats it still receives.
+
+After a trial starts its run, Collab sends a replacement token only while that run is running or waiting with a valid lease. Once the run ends or the lease expires, **Renew tokens** still revokes the old tokens, but the runner gets no seat or replacement token. It can still [report the program it used](/docs/agents/runner-contract#report-the-program-a-run-used) for its own run if the selected seat remains eligible.
 
 A fetched token is also revoked at once when:
 
