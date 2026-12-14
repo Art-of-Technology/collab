@@ -306,14 +306,15 @@ export async function listRunners(workspaceId: string, viewerId: string) {
   const manager = may(viewer, 'companyRunners.manage');
   const eligible = eligibleSeats(workspaceId, null);
   const choices = manager ? await prisma.agentSeat.findMany({ where: eligible, orderBy: [{ name: 'asc' }, { id: 'asc' }],
-    select: { id: true, name: true, role: true, project: { select: { id: true, name: true } } } }) : [];
+    select: { id: true, name: true, role: true, customRole: { select: { name: true } }, project: { select: { id: true, name: true } } } }) : [];
   const mayManageCompany = manager && may(await getWorkspaceAuthority(viewerId, workspaceId), 'companyRunners.manage');
   const count = manager ? choices.length : company.length ? await prisma.agentSeat.count({ where: eligible }) : 0;
   const bound = company.flatMap(row => row.trialSeatId ? [row.trialSeatId] : []);
   const current = manager ? choices : bound.length ? await prisma.agentSeat.findMany({ where: { ...eligible, id: { in: bound } }, select: { id: true } }) : [];
   const selectable = new Set(current.map(seat => seat.id));
   const retired = await retiredTrials(prisma, company.filter(row => row.trialSeatId).map(row => row.id));
-  return { owner, mayManageCompany, ...(mayManageCompany && { trialSeats: choices }),
+  return { owner, mayManageCompany,
+    ...(mayManageCompany && { trialSeats: choices.map(({ customRole, ...seat }) => ({ ...seat, customRole: customRole?.name ?? null })) }),
     company: company.filter(row => !retired.has(row.id)).map(({ id, name, admittedAt, lastSeenAt, state, trialSeatId, trialUsedAt }) => ({
       id, name, admittedAt, lastSeenAt, state, seats: trialSeatId ? Number(!trialUsedAt && selectable.has(trialSeatId)) : count,
       ...(trialSeatId && { trial: { ...(mayManageCompany && { seatId: trialSeatId }), usedAt: trialUsedAt } }),

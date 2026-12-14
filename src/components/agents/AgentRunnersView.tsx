@@ -16,8 +16,8 @@ interface Runner {
   id: string; name: string; admittedAt: string | null; lastSeenAt: string | null; seats: number;
   trial?: { seatId?: string; usedAt: string | null };
 }
-interface TrialSeat { id: string; name: string; role: string; project: { id: string; name: string } | null }
-const seatLabel = (seat: TrialSeat) => [seat.project?.name ?? 'Whole workspace', seat.name, seat.role].join(' · ');
+interface TrialSeat { id: string; name: string; role: string; customRole: string | null; project: { id: string; name: string } | null }
+const seatLabel = (seat: TrialSeat) => [seat.project?.name ?? 'Whole workspace', seat.name, seat.customRole ?? seat.role].join(' · ');
 interface RunnerList {
   runners: (Runner & { ownerId: string; ownerName: string | null })[];
   company: (Runner & { state: string | null })[] | null;
@@ -53,8 +53,11 @@ function Runners({ workspaceId, me, people }: Props) {
   const [renewing, setRenewing] = useState<Runner | null>(null);
   const failed = (description: string) => toast({ title: 'Error', description, variant: 'destructive' });
 
+  const latestLoad = useRef(0);
   const load = useCallback(async () => {
+    const request = ++latestLoad.current;
     const next: RunnerList | null = await fetch(url).then(r => r.ok ? r.json() : null).catch(() => null);
+    if (request !== latestLoad.current) return;
     if (!next || !Array.isArray(next.runners) || (next.mayManageCompany && !Array.isArray(next.company))) {
       setSelected(null);
       setList(current => current && { ...current, company: null, trialSeats: undefined });
@@ -63,11 +66,14 @@ function Runners({ workspaceId, me, people }: Props) {
     }
     setList(next);
     setSelected(previous => previous && next.mayManageCompany && next.trialSeats?.some(seat =>
-      seat.id === previous.id && seat.name === previous.name && seat.role === previous.role &&
+      seat.id === previous.id && seat.name === previous.name && seat.role === previous.role && seat.customRole === previous.customRole &&
       seat.project?.id === previous.project?.id && seat.project?.name === previous.project?.name) ? previous : null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url]);
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    void load();
+    return () => { latestLoad.current++; };
+  }, [load]);
 
   const call = async (request: Promise<Response>, fallback: string, connectingCompany = false) => {
     setBusy(true);

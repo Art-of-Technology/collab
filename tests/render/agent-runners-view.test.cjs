@@ -124,6 +124,42 @@ test('a trial needs one eligible seat before Connect and an invalid code preserv
   } finally { await React.act(async () => root.unmount()); }
 });
 
+test('trial choices, preview and confirmation use the Seats role name and a rename requires a fresh choice', async () => {
+  const qa = { ...chosen, name: 'QA-1', role: 'developer', customRole: { name: 'QA Tester' } };
+  const prisma = {
+    workspace: { findFirst: async () => ({ id: 'w' }) }, agentRunner: { findMany: async () => [] },
+    agentSeat: { groupBy: async () => [], findMany: async ({ select }) => [Object.fromEntries(Object.keys(select).map(key => [key, qa[key]]))] },
+  };
+  const { listRunners } = load('src/lib/agent-runners.ts', {
+    '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': {}, '@/lib/agent-tokens': {}, '@/lib/agent-seats': {},
+    '@/lib/workspace-authority': { getWorkspaceAuthority: async id => id, may: (id, permission) => id === 'admin' && permission === 'companyRunners.manage' },
+  });
+  assert.equal((await listRunners('w', 'member')).trialSeats, undefined);
+  const root = await render([], [200, await listRunners('w', 'admin')]);
+  try {
+    const section = companySection(), connect = action(section, 'Connect');
+    await click(section.querySelector('#company-trial'));
+    const select = section.querySelector('#company-trial-seat');
+    assert.match(select.textContent, /QA-1 · QA Tester/);
+    await choose(select, qa.id);
+    await type(section.querySelector('#company-runner-code'), 'AAAA-BBBB');
+    assert.match(section.querySelector('[role=status]').textContent, /QA-1 · QA Tester/);
+    qa.customRole = { name: 'QA Lead' };
+    const renamed = await listRunners('w', 'admin');
+    answers = [[503, {}], [200, renamed]];
+    await click(connect);
+    assert.equal(select.value, '');
+    assert.equal(connect.disabled, true);
+    await choose(select, qa.id);
+    answers = [[201, { runner: limited, replaced: [] }], [200, { ...renamed, company: [limited] }]];
+    await click(connect);
+    assert.deepEqual(calls.at(-2)[2], { code: 'AAAA-BBBB', kind: 'company', trial: { seatId: qa.id } });
+    assert.match(notices.at(-1).description, /QA-1 · QA Lead/);
+    assert.match(section.querySelector('tbody').textContent, /QA-1 · QA Lead/);
+    assert.doesNotMatch(section.textContent, /developer|QA Tester/);
+  } finally { await React.act(async () => root.unmount()); }
+});
+
 test('after a rejected trial seat, recheck the list and require another choice even for a reused ID', async () => {
   for (const reply of [[200, { ...manage, trialSeats: [{ ...chosen, project: { id: 'p2', name: 'Other' } }] }], [200, manage], [0]]) {
     const root = await render([], [200, manage]);
@@ -223,6 +259,48 @@ test('a lost reply and a broken list response keep the connection unconfirmed', 
     await click(section.querySelector('#company-all'));
     assert.equal(connect.disabled, true);
     assert.equal(calls.length, 3);
+  } finally { await React.act(async () => root.unmount()); }
+});
+
+test('a late initial list cannot reopen company Connect after admission and recovery both fail', async () => {
+  const initial = Promise.withResolvers();
+  const root = await render([], [200, initial.promise]);
+  try {
+    await type(document.querySelector('#runner-code'), 'k7qf-m2xd');
+    answers = [[201, { runner: mac, replaced: [] }], [200, { ...manage, runners: [mac] }]];
+    await click(button('Connect'));
+    const section = companySection(), connect = action(section, 'Connect');
+    await click(section.querySelector('#company-all'));
+    await type(section.querySelector('#company-runner-code'), 'AAAA-BBBB');
+    answers = [[0], [503]];
+    await click(connect);
+    assert.equal(connect.disabled, true);
+    await React.act(async () => initial.resolve(manage));
+    assert.match(section.textContent, /Company runners could not be verified/);
+    assert.doesNotMatch(section.textContent, /No company runner is connected/);
+    assert.equal(section.querySelector('#company-all').checked, true);
+    assert.equal(connect.disabled, true);
+    await React.act(async () => section.querySelector('form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })));
+    assert.deepEqual(calls.map(call => call[1]), ['GET', 'POST', 'GET', 'POST', 'GET']);
+  } finally { await React.act(async () => root.unmount()); }
+});
+
+test('a superseded list failure cannot clear a newer trial choice or show a load warning', async () => {
+  const initial = Promise.withResolvers();
+  const root = await render([], [200, initial.promise]);
+  try {
+    await type(document.querySelector('#runner-code'), 'k7qf-m2xd');
+    answers = [[201, { runner: mac, replaced: [] }], [200, { ...manage, runners: [mac] }]];
+    await click(button('Connect'));
+    const section = companySection();
+    await click(section.querySelector('#company-trial'));
+    const select = section.querySelector('#company-trial-seat');
+    await choose(select, chosen.id);
+    await type(section.querySelector('#company-runner-code'), 'AAAA-BBBB');
+    await React.act(async () => initial.reject(new SyntaxError()));
+    assert.equal(select.value, chosen.id);
+    assert.equal(action(section, 'Connect').disabled, false);
+    assert.equal(notices.at(-1).title, 'mac is connected');
   } finally { await React.act(async () => root.unmount()); }
 });
 

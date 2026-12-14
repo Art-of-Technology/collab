@@ -68,9 +68,24 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
     select: { id: true, project: { select: { name: true } } } }) : []).map(issue => [issue.id, issue.project.name]));
   const now = new Date();
   // Read warnings and holders together so a renewal cannot leave an expired warning beside a live token.
-  const ownedIds = rows.filter(seat => seat.byRunner && seat.ownerId).map(seat => seat.id);
-  const sources = await runnerRooms(prisma, ownedIds, now);
+  const owned = rows.flatMap(({ id, byRunner, ownerId }) => byRunner && ownerId ? [{ id, ownerId }] : []);
+  const sources = await runnerRooms(prisma, owned.map(seat => seat.id), now);
+  // A person has one runner per workspace; should two ever stand, the one admitted last is the person's.
+  const runnerNames = new Map<string, string | null>();
+  for (const { id, ownerId } of owned) {
+    const candidates = sources.get(id) ?? [];
+    const personal = candidates.filter(row => row.kind === 'person')
+      .sort((a, b) => b.admittedAt.getTime() - a.admittedAt.getTime() || a.id.localeCompare(b.id))[0];
+    runnerNames.set(ownerId, personal?.name ?? null);
+    sources.set(id, candidates.filter(row => row.kind !== 'person' || row === personal));
+  }
   const holders = seatRunnerHolders(sources, now);
+  const manualOwners = rows.flatMap(({ ownerId }) => ownerId && !runnerNames.has(ownerId) ? [ownerId] : []);
+  if (manualOwners.length) {
+    const runners = await prisma.agentRunner.findMany({ where: { workspaceId: workspace.id, ownerId: { in: manualOwners }, removedAt: null },
+      orderBy: [{ admittedAt: 'desc' }, { id: 'asc' }], select: { ownerId: true, name: true } });
+    for (const { ownerId, name } of runners) if (ownerId && !runnerNames.has(ownerId)) runnerNames.set(ownerId, name);
+  }
   // Seats without an owner have no per-runner readings. Keep their account-level warnings.
   const fetched = await fetchedBy(prisma, rows.filter(seat => seat.byRunner && !seat.ownerId).map(seat => seat.userId));
   // The projects that use seats, each with its owner's switch and the roles the person already has a seat of there.
@@ -82,16 +97,10 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
   });
   const canManage = (await checkUserPermission(userId, workspace.id, Permission.MANAGE_AGENTS)).hasPermission;
   const maySeeRoom = (ownerId: string | null) => canManage || ownerId === userId;
-  // A person has one runner per workspace; should two ever stand, the one admitted last is the person's.
-  const runners = await prisma.agentRunner.findMany({ where: { workspaceId: workspace.id, ownerId: { in: rows.flatMap(seat => seat.ownerId ?? []) }, removedAt: null },
-    orderBy: { admittedAt: 'desc' }, select: { id: true, ownerId: true, name: true } });
-  const runnerOf = (ownerId: string | null) => runners.find(row => row.ownerId === ownerId) ?? null;
   const roomFor = (seat: typeof rows[number]) => {
     if (!maySeeRoom(seat.ownerId)) return null;
     // The last cached figure can belong to a revoked trial. Use the same sources as the holders, even when none remain.
-    const personalId = runnerOf(seat.ownerId)?.id;
-    const candidates = sources.get(seat.id)?.filter(row => row.kind !== 'person' || row.id === personalId) ?? [];
-    const reading = seatRoom(seat, candidates, now);
+    const reading = seatRoom(seat, sources.get(seat.id) ?? [], now);
     if (reading.kind !== 'room') return reading;
     return { kind: reading.kind, room: reading.room, program: reading.program, at: reading.at };
   };
@@ -117,7 +126,7 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
       // `project` is null for a seat whose scope is the whole workspace.
       ...seat, customRole: customRole?.name ?? null, project: project?.name ?? null, ...tokenStatus(rows[index]),
       // The name of the runner of the seat's person, for everyone; the room only for who may see it.
-      runner: runnerOf(seat.ownerId)?.name ?? null,
+      runner: seat.ownerId ? runnerNames.get(seat.ownerId) ?? null : null,
       room: roomFor(rows[index]),
       // The person whose sign-in runs the seat; null when no person's subscription pays for it.
       owner: owner ? owner.name || owner.email || owner.id : null,

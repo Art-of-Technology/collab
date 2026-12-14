@@ -473,16 +473,10 @@ test('a refused save shows which template section is missing', async () => {
   }
 });
 
-test('Seats tab: a spent or removed trial cannot supply cached room', async () => {
-  const now = new Date();
-  const seat = { id: 'A', name: 'Seat A', role: 'developer', userId: 'account-A', byRunner: true, ownerId: 'ada',
-    owner: { name: 'Ada' }, runs: [], project: null, projectId: null, room: 80, roomProgram: 'TrialProgram', roomAt: now };
-  const personal = { id: 'laptop', ownerId: 'ada', name: 'Ada laptop', kind: 'person', lastSeenAt: now, state: 'working' };
-  // The last trial token was revoked. The personal runner has no token or report yet.
-  const row = { ...personal, seatId: seat.id, cached: 80, cachedProgram: 'TrialProgram', cachedAt: now, legacy: false,
-    eligible: true, shared: true, room: null, roomAt: null, roomProgram: null, tokens: 0, usable: 0 };
-  const prisma = { workspace: { findFirst: async () => ({ id: 'ws', slug: 'team' }) }, agentSeat: { findMany: async () => [seat] },
-    project: { findMany: async () => [] }, agentRunner: { findMany: async () => [personal] }, $queryRaw: async () => [row] };
+function seatsReader(seats, sources, connected) {
+  const prisma = { workspace: { findFirst: async () => ({ id: 'ws', slug: 'team' }) }, agentSeat: { findMany: async () => seats },
+    project: { findMany: async () => [] }, agentRunner: { findMany: async ({ where }) => connected.filter(row => where.ownerId.in.includes(row.ownerId)) },
+    $queryRaw: async () => sources };
   const deps = { '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': {}, '@/lib/agent-tokens': {}, '@/lib/issue-assignee': {} };
   const room = load('src/lib/agent-seats.ts', deps, { Date });
   const runners = load('src/lib/agent-runners.ts', { ...deps, '@/lib/agent-seats': room }, { Date });
@@ -494,6 +488,18 @@ test('Seats tab: a spent or removed trial cannot supply cached room', async () =
     '@/lib/permissions': { Permission: {}, checkUserPermission: async id => ({ hasPermission: id === 'manager' }) },
     '@/lib/workspace-authority': {},
   }, { Date });
+  return readSeats;
+}
+
+test('Seats tab: a spent or removed trial cannot supply cached room', async () => {
+  const now = new Date();
+  const seat = { id: 'A', name: 'Seat A', role: 'developer', userId: 'account-A', byRunner: true, ownerId: 'ada',
+    owner: { name: 'Ada' }, runs: [], project: null, projectId: null, room: 80, roomProgram: 'TrialProgram', roomAt: now };
+  const personal = { id: 'laptop', ownerId: 'ada', name: 'Ada laptop', kind: 'person', admittedAt: now, lastSeenAt: now, state: 'working' };
+  // The last trial token was revoked. The personal runner has no token or report yet.
+  const row = { ...personal, seatId: seat.id, cached: 80, cachedProgram: 'TrialProgram', cachedAt: now, legacy: false,
+    eligible: true, shared: true, room: null, roomAt: null, roomProgram: null, tokens: 0, usable: 0 };
+  const readSeats = seatsReader([seat], [row], [personal]);
   const view = await readSeats('ada', 'team');
   assert.equal(view.seats[0].noRunner, true);
   assert.doesNotMatch(await page({ view }).open(), /80%|TrialProgram/);
@@ -509,6 +515,46 @@ test('Seats tab: a spent or removed trial cannot supply cached room', async () =
   assert.match(await page({ view: current }).open(), /35%/);
   assert.doesNotMatch(JSON.stringify(current), /TrialProgram/);
   assert.equal((await readSeats('member', 'team')).seats[0].room, null);
+});
+
+test('Seats tab: a replacement after the readings cannot change the personal runner, holders or room in that snapshot', async () => {
+  const now = new Date(), earlier = new Date(now.getTime() - 60_000);
+  const seat = { id: 'A', name: 'Seat A', role: 'developer', userId: 'account-A', byRunner: true, ownerId: 'ada',
+    owner: { name: 'Ada' }, runs: [], project: null, projectId: null };
+  const hand = { ...seat, id: 'H', byRunner: false, userId: 'account-H' };
+  const other = { ...hand, id: 'B', userId: 'account-B', ownerId: 'bob', owner: { name: 'Bob' } };
+  const first = { seatId: 'A', id: 'first', name: 'Ada laptop', kind: 'person', admittedAt: new Date(now.getTime() - 120_000), lastSeenAt: now,
+    state: 'working', tokens: 1, usable: 1, room: 35, roomAt: now, roomProgram: 'PrivateProgram', legacy: false, shared: true };
+  const replacement = { ...first, id: 'second', name: 'Ada desktop', admittedAt: earlier, room: 15, roomAt: earlier };
+  const sources = [first];
+  const readSeats = seatsReader([seat, hand, other], sources, [
+    { ...replacement, ownerId: 'ada' }, { id: 'third', ownerId: 'bob', name: 'Bob laptop' },
+  ]);
+  const [current, manual, bob] = (await readSeats('ada', 'team')).seats;
+  assert.equal(current.runner, 'Ada laptop');
+  assert.equal(current.room.room, 35);
+  assert.deepEqual(Array.from(current.runners, r => [r.name, r.tokenState, r.room.room]), [['Ada laptop', 'held', 35]]);
+  assert.equal(manual.runner, 'Ada laptop');
+  assert.equal(manual.room.kind, 'unknown');
+  assert.equal(bob.runner, 'Bob laptop');
+
+  sources.push({ ...first, id: 'pool', name: 'Pool', kind: 'company', room: 25 }, replacement);
+  const updated = (await readSeats('manager', 'team')).seats[0];
+  assert.equal(updated.runner, 'Ada desktop');
+  assert.equal(updated.room.room, 25);
+  assert.deepEqual(Array.from(updated.runners, r => [r.name, r.room.room]), [['Pool', 25], ['Ada desktop', 15]]);
+  assert.doesNotMatch(JSON.stringify(await readSeats('member', 'team')), /PrivateProgram/);
+
+  sources.splice(1, 1);
+  replacement.usable = 0;
+  const expired = (await readSeats('ada', 'team')).seats[0];
+  assert.equal(expired.tokenExpired, true);
+  assert.equal(expired.room.kind, 'no_room');
+  replacement.tokens = 0;
+  const renewing = (await readSeats('ada', 'team')).seats[0];
+  assert.equal(renewing.noRunner, true);
+  assert.equal(renewing.tokenExpired, false);
+  assert.equal(renewing.room.room, 15);
 });
 
 test("Seats tab: each seat lists every runner that holds its token, with that runner's token state and room, and room stays private where it was withheld", async () => {
