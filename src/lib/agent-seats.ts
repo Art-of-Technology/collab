@@ -428,13 +428,14 @@ export function bestRoom(sources: RoomSource[], now: Date) {
 
 async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: Date, readings?: Map<string, RoomSource[]>) {
   type Observation = { runnerId: string; working: boolean; seen: number; room: number | null; roomAt: number | null };
-  type History = { id: string; trial: boolean; createdAt: Date; startedAt: Date | null; checkout: Date | null; action: string | null; at: Date | null };
+  type History = { id: string; trial: boolean; createdAt: Date; startedAt: Date | null; checkout: Date | null; at: Date | null; since: Date | null };
   const rows = await db.$queryRaw<History[]>`
-    SELECT s.id, s."createdAt", trials.start AS "startedAt", trials.checkout, audit.action, audit."createdAt" AS at,
+    SELECT s.id, s."createdAt", trials.start AS "startedAt", trials.checkout, audit."createdAt" AS at, audit.since,
       COALESCE(trials.active, FALSE) AS trial
     FROM "AgentSeat" s LEFT JOIN (${trialSeats(seatIds)}) trials ON trials.id = s.id
     LEFT JOIN LATERAL (
-      SELECT a.action, a."createdAt" FROM "AppAuditLog" a WHERE a."actorId" = s."userId" AND a."workspaceId" = s."workspaceId"
+      SELECT a."createdAt", CASE WHEN a.action = ${NO_ROOM} THEN COALESCE((a.details->>'since')::timestamp, a."createdAt") END AS since
+      FROM "AppAuditLog" a WHERE a."actorId" = s."userId" AND a."workspaceId" = s."workspaceId"
         AND a.action IN (${NO_ROOM}, ${ROOM_BACK}) AND (trials.start IS NULL OR a."createdAt" >= trials.start)
       ORDER BY a."createdAt" DESC, a.id DESC LIMIT 1
     ) audit ON TRUE
@@ -442,7 +443,7 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
   const trials = rows.filter(row => row.trial);
   for (const row of trials) {
     if (row.checkout && row.checkout >= (row.startedAt ?? row.createdAt) && (!row.at || row.checkout > row.at)) {
-      row.action = NO_ROOM;
+      row.since = row.checkout;
       row.at = row.checkout;
     }
   }
@@ -493,7 +494,7 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
     WHERE r.kind = 'person' OR UPPER(holding.usable) > life.since`;
   const bySeat = new Map(trials.map(row => [row.id, [] as Holding[]]));
   for (const holder of holdings) bySeat.get(holder.seatId)!.push(holder);
-  const checkpoints = new Map<string, [number, number][]>();
+  const checkpoints = new Map<string, { events: [number, number][]; returnAt: number }>();
   const hasRoom = (room: number | null) => room === null ? null : room > 0;
 
   for (const row of trials) {
@@ -503,7 +504,15 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
     latest.available = bestRoom(current, now).room.kind !== 'no_room';
     const peers = bySeat.get(row.id)!;
     const losses = new Map<number, number>();
-    const offline = (seen: number) => losses.set(seen + IDLE_MS, Math.max(seen, losses.get(seen + IDLE_MS) ?? 0));
+    let returnAt = 0;
+    const contact = (seen: number, room: number | null, roomAt: number | null) => {
+      const idle = seen + IDLE_MS;
+      losses.set(idle, Math.max(seen, losses.get(idle) ?? 0));
+      if (room !== null && room > 0 && roomAt !== null) {
+        const expiry = roomAt + ROOM_FRESH_MS;
+        if (seen < expiry && expiry < idle) losses.set(expiry, expiry);
+      }
+    };
     for (const peer of peers) {
       const source = current.find(source => source.id === peer.id);
       if (source && peer.kind === 'person') {
@@ -517,34 +526,40 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
         const working = !peer.state || peer.state === 'working';
         const roomAt = peer.roomAt?.getTime() ?? null;
         const room = working && roomAt !== null && roomAt > now.getTime() - ROOM_FRESH_MS ? peer.room : null;
-        const refreshedZero = room === 0 && previous?.roomAt != null && previous.roomAt !== roomAt
+        const renewed = previous && previous.at < holding[0];
+        if (renewed) returnAt = Math.max(returnAt, holding[0]);
+        else if (previous?.working && previous.seen + IDLE_MS <= seen) returnAt = Math.max(returnAt, seen);
+        const refreshed = room !== null && previous?.roomAt != null && previous.roomAt !== roomAt
           && previous.roomAt + ROOM_FRESH_MS < seen + IDLE_MS;
         // The runner's next contact may be for a different seat. Keep the last eligible
         // heartbeat here, even if it reports the same figure or no figure at all.
-        if (!previous || previous.at < holding[0] || previous.working !== working || hasRoom(previous.room) !== hasRoom(room)
-          || refreshedZero || (working && previous.seen !== seen)) {
+        if (!previous || renewed || previous.working !== working || hasRoom(previous.room) !== hasRoom(room)
+          || refreshed || (working && previous.seen !== seen)) {
           latest.changes.push({ runnerId: peer.id, working, seen, room, roomAt });
         }
       }
-      if (peer.lastSeenAt) offline(peer.lastSeenAt.getTime());
-      for (const last of peer.observations) offline(last.seen);
+      if (peer.lastSeenAt) contact(peer.lastSeenAt.getTime(), peer.room, peer.roomAt?.getTime() ?? null);
+      for (const last of peer.observations) contact(last.seen, last.room, last.roomAt);
       for (const [, until] of peer.usable) losses.set(until, until);
       if (peer.removedAt) losses.set(peer.removedAt.getTime(), peer.removedAt.getTime());
     }
-    checkpoints.set(row.id, [...losses].filter(([at]) => at <= now.getTime() && at >= start.getTime()
-      && (!latest.at || at > latest.at.getTime())).sort(([a], [b]) => b - a));
+    const events = [...losses].filter(([at]) => at <= now.getTime() && at >= start.getTime()
+      && (!latest.at || at > latest.at.getTime())).sort(([a], [b]) => b - a);
+    checkpoints.set(row.id, { events, returnAt: latest.available ? 0 : returnAt });
   }
 
   // The last report in a holding is enough unless a peer lost capacity before it.
   // Fetch only the two sides of such a loss, in one batch for all seats and runners.
   const lookups: { n: number; seat: string; runner: string; first: Date; cutoff: Date }[] = [];
   for (const [n, peer] of holdings.entries()) {
-    const events = checkpoints.get(peer.seatId)!;
-    if (!events.length || !peer.observations.length) continue;
+    const { events, returnAt } = checkpoints.get(peer.seatId)!;
+    if (!peer.observations.length || (!events.length && !returnAt)) continue;
+    const times = events.flatMap(([at]) => [at - 1, at]);
+    if (returnAt) times.push(returnAt - 1);
     for (const [from, until] of peer.usable) {
       const last = peer.observations.find(o => o.at >= from && o.at < until);
       if (!last) continue;
-      for (const [at] of events) for (const time of [at - 1, at]) {
+      for (const time of times) {
         if (time >= from && time < last.at) {
           lookups.push({ n, seat: peer.seatId, runner: peer.id, first: new Date(from), cutoff: new Date(time) });
         }
@@ -593,16 +608,12 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
       });
       return bestRoom(candidates, at).room.kind !== 'no_room';
     };
-    const returning = latest.changes.find(({ runnerId, seen }) => {
-      const previous = peers.find(peer => peer.id === runnerId)!.observations[0];
-      return previous?.room === 0 && previous.seen + IDLE_MS <= seen;
-    });
-    if (returning && !latest.available) latest.before = !availableAt(returning.seen - 1);
-    for (const [at, since] of checkpoints.get(row.id)!) {
+    const { events, returnAt } = checkpoints.get(row.id)!;
+    if (returnAt) latest.before = !availableAt(returnAt - 1);
+    for (const [at, since] of events) {
       if (availableAt(at - 1) && !availableAt(at)) {
-        latest.at = new Date(Math.max(since, start.getTime(), latest.action === NO_ROOM ? latest.at!.getTime() : 0));
-        latest.action = NO_ROOM;
-        if (latest.before && (!row.at || latest.at > row.at)) latest.missedLoss = latest.at;
+        const loss = new Date(Math.max(since, start.getTime(), row.checkout?.getTime() ?? 0));
+        if (!row.since || loss > row.since) latest.missedLoss = loss;
         break;
       }
     }
@@ -626,16 +637,20 @@ export async function markNoRoom(tx: Prisma.TransactionClient, workspaceId: stri
     workspaceId, actorId: seat.userId, action: TRIAL_STATUS, details: { seatId: seat.id, ...change }, createdAt: now,
   })));
   const rows = seats.flatMap(seat => {
-    const latest = history.get(seat.id), spell = latest?.action === NO_ROOM;
+    const latest = history.get(seat.id);
     if (latest?.trial && !seat.after && !latest.available) return [];
     const before = latest?.before ?? seat.before;
-    const action = seat.after && !latest?.available ? (!spell || !before || latest?.missedLoss) && NO_ROOM : spell && ROOM_BACK;
+    const action = seat.after && !latest?.available
+      ? (!latest?.since || !before || latest.missedLoss) && NO_ROOM
+      : (latest?.since || latest?.missedLoss) && ROOM_BACK;
     if (!action) return [];
     // A late report can reveal that the last runner went offline earlier. Use that loss time
     // so the wait starts when capacity ran out. Otherwise keep each report after the previous event,
     // even if the clock moved backwards while the caller waited for the runner lock.
-    const createdAt = latest?.missedLoss ?? new Date(Math.max(now.getTime(), (latest?.at?.getTime() ?? 0) + 1));
-    return [{ workspaceId, actorId: seat.userId, action, details: { seatId: seat.id }, createdAt }];
+    const loss = action === NO_ROOM && before ? latest?.missedLoss : null;
+    const createdAt = new Date(Math.max(loss?.getTime() ?? now.getTime(), (latest?.at?.getTime() ?? 0) + 1));
+    const details = { seatId: seat.id, ...(loss && loss < createdAt && { since: loss.toISOString() }) };
+    return [{ workspaceId, actorId: seat.userId, action, details, createdAt }];
   });
   if (rows.length || observations.length) await tx.appAuditLog.createMany({ data: [...rows, ...observations] });
 }
@@ -657,9 +672,9 @@ export async function noRoomDue(db: DB, seat: { id: string; userId: string; work
   const connected = sources.filter(row => row === personal || eligibleHolder(row) || row.legacy && row.kind === 'person');
   const last = (await roomHistory(db, seat.workspaceId, [seat.id], now, readings)).get(seat.id);
   const due = (since: number, delay = wait) => new Date(Math.max(since + delay, (last?.startedAt?.getTime() ?? 0) + wait));
-  if (last?.trial) {
-    if (last.action === ROOM_BACK) return null;
-    if (last.at) return due(last.at.getTime());
+  if (last?.trial && (last.at || last.missedLoss)) {
+    const since = last.missedLoss ?? last.since;
+    return since ? due(since.getTime()) : null;
   }
   if (!connected.length) {
     const [{ removedAt }] = await db.$queryRaw<{ removedAt: Date | null }[]>`
@@ -674,7 +689,7 @@ export async function noRoomDue(db: DB, seat: { id: string; userId: string; work
     const seen = Math.max(...connected.map(row => (row.lastSeenAt ?? row.admittedAt).getTime()));
     return due(seen, Math.max(IDLE_MS, wait));
   }
-  return last?.action === NO_ROOM && last.at ? due(last.at.getTime()) : null;
+  return last?.since ? due(last.since.getTime()) : null;
 }
 
 /**

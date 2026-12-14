@@ -98,6 +98,30 @@ test('a company trial contributes only the capacity it can use', async t => {
     return (await seats.createSeat({ workspaceId: id, projectId: null, actorId: 'owner', ownerId: 'owner',
       name: id, role: 'developer', byRunner: true, expiresInDays: 30 })).seat;
   };
+  await t.test('losing the last trial starts a fresh no-room interval', async () => {
+    for (const state of ['paused', 'disk_full']) {
+      const seat = await timingSeat('last-trial-' + state), { workspaceId } = seat;
+      const trial = workspaceId + '-trial', peer = workspaceId + '-peer';
+      await admit(trial, { workspaceId, trialSeatId: seat.id });
+      await admit(peer, { workspaceId });
+      const start = Date.now() + 60_000, at = minute => new Date(start + minute * 60_000);
+      const reading = room => ({ state: 'working', rooms: [{ seat: seat.id, room, program: 'test' }] });
+      await runnersAt(at(0)).fetchSeats(trial, [], reading(80));
+      const { seats: [held] } = await runnersAt(at(1)).fetchSeats(peer, [], { state });
+      assert.equal((await capacity(seat.id, at(1))).figure.room, 80);
+      await checkWaits(seat, null, at(1));
+
+      await prisma.agentRunner.update({ where: { id: trial }, data: { trialUsedAt: at(2) } });
+      assert.equal((await capacity(seat.id, at(2))).room.kind, 'no_room');
+      await checkWaits(seat, at(2), at(2));
+      await runnersAt(at(3)).fetchSeats(peer, [held.tokenId], { state });
+      await checkWaits(seat, at(2), at(3));
+      await runnersAt(at(4)).fetchSeats(peer, [held.tokenId], reading(70));
+      assert.equal((await capacity(seat.id, at(4))).figure.room, 70);
+      await checkWaits(seat, null, at(4));
+    }
+  });
+
   const switchSeat = async (seat, runner, state, since, at = new Date()) => {
     const { workspaceId } = seat;
     const other = (await seats.createSeat({ workspaceId, projectId: null, actorId: 'owner', ownerId: 'owner',
@@ -408,6 +432,101 @@ test('a company trial contributes only the capacity it can use', async t => {
     workspaceId: seat.workspaceId, userId: seat.userId, runnerId, accessToken: runnerId + '-replacement', scopes: [],
     createdAt: at, tokenExpiresAt: new Date(at.getTime() + 30 * 86_400_000),
   } });
+
+  const afterCheckout = async (runner, kind = 'company') => {
+    const seat = await timingSeat(runner), { workspaceId } = seat;
+    await admit(runner + '-trial', { workspaceId, trialSeatId: seat.id, trialUsedAt: new Date() });
+    await admit(runner, { workspaceId, kind, ownerId: kind === 'person' ? 'owner' : null });
+    const start = Date.now() + 60_000;
+    return { seat, at: minute => new Date(start + minute * 60_000) };
+  };
+
+  for (const kind of ['person', 'company']) {
+    for (const refreshed of [false, true]) {
+      await t.test(`a ${kind} positive figure outranks a live zero only until its own expiry (refreshed ${refreshed})`, async () => {
+        const runner = 'positive-' + kind + '-' + refreshed, other = runner + '-zero';
+        const { seat, at } = await afterCheckout(runner, kind);
+        await admit(other, { workspaceId: seat.workspaceId });
+        const figure = room => ({ state: 'working', rooms: [{ seat: seat.id, room, program: 'test' }] });
+        const { seats: [first] } = await runnersAt(at(0)).fetchSeats(runner, [], figure(60));
+        await quietContact(seat, runner, first.tokenId, at(8), 'state', false);
+        if (refreshed) await runnersAt(at(9)).fetchSeats(runner, [first.tokenId], figure(60));
+        await runnersAt(at(9)).fetchSeats(other, [], figure(0));
+        await checkWaits(seat, null, new Date(at(15).getTime() - 1));
+        assert.equal((await capacity(seat.id, at(15))).room.kind, refreshed ? 'room' : 'no_room');
+        await checkWaits(seat, refreshed ? null : at(15), at(15));
+        await runnersAt(at(16)).fetchSeats(runner, [first.tokenId], figure(0));
+        await checkWaits(seat, at(refreshed ? 16 : 15), at(16));
+      });
+    }
+
+    for (const end of ['revocation', 'expiry']) {
+      await t.test(`a ${kind} zero after ${end} restarts both waits when an unknown peer recovered in the gap`, async () => {
+        const runner = 'gap-' + kind + '-' + end, other = runner + '-unknown';
+        const { seat, at } = await afterCheckout(runner, kind);
+        await admit(other, { workspaceId: seat.workspaceId });
+        await runnersAt(at(0)).fetchSeats(other, [], { state: 'working' });
+        const zero = { rooms: [{ seat: seat.id, room: 0, program: 'test' }] };
+        const { seats: [first] } = await runnersAt(at(1)).fetchSeats(runner, [], zero);
+        await checkWaits(seat, at(1), at(1));
+        const data = end === 'expiry' ? { tokenExpiresAt: at(3) } : { isRevoked: true, revokedAt: at(3) };
+        await prisma.appToken.update({ where: { id: first.tokenId }, data });
+        await checkWaits(seat, null, at(3));
+        const next = await replacementToken(seat, runner, at(5));
+        for (const minute of [5, 7]) {
+          await runnersAt(at(minute)).fetchSeats(runner, [next.id], zero);
+          await checkWaits(seat, at(5), at(minute));
+        }
+      });
+    }
+  }
+
+  for (const prior of [60, null, 'paused']) for (const returned of ['paused', 'disk_full', 0]) {
+    await t.test(`a worker starting with ${prior ?? 'no figure'} and returning ${returned} keeps both waits from its last live contact`, async () => {
+      const runner = 'idle-return-' + prior + '-' + returned;
+      const { seat, at } = await afterCheckout(runner);
+      const report = value => typeof value === 'number' ? { state: 'working', rooms: [{ seat: seat.id, room: value, program: 'test' }] }
+        : { state: value ?? 'working' };
+      const { seats: [first] } = await runnersAt(at(0)).fetchSeats(runner, [], report(prior));
+      await quietContact(seat, runner, first.tokenId, at(2), 'state', false);
+      await checkWaits(seat, null, new Date(at(12).getTime() - 1));
+      await checkWaits(seat, at(2), at(12));
+      for (const minute of [14, 16]) {
+        await runnersAt(at(minute)).fetchSeats(runner, [first.tokenId], report(returned));
+        await checkWaits(seat, at(2), at(minute));
+      }
+    });
+  }
+
+  await t.test('a quiet company zero stays continuous through renewal before the figure goes stale', async () => {
+    const runner = 'quiet-renewal', { seat, at } = await afterCheckout(runner);
+    const zero = { rooms: [{ seat: seat.id, room: 0, program: 'test' }] };
+    const { seats: [first] } = await runnersAt(at(0)).fetchSeats(runner, [], zero);
+    await quietContact(seat, runner, first.tokenId, at(8), 'omitted', true);
+    await runnersAt(at(12)).renewRunnerTokens({ workspaceId: seat.workspaceId, actorId: 'owner', runnerId: runner });
+    await checkWaits(seat, at(0), at(15));
+    const next = await replacementToken(seat, runner, at(16));
+    await runnersAt(at(16)).fetchSeats(runner, [next.id], zero);
+    await checkWaits(seat, at(0), at(16));
+  });
+
+  await t.test('a paused peer repeating after checkout cannot backdate silence past checkout', async () => {
+    const seat = await timingSeat('checkout-floor'), { workspaceId } = seat;
+    const trial = 'floor-trial', worker = 'floor-worker', paused = 'floor-paused';
+    await admit(trial, { workspaceId, trialSeatId: seat.id });
+    await admit(worker, { workspaceId });
+    await admit(paused, { workspaceId });
+    const start = Date.now() + 60_000, at = minute => new Date(start + minute * 60_000);
+    await runnersAt(at(0)).fetchSeats(trial, [], { rooms: [{ seat: seat.id, room: 80, program: 'test' }] });
+    const { seats: [held] } = await runnersAt(at(0)).fetchSeats(worker, [], { state: 'working' });
+    const { seats: [other] } = await runnersAt(at(0)).fetchSeats(paused, [], { state: 'paused' });
+    await prisma.agentRunner.update({ where: { id: trial }, data: { trialUsedAt: at(5) } });
+    await runnersAt(at(6)).fetchSeats(paused, [other.tokenId], { state: 'paused' });
+    await checkWaits(seat, null, new Date(at(10).getTime() - 1));
+    await checkWaits(seat, at(5), at(10));
+    await runnersAt(at(14)).fetchSeats(worker, [held.tokenId], { state: 'paused' });
+    await checkWaits(seat, at(5), at(14));
+  });
 
   for (const payload of ['state', 'omitted', 'empty']) for (const idle of [false, true]) {
     await t.test(`a later poll remembers a ${idle ? 'silent' : 'live'} peer after ${payload} reports reach markNoRoom`, async () => {
