@@ -83,18 +83,44 @@ export async function vectorScope(scope: SearchScope, limit: number) {
 const vector = (title: Prisma.Sql, body: Prisma.Sql) => sql`setweight(to_tsvector('simple', ${title}), 'A') ||
   setweight(to_tsvector('simple', ${body}), 'B')`;
 
+// A match needs at least half of the distinct query trigrams. It must
+// therefore contain one of any floor(N/2)+1 of them. Prefer interior grams
+// for GIN and leave exact overlap scoring to PostgreSQL. For non-ASCII text
+// PostgreSQL's locale determines word boundaries, so avoid JS tokenization.
+function fuzzyCandidates(text: string) {
+  if (/[^\x20-\x7e]/.test(text)) return () => sql`TRUE`;
+  const grams = new Set<string>();
+  for (const word of text.toLowerCase().match(/[a-z0-9_]+/g) ?? []) {
+    const padded = '  ' + word + ' ';
+    for (let i = 0; i <= word.length; i++) grams.add(padded.slice(i, i + 3));
+  }
+  const chosen = [...grams].sort((a, b) => Number(a.includes(' ')) - Number(b.includes(' ')))
+    .slice(0, Math.floor(grams.size / 2) + 1);
+  return (field: Prisma.Sql) => {
+    if (!chosen.length) return sql`FALSE`;
+    const patterns = chosen.map(gram => {
+      const start = gram.startsWith(' ') ? '(^|[^[:alnum:]_])' : '';
+      const end = gram.endsWith(' ') ? '($|[^[:alnum:]_])' : '';
+      return sql`lower(${field}) ~ ${start + gram.trim() + end}`;
+    });
+    return Prisma.join(patterns, ' OR ');
+  };
+}
+
 function candidates(scope: SearchScope, type: SearchType, query: SearchQuery) {
   const s = source(scope, type);
   const text = query.query;
   const identifier = sql`lower(d.id) = lower(${text}) ${type === 'issue' ? sql`OR lower(d."issueKey") = lower(${text})` : Prisma.empty}`;
   const fields = sql`d.id, ${type}::text AS type, (${identifier}) IS TRUE AS "exactIdentifier", ${s.title} AS title, ${s.body} AS body`;
   const from = sql`FROM ${s.table} d ${s.joins} WHERE ${s.eligible} AND ${s.where}`;
-  if (query.mode === 'fuzzy' || (query.mode === 'exact' && text.includes('\n'))) return sql`SELECT ${fields} ${from}`;
+  if (query.mode === 'exact' && text.includes('\n')) return sql`SELECT ${fields} ${from}`;
 
   const pattern = '%' + text.replace(/[\\%_]/g, '\\$&') + '%';
   // concat_ws skips absent activity fields while the prefix index pads them.
   const prefixPattern = type === 'activity' ? pattern.replaceAll(' ', '%') : pattern;
-  const match = query.mode === 'exact'
+  const fuzzy = query.mode === 'fuzzy' ? fuzzyCandidates(text) : null;
+  const match = fuzzy ? sql`${fuzzy(s.prefixTitle)} OR ${fuzzy(s.prefixBody)}`
+    : query.mode === 'exact'
     ? sql`lower(${s.prefixTitle}) LIKE lower(${pattern}) OR lower(${s.prefixBody}) LIKE lower(${prefixPattern})`
     : sql`(${vector(s.prefixTitle, s.prefixBody)}) @@ websearch_to_tsquery('simple', ${text})`;
   // Keep the partial overflow scan separate: length() in the GIN disjunction
@@ -104,7 +130,7 @@ function candidates(scope: SearchScope, type: SearchType, query: SearchQuery) {
   // The mutable parent key is not in the activity expression index.
   const parent = type !== 'activity' ? Prisma.empty : sql`UNION SELECT a.id FROM "BoardItemActivity" a
     JOIN "Issue" p ON p.id = a."itemId" WHERE p."workspaceId" = ${scope.workspaceId} AND p."deletedAt" IS NULL AND
-    ${query.mode === 'exact' ? sql`(lower(p."issueKey") LIKE lower(${pattern}) OR
+    ${fuzzy ? sql`(${fuzzy(sql`p."issueKey"`)})` : query.mode === 'exact' ? sql`(lower(p."issueKey") LIKE lower(${pattern}) OR
       (strpos(${text}, ' ') > 0 AND right(lower(p."issueKey"), strpos(${text}, ' ') - 1) = lower(split_part(${text}, ' ', 1))))`
       : sql`tsvector_to_array(to_tsvector('simple', p."issueKey")) && tsvector_to_array(to_tsvector('simple', ${text}))`}`;
   // PostgreSQL overestimates the partial length predicates. Keep the primary
@@ -116,24 +142,35 @@ function candidates(scope: SearchScope, type: SearchType, query: SearchQuery) {
 // A single tsvector can exceed PostgreSQL's size or position limits. For
 // oversized documents evaluate each websearch clause across overlapping spans.
 // A phrase must match together, an exclusion must hold over the entire row.
-function longMatch() {
+function longScore() {
+  // Drop only the cut word at each edge. Keep punctuation-separated values
+  // and split the remaining span at the original title/body boundary.
   return sql`(
-    WITH spans AS MATERIALIZED (
-      SELECT to_tsvector('simple', regexp_replace(regexp_replace(
-        substring(content FROM n FOR 12288),
-        CASE WHEN n > 1 THEN '^[^[:space:]]*' ELSE '^' END, ''),
-        CASE WHEN n + 12288 <= length(content) THEN '[^[:space:]]*$' ELSE '$' END, '')) AS tokens
+    WITH chunks AS (
+      SELECT n, substring(content FROM n FOR 12288) AS chunk, length(content) AS size
       FROM (SELECT title || ' ' || body AS content) src,
         LATERAL generate_series(1, length(content), 8192) n
-    )
-    SELECT bool_or(matches) FROM (
-      SELECT bool_and(CASE WHEN left(term, 1) = '!'
-        THEN NOT EXISTS (SELECT FROM spans WHERE tokens @@ substring(term FROM 2)::tsquery)
-        ELSE EXISTS (SELECT FROM spans WHERE tokens @@ term::tsquery) END) AS matches
+    ), trimmed AS (
+      SELECT *, CASE WHEN n > 1 THEN regexp_replace(chunk, '^[[:alnum:]_]+', '') ELSE chunk END AS rest
+      FROM chunks
+    ), parts AS (
+      SELECT greatest(0, length(title) - n + 1 - (length(chunk) - length(rest))) AS split,
+        CASE WHEN n + 12288 <= size THEN regexp_replace(rest, '[[:alnum:]_]+$', '') ELSE rest END AS part
+      FROM trimmed
+    ), spans AS MATERIALIZED (
+      SELECT ${vector(sql`left(part, split)`, sql`substring(part FROM split + 1)`)} AS tokens FROM parts
+    ), clauses AS (
+      SELECT pos, left(term, 1) = '!' AS excluded, ltrim(term, '!')::tsquery AS phrase
       FROM string_to_table(terms::text, ' | ') WITH ORDINALITY alternatives(clause, pos),
         LATERAL string_to_table(clause, ' & ') term
-      GROUP BY pos
-    ) alternatives
+    )
+    -- A repeated hit in the overlap must not inflate the score. Retain the
+    -- best weighted occurrence of each required phrase, even across spans.
+    SELECT max(relevance) FROM (
+      SELECT sum(coalesce(best, 0)) AS relevance FROM clauses
+      CROSS JOIN LATERAL (SELECT max(ts_rank_cd(tokens, phrase)) AS best FROM spans WHERE tokens @@ phrase) ranks
+      GROUP BY pos HAVING bool_and(excluded = (best IS NULL))
+    ) matches
   )`;
 }
 
@@ -159,11 +196,12 @@ export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = qu
     : query.mode === 'fuzzy' ? fuzzyScore(text)
       : sql`parsed AS MATERIALIZED (SELECT *, websearch_to_tsquery('simple', ${text}) AS terms,
           CASE WHEN length(title) + length(body) <= 30000 THEN ${vector(sql`title`, sql`body`)} END AS tokens FROM documents),
-        ranked AS (SELECT id, type, "exactIdentifier", coalesce(ts_rank_cd(tokens, terms)::float, 0) AS score
-          FROM parsed WHERE "exactIdentifier" OR CASE WHEN tokens IS NULL THEN ${longMatch()} ELSE tokens @@ terms END)`;
+        ranked AS MATERIALIZED (SELECT id, type, "exactIdentifier", CASE
+          WHEN tokens IS NULL THEN ${longScore()}::float
+          WHEN tokens @@ terms THEN ts_rank_cd(tokens, terms)::float END AS score FROM parsed)`;
   return sql`WITH documents AS MATERIALIZED (${documents}), ${ranking}
-    SELECT id, type, score, "exactIdentifier" FROM ranked
-    ${query.mode === 'fuzzy' ? sql`WHERE "exactIdentifier" OR score >= 0.5` : Prisma.empty}
+    SELECT id, type, coalesce(score, 0) AS score, "exactIdentifier" FROM ranked
+    ${query.mode === 'fuzzy' ? sql`WHERE "exactIdentifier" OR score >= 0.5` : sql`WHERE "exactIdentifier" OR score IS NOT NULL`}
     ORDER BY "exactIdentifier" DESC, score DESC, type, id LIMIT ${take} OFFSET ${offset}`;
 }
 

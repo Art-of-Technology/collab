@@ -377,3 +377,13 @@ test('agent search: dates limit requested records rather than all activity paren
   for (const row of h.rows.issueActivity) row.projectId = 'p';
   assert.equal((await h.call({ ...params, type: 'activity', offset: '50002' })).body.results[0].id, 'mismatched-50000');
 });
+
+test('revoked lookahead still offers a continuation to the next readable hit', async () => {
+  const h = harness(); h.issue('a'); const note = h.note('b'); h.activity('c', 'a');
+  h.state.beforeHydrate = () => { note.isRestricted = true; };
+  const { body } = await h.call({ limit: '1' });
+  assert.deepEqual(body.results.map(row => row.id), ['a']);
+  assert.equal(body.pagination.hasMore, true);
+  const next = await h.call({ offset: String(body.pagination.nextOffset), limit: '1' });
+  assert.deepEqual(next.body.results.map(row => row.id), ['c']);
+});

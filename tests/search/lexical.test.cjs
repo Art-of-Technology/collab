@@ -124,6 +124,22 @@ test('lexical search executes against PostgreSQL: exact, full-text, fuzzy, isola
       assert.deepEqual(ids(await search('deployment', mode)), visible);
     }
   });
+  await t.test('oversized title hits outrank ordinary body hits in keyword and hybrid', async () => {
+    await prisma.$executeRaw`INSERT INTO "Issue" (id,title,description,"workspaceId") VALUES
+      ('longtitle','weightprobe',repeat('unrelated ',4000),'w'), ('shortbody','other','weightprobe','w')`;
+    for (const mode of ['keyword', 'hybrid']) {
+      const ranked = await search('weightprobe', mode);
+      assert.deepEqual(ids(ranked), ['longtitle', 'shortbody']);
+      assert.ok(ranked[0].score > ranked[1].score);
+    }
+  });
+  await t.test('overflow spans retain comma-separated words and exclusions', async () => {
+    await prisma.$executeRaw`INSERT INTO "Issue" (id,title,description,"workspaceId") VALUES
+      ('punct','other',repeat('ordinary,',4000) || 'tailprobe,' || repeat('ordinary,',1000),'w')`;
+    assert.deepEqual(ids(await search('tailprobe', 'keyword')), ['punct']);
+    assert.deepEqual(ids(await search('ordinary -tailprobe', 'keyword')), []);
+    await prisma.$executeRaw`DELETE FROM "Issue" WHERE id IN ('punct', 'longtitle', 'shortbody')`;
+  });
   await t.test('record local query timings on a 2500-issue corpus without treating them as live CLI latency', async () => {
     await prisma.$executeRaw`INSERT INTO "Issue" (id, "issueKey", title, description, "workspaceId")
       SELECT 'fixture-' || n, 'SAMPLE-' || n, 'Routine task ' || n,
@@ -261,7 +277,7 @@ test('indexed workspace search', async t => {
     assert.deepEqual(ids(await search({ query: 'hiddenprobe', mode: 'keyword' })), []);
   });
   await t.test('Given the original CLB-500 query, when measuring keyword and unconfigured hybrid, then meet the CLB-1561 threshold with zero timeouts', async () => {
-    for (const request of workload.filter(r => ['keyword', 'hybrid'].includes(r.mode))) {
+    for (const request of workload.filter(r => ['keyword', 'hybrid', 'fuzzy'].includes(r.mode))) {
       const run = () => checkedSearch(search, request);
       await run();
       if (process.env.WORKSPACE_BENCHMARK !== '1') continue;

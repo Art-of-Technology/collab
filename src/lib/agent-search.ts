@@ -45,6 +45,12 @@ async function hydrate(context: AppAuthContext, scope: SearchScope, selected: Ar
 
 export async function searchProjectContent(context: AppAuthContext, query: SearchQuery) {
   const started = Date.now();
+  const page = await searchPage(context, query, started) ?? await searchPage(context, query, started);
+  if (!page) throw new SearchError('scope_changed', 'Search access changed. Retry the search.', 503);
+  return page;
+}
+
+async function searchPage(context: AppAuthContext, query: SearchQuery, started: number) {
   const scope = await resolveSearchScope(prisma, searchCallerFromAppContext(context), query);
   const useVectors = query.mode === 'hybrid' || query.mode === 'semantic';
   const limit = useVectors ? vectorLimit() : 0;
@@ -74,7 +80,12 @@ export async function searchProjectContent(context: AppAuthContext, query: Searc
     // A stale ranking or its coverage counters could describe a revoked source.
     throw new SearchError('semantic_unavailable', 'Search access changed. Retry the search.', 503);
   }
-  const hasMore = lookahead.some(d => allowed.has(documentKey(d)));
+  // A disappearing sentinel says nothing about rows beyond it. Re-rank once
+  // under fresh access instead of prematurely terminating pagination.
+  if (lookahead.some(d => !allowed.has(documentKey(d)))) {
+    return null;
+  }
+  const hasMore = lookahead.length > 0;
   const next = query.offset + selected.length;
   const response = { query: query.query, requestedMode: query.mode, mode: fallback ? 'keyword' : query.mode, results,
     pagination: { offset: query.offset, nextOffset: hasMore ? next : null, hasMore },
