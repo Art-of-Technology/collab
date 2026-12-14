@@ -188,7 +188,7 @@ test('the CLI reference shows the watcher\'s required callback, and the limits a
       'project-id': ['minimum length: 1', 'maximum length: 128', 'trimmed'],
       after: ['format: date-time'], before: ['format: date-time'],
       limit: ['minimum: 1', 'maximum: 50', 'CLI default: 20'],
-      offset: ['minimum: 0', `maximum: ${Number.MAX_SAFE_INTEGER - 50}`, 'CLI default: 0'],
+      offset: ['minimum: 0', 'maximum: 50000', 'CLI default: 0'],
       'max-tokens': ['minimum: 1024', 'maximum: 64000', 'CLI default: 8000'],
     }],
     ['context get', {

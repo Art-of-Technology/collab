@@ -45,8 +45,10 @@ is capped using UTF-8 bytes as a conservative token upper bound for byte-based
 model tokenizers. `metadata.budget` reports this estimator and truncation. An
 insufficient budget returns `422 budget_too_small` instead of silently losing the
 first result. Titles and excerpts are capped at 300 and 1200 characters; fetch the
-source record for full content. Lexical search accepts scopes above 50,000
-records. Follow the returned offset even when it exceeds 50,000.
+source record for full content. Scopes over 50,000 candidate records across the
+requested types return `422 scope_too_large`; narrow by project, type or date.
+Dates apply before this limit. For activity, the limit counts matching events,
+not the authorized parent issues checked to find them.
 
 Results contain source `id`, `type`, `projectId`, workspace-relative `url`,
 `updatedAt`, `title`, `excerpt`, `matchType` and `score`. Issues also include their

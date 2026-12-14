@@ -140,7 +140,7 @@ export const tools: McpTool[] = [
   tool('search', 'Search issues, Notes and activity.', ['issues:read', 'context:read'], 'GET', 'search', search.GET, {
     query: { type: 'string', minLength: 1, maxLength: 500 }, mode: oneOf('exact', 'keyword', 'semantic', 'hybrid', 'fuzzy'), type: oneOf('all', 'issue', 'note', 'activity'),
     projectId: id, status: { type: 'string', minLength: 1, maxLength: 128 }, assigneeId: id, after: dateTime, before: dateTime,
-    limit: integer(1, 50), offset: integer(0, Number.MAX_SAFE_INTEGER - 50), maxTokens: integer(1024, 64000),
+    limit: integer(1, 50), offset: integer(0, 50000), maxTokens: integer(1024, 64000),
   }, ['query'], { anyScope: true }),
   tool('folders_list', 'List workspace folders and, with projectId, that project’s folders. Returns at most 500 folders with nextOffset for pagination.', ['context:read'], 'GET', 'context/folders', contextFolders.GET, { projectId: id, offset: integer(0, 50000) }),
   tool('folders_get', 'Read a folder and up to 200 items of each type: child folders, shared Notes and files. Personal, encrypted and secret Notes are excluded. Follow nextOffset to read more items.', ['context:read'], 'GET', 'context/folders/:id', contextFolder.GET, { id, offset: integer(0, 50000) }, ['id']),
