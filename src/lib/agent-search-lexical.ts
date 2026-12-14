@@ -2,7 +2,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import type { RankedDocument, SearchDocument, SearchQuery, SearchType } from './agent-search-query';
 import type { SearchScope } from './agent-search-scope';
-import { LEXICAL_SOURCES, MIRRORED_ACTIONS, type LexicalSource } from './agent-search-sources';
+import { COPIED_NOTE, EXIT_NOTE_EVENT, LEXICAL_SOURCES, MIRRORED_ACTIONS, type LexicalSource } from './agent-search-sources';
 
 const sql = Prisma.sql;
 const union = (queries: Prisma.Sql[]) => Prisma.join(queries, ' UNION ALL ');
@@ -80,13 +80,15 @@ function source(scope: SearchScope, kind: LexicalSource) {
     overflow: sql`length(d.note) > 8192`,
   };
   return {
-    // Copies of comments and exit notes are read at their source instead.
+    // Comment pointers are read at their source instead.
     identity, type, sourceKind, table: sql`"BoardItemActivity"`, eligible: sql`d."workspaceId" = ${workspaceId} AND d."itemType" = 'ISSUE'
       AND d.action NOT IN (${Prisma.join([...MIRRORED_ACTIONS])}) ${dates}`,
     joins: sql`JOIN "Issue" i ON i.id = d."itemId" AND (d."projectId" IS NULL OR d."projectId" = i."projectId")`,
     where: sql`${where} AND i."workspaceId" = ${workspaceId}`,
     title: sql`concat_ws(' ', i."issueKey", d.action, d."fieldName")`,
-    body: sql`concat_ws(' ', d.details, d."oldValue", d."newValue")`,
+    // The prefix candidates may still hold a copied note; ranking reads the event without it.
+    body: sql`concat_ws(' ', CASE WHEN d.action = ${EXIT_NOTE_EVENT} THEN regexp_replace(d.details, ${COPIED_NOTE}, '"content":""', 'g')
+      ELSE d.details END, d."oldValue", d."newValue")`,
     prefixTitle: sql`left(d.action, 8192) || ' ' || left(coalesce(d."fieldName", ''), 8192)`,
     prefixBody: sql`left(coalesce(d.details, ''), 8192) || ' ' || left(coalesce(d."oldValue", ''), 8192) || ' ' || left(coalesce(d."newValue", ''), 8192)`,
     overflow: sql`length(d.action) > 8192 OR length(d."fieldName") > 8192 OR length(d.details) > 8192

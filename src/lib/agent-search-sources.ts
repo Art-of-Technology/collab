@@ -12,8 +12,16 @@ import type { SearchScope, SearchSource, SearchSourceKind } from './agent-search
 export type LexicalSource = SearchType | 'comment' | 'exitNote';
 export const LEXICAL_SOURCES: Record<SearchType, LexicalSource[]> = { issue: ['issue'], note: ['note'], activity: ['activity', 'comment', 'exitNote'] };
 
-/** Activity entries that copy a comment or a finished run's note. The source is read instead, so an edit or a deletion leaves no stale copy to find. */
-export const MIRRORED_ACTIONS = ['COMMENTED', 'AGENT_RUN_FINISHED'] as const;
+/** Activity entries that only point at a comment. The comment is read instead, so an edit or a deletion leaves no stale copy to find. */
+export const MIRRORED_ACTIONS = ['COMMENTED'] as const;
+/**
+ * A finished run's event copies the run's note as "content" beside what only it carries (pull request, commit, waits,
+ * ask). The note is read at the run; the event stays findable by the rest. Matches the JSON string value written there.
+ */
+export const EXIT_NOTE_EVENT = 'AGENT_RUN_FINISHED';
+export const COPIED_NOTE = String.raw`"content":"(\\.|[^"\\])*"`;
+export const withoutCopiedNote = (action: string, details: string | null) =>
+  action === EXIT_NOTE_EVENT && details ? details.replace(new RegExp(COPIED_NOTE, 'g'), '"content":""') : details;
 
 export type WorkSource = {
   sourceKind: SearchSourceKind; sourceId: string; issueId?: string; title: string; url: string; updatedAt: string;

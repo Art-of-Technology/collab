@@ -22,7 +22,7 @@ before(async () => {
   ] });
   await prisma.agentRun.createMany({ data: [
     { id: 'run-mirror', issueId: 'i8', userId: 'reader', workspaceId: 'w', runner: 'local', generation: 'mirror', state: 'finished',
-      note: 'nebulahandoff outcome', startedAt: at, endedAt: at },
+      note: 'nebulahandoff "quoted" outcome', startedAt: at, endedAt: at },
     { id: 'run-revoke', issueId: 'i9', userId: 'reader', workspaceId: 'w', runner: 'local', generation: 'revoke', state: 'finished',
       note: 'cometrevoke outcome', startedAt: at, endedAt: at },
   ] });
@@ -30,7 +30,7 @@ before(async () => {
   const copy = (id, itemId, projectId, action, details) => ({ id, itemId, itemType: 'ISSUE', workspaceId: 'w', projectId, userId: 'owner',
     action, details: JSON.stringify(details), createdAt: at });
   await prisma.issueActivity.createMany({ data: [
-    copy('copy-mirror', 'i8', 'p2', 'AGENT_RUN_FINISHED', { runId: 'run-mirror', outcome: 'done', content: 'nebulahandoff outcome' }),
+    copy('copy-mirror', 'i8', 'p2', 'AGENT_RUN_FINISHED', { runId: 'run-mirror', outcome: 'done', content: 'nebulahandoff "quoted" outcome', headCommit: 'feedfacefeedfacefeedfacefeedfacefeedface' }),
     copy('copy-edited', 'i5', 'p2', 'COMMENTED', { commentId: 'src-edited', content: 'stalereplyword' }),
     copy('copy-deleted', 'i5', 'p2', 'COMMENTED', { commentId: 'src-deleted', content: 'vanishedreplyword' }),
   ] });
@@ -61,6 +61,12 @@ test('Given a run note mirrored in activity, when both match, then return one ca
       [{ id: 'run-mirror', type: 'activity', sourceKind: 'exitNote', sourceId: 'run-mirror', issueId: 'i8', url }], `${type} ${mode}`);
   }
   assert.deepEqual(sources(await search({ query: 'nebulahandoff', before: '2026-02-01T00:00:00Z' })), []);
+  // What only the event carries (the commit, the pull request, the ask) stays findable there, without the copied note.
+  for (const mode of ['keyword', 'exact']) {
+    const page = await search({ query: 'feedfacefeedfacefeedfacefeedfacefeedface', mode });
+    assert.deepEqual(sources(page), [{ id: 'copy-mirror', type: 'activity', sourceKind: 'activity', sourceId: 'copy-mirror', issueId: 'i8', url }], mode);
+    assert.equal(page.results[0].excerpt.includes('nebulahandoff'), false, mode);
+  }
 });
 
 test('Given ordinary readable activity, when matching its text, then return its parent link (3)', async () => {

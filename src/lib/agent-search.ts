@@ -5,7 +5,7 @@ import { stripHtmlToPlainText } from '@/lib/html-sanitizer';
 import { documentKey, fuseSearchResults, responseBytes, SearchError, type RankedDocument, type SearchQuery, type SearchType } from './agent-search-query';
 import { searchLexical, vectorScope } from './agent-search-lexical';
 import { searchVectors, vectorLimit } from './agent-search-vectors';
-import { hydrateWorkSources, issueUrl, searchSource } from './agent-search-sources';
+import { hydrateWorkSources, issueUrl, searchSource, withoutCopiedNote } from './agent-search-sources';
 import type { SearchSourceKind } from './agent-search-scope';
 
 export type SearchResult = {
@@ -41,7 +41,7 @@ async function hydrate(context: AppAuthContext, scope: SearchScope, selected: Ra
       updatedAt: n.updatedAt.toISOString(), url: `${path}/notes/${encodeURIComponent(n.id)}` })),
     ...activities.filter(a => parentIssues.has(a.itemId) && (!a.projectId || parentIssues.get(a.itemId)!.projectId === a.projectId)).map(a => ({
       id: a.id, type: 'activity' as const, sourceKind: 'activity' as const, sourceId: a.id, issueId: a.itemId, title: `${a.action}${a.fieldName ? `: ${a.fieldName}` : ''}`,
-      excerpt: excerpt([a.details, a.oldValue, a.newValue].filter(Boolean).join('\n')), projectId: parentIssues.get(a.itemId)!.projectId,
+      excerpt: excerpt([withoutCopiedNote(a.action, a.details), a.oldValue, a.newValue].filter(Boolean).join('\n')), projectId: parentIssues.get(a.itemId)!.projectId,
       updatedAt: a.createdAt.toISOString(), url: issueUrl(path, parentIssues.get(a.itemId)!) })),
     ...sources.map(s => ({ id: s.sourceId, type: 'activity' as const, ...s })),
   ];
