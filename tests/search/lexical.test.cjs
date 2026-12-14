@@ -133,6 +133,18 @@ test('lexical search executes against PostgreSQL: exact, full-text, fuzzy, isola
       assert.ok(ranked[0].score > ranked[1].score);
     }
   });
+  await t.test('overflow phrases ignore long separators for matches and exclusions', async () => {
+    await prisma.$executeRaw`INSERT INTO "Issue" (id,title,description,"workspaceId") VALUES
+      ('spaced','other',repeat(' ',7000) || 'gapalpha' || repeat(' ',6000) || 'gapbeta' || repeat(' ',20000),'w'),
+      ('across','other',repeat('filler ',126) || 'gapalpha gapbeta' || repeat(' ',31000),'w'),
+      ('apart','other','gapalpha unrelated gapbeta' || repeat(' ',31000),'w')`;
+    for (const query of ['"gapalpha gapbeta"', 'gapalpha -"gapalpha gapbeta"']) {
+      const expected = await prisma.$queryRaw`SELECT id FROM "Issue" WHERE id IN ('spaced', 'across', 'apart')
+        AND to_tsvector('simple', description) @@ websearch_to_tsquery('simple', ${query})`;
+      assert.deepEqual(ids(await search(query, 'keyword')).sort(), ids(expected).sort(), query);
+    }
+    await prisma.$executeRaw`DELETE FROM "Issue" WHERE id IN ('spaced', 'across', 'apart')`;
+  });
   await t.test('overflow spans retain comma-separated words and exclusions', async () => {
     await prisma.$executeRaw`INSERT INTO "Issue" (id,title,description,"workspaceId") VALUES
       ('punct','other',repeat('ordinary,',4000) || 'tailprobe,' || repeat('ordinary,',1000),'w')`;
@@ -246,7 +258,7 @@ test('lexical search executes against PostgreSQL: exact, full-text, fuzzy, isola
     assert.equal(second.pagination.nextOffset, null);
     assert.deepEqual(ids((await service.searchProjectContent(context, { ...query, projectId: 'p1' })).results), ['first-release']);
     beforeHydrate = () => prisma.issue.update({ where: { id: 'parent-50000' }, data: { statusId: 'done' }, select: { id: true } });
-    assert.deepEqual(ids((await service.searchProjectContent(context, query)).results), []);
+    assert.deepEqual(ids((await service.searchProjectContent(context, query)).results), ['first-release']);
     beforeHydrate = () => prisma.workspaceMember.update({ where: { id: 'member' }, data: { status: false }, select: { id: true } });
     await assert.rejects(service.searchProjectContent(context, query), error => error.code === 'workspace_access_denied');
     beforeHydrate = null;

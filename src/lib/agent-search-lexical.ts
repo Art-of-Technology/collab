@@ -143,22 +143,24 @@ function candidates(scope: SearchScope, type: SearchType, query: SearchQuery) {
 // oversized documents evaluate each websearch clause across overlapping spans.
 // A phrase must match together, an exclusion must hold over the entire row.
 function longScore() {
-  // Drop only the cut word at each edge. Keep punctuation-separated values
-  // and split the remaining span at the original title/body boundary.
+  // Position the simple dictionary's lexemes before filtering. A phrase can
+  // cross arbitrary amounts of whitespace, punctuation or the title boundary.
+  // Keep only query lexemes in the vectors, preserving gaps and field weights.
+  // Overlap by at least the number of query operands (bounded by numnode).
   return sql`(
-    WITH chunks AS (
-      SELECT n, substring(content FROM n FOR 12288) AS chunk, length(content) AS size
-      FROM (SELECT title || ' ' || body AS content) src,
-        LATERAL generate_series(1, length(content), 8192) n
-    ), trimmed AS (
-      SELECT *, CASE WHEN n > 1 THEN regexp_replace(chunk, '^[[:alnum:]_]+', '') ELSE chunk END AS rest
-      FROM chunks
-    ), parts AS (
-      SELECT greatest(0, length(title) - n + 1 - (length(chunk) - length(rest))) AS split,
-        CASE WHEN n + 12288 <= size THEN regexp_replace(rest, '[[:alnum:]_]+$', '') ELSE rest END AS part
-      FROM trimmed
+    WITH words AS (
+      SELECT row_number() OVER (ORDER BY weight, ordinality) - 1 AS pos, weight,
+        array_to_tsvector(ts_lexize(mapdict, token))::text AS word
+      FROM (VALUES ('A', title), ('B', body)) fields(weight, content),
+        LATERAL ts_parse('default', content) WITH ORDINALITY
+        JOIN pg_ts_config_map ON mapcfg = 'simple'::regconfig AND maptokentype = tokid
+      WHERE octet_length(token) < 2048
     ), spans AS MATERIALIZED (
-      SELECT ${vector(sql`left(part, split)`, sql`substring(part FROM split + 1)`)} AS tokens FROM parts
+      SELECT string_agg(word || ':' || (pos - base + 1) || weight, ' ' ORDER BY pos)::tsvector AS tokens
+      FROM words CROSS JOIN LATERAL generate_series(
+        greatest(0, (pos - numnode(terms)) / 128) * 128, pos / 128 * 128, 128) base
+      WHERE strpos(terms::text, word) > 0
+      GROUP BY base
     ), clauses AS (
       SELECT pos, left(term, 1) = '!' AS excluded, ltrim(term, '!')::tsquery AS phrase
       FROM string_to_table(terms::text, ' | ') WITH ORDINALITY alternatives(clause, pos),

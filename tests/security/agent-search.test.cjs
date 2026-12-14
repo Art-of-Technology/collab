@@ -321,12 +321,14 @@ test('agent search: Note expiry is refreshed at hydration without dropping corpu
   ];
   const changing = mutations.map((_, i) => h.note(`changed-${i}`, { ...fields, expiresAt: null }));
   h.state.beforeHydrate = () => {
+    if (h.state.lexicalReads === 1) assert.ok(h.state.corpus.some(row => row.id === 'expires-during-search'));
     h.state.now++;
     changing.forEach((row, i) => Object.assign(row, mutations[i]));
   };
   const response = await h.call({ type: 'note', projectId: 'p', after: '2026-10-01T00:00:00Z', mode: 'hybrid' });
   assert.equal(response.status, 200);
-  assert.ok(h.state.corpus.some(row => row.id === 'expires-during-search'));
+  assert.equal(h.state.lexicalReads, 2);
+  assert.deepEqual(h.state.corpus.map(row => row.id), ['author', 'valid']);
   assert.deepEqual(response.body.results.map(row => row.id), ['author', 'valid']);
 });
 
@@ -376,6 +378,18 @@ test('agent search: dates limit requested records rather than all activity paren
   assert.deepEqual((await h.call({ type: 'issue', before: '2026-10-01T12:00:00Z', mode: 'keyword' })).body.results.map(row => row.id), ['old-0']);
   for (const row of h.rows.issueActivity) row.projectId = 'p';
   assert.equal((await h.call({ ...params, type: 'activity', offset: '50002' })).body.results[0].id, 'mismatched-50000');
+});
+
+test('revoked selected hit does not skip the next readable result', async () => {
+  for (const mode of ['keyword', 'hybrid']) {
+    const h = harness(); const first = h.issue('a'); h.issue('b'); h.issue('c');
+    h.state.beforeHydrate = () => { first.deletedAt = new Date(); };
+    const { body } = await h.call({ mode, limit: '1' });
+    assert.deepEqual(body.results.map(row => row.id), ['b']);
+    assert.equal(body.pagination.nextOffset, 1);
+    const next = await h.call({ mode, offset: String(body.pagination.nextOffset), limit: '1' });
+    assert.deepEqual(next.body.results.map(row => row.id), ['c']);
+  }
 });
 
 test('revoked lookahead still offers a continuation to the next readable hit', async () => {

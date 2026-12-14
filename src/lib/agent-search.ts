@@ -80,9 +80,9 @@ async function searchPage(context: AppAuthContext, query: SearchQuery, started: 
     // A stale ranking or its coverage counters could describe a revoked source.
     throw new SearchError('semantic_unavailable', 'Search access changed. Retry the search.', 503);
   }
-  // A disappearing sentinel says nothing about rows beyond it. Re-rank once
-  // under fresh access instead of prematurely terminating pagination.
-  if (lookahead.some(d => !allowed.has(documentKey(d)))) {
+  // A revoked page entry shifts the next offset, and a lost lookahead
+  // can hide later results. Re-rank once under fresh access in either case.
+  if ([...selected, ...lookahead].some(d => !allowed.has(documentKey(d)))) {
     return null;
   }
   const hasMore = lookahead.length > 0;
