@@ -137,6 +137,8 @@ function load(file, dependencies = {}, globals = {}) {
       // The real ack module, read through whatever database the fixture hands the code under test.
       if (!(name in dependencies) && name === '@/lib/issue-comment-acks') return load('src/lib/issue-comment-acks.ts', { '@/lib/prisma': dependencies['@/lib/prisma'], '@/lib/redis': dependencies['@/lib/redis'] }, globals);
       if (!(name in dependencies) && name === './agent-search-scope') return load('src/lib/agent-search-scope.ts', dependencies, globals);
+      // What search reads for each type and how a source is shown: pure, given the database its caller passes.
+      if (!(name in dependencies) && name === './agent-search-sources') return load('src/lib/agent-search-sources.ts');
       if (!(name in dependencies) && name === '@prisma/client') return require('@prisma/client');
       if (!(name in dependencies) && name === 'crypto') return require('node:crypto');
       // The OpenAI model name is a constant, so no fixture has to stand in for it.

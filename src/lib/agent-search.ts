@@ -2,19 +2,24 @@ import type { AppAuthContext } from '@/lib/apps/auth-middleware';
 import { prisma } from '@/lib/prisma';
 import { resolveSearchScope, searchCallerFromAppContext, type SearchScope } from './agent-search-scope';
 import { stripHtmlToPlainText } from '@/lib/html-sanitizer';
-import { documentKey, fuseSearchResults, responseBytes, SearchError, type SearchQuery, type SearchType } from './agent-search-query';
+import { documentKey, fuseSearchResults, responseBytes, SearchError, type RankedDocument, type SearchQuery, type SearchType } from './agent-search-query';
 import { searchLexical, vectorScope } from './agent-search-lexical';
 import { searchVectors, vectorLimit } from './agent-search-vectors';
+import { hydrateWorkSources, issueUrl, searchSource } from './agent-search-sources';
+import type { SearchSourceKind } from './agent-search-scope';
 
 export type SearchResult = {
-  id: string; type: SearchType; title: string; excerpt: string; url: string; projectId: string | null;
+  id: string; type: SearchType; sourceKind: SearchSourceKind; sourceId: string; title: string; excerpt: string; url: string; projectId: string | null;
   updatedAt: string; issueKey?: string | null; status?: string | null; assignee?: { id: string; name: string | null } | null;
   issueId?: string; matchType: string; score: number;
 };
 
-async function hydrate(context: AppAuthContext, scope: SearchScope, selected: Array<{ id: string; type: SearchType }>) {
-  const ids = (type: SearchType) => selected.filter(d => d.type === type).map(d => d.id);
-  const [issues, notes, activities] = await Promise.all([
+async function hydrate(context: AppAuthContext, scope: SearchScope, selected: RankedDocument[]) {
+  // Comments, replies and exit notes are activity too, read from their own tables.
+  const ids = (type: SearchType) => selected.filter(d => d.type === type && (d.sourceKind ?? type) === type).map(d => d.id);
+  const path = `/${encodeURIComponent(context.workspace.slug || context.workspace.id)}`;
+  const excerpt = (text: string | null) => stripHtmlToPlainText(text || '').slice(0, 1200);
+  const [issues, notes, activities, sources] = await Promise.all([
     ids('issue').length ? prisma.issue.findMany({ where: { AND: [scope.where.issue!], id: { in: ids('issue') } },
       select: { id: true, title: true, description: true, issueKey: true, status: true, statusValue: true, projectId: true, updatedAt: true,
         projectStatus: { select: { name: true } }, assignee: { select: { id: true, name: true } } } }) : [],
@@ -22,23 +27,23 @@ async function hydrate(context: AppAuthContext, scope: SearchScope, selected: Ar
       select: { id: true, title: true, content: true, projectId: true, updatedAt: true } }) : [],
     ids('activity').length ? prisma.issueActivity.findMany({ where: { workspaceId: scope.workspaceId, itemType: 'ISSUE', id: { in: ids('activity') } },
       select: { id: true, action: true, itemId: true, projectId: true, fieldName: true, details: true, oldValue: true, newValue: true, createdAt: true } }) : [],
+    hydrateWorkSources(prisma, scope, path, excerpt, selected),
   ]);
   // Activities have no Issue FK; recheck the current parent before returning historical content.
   const parents = activities.length ? await prisma.issue.findMany({ where: { AND: [scope.where.parent!],
-    id: { in: activities.map(a => a.itemId) } }, select: { id: true, projectId: true } }) : [];
-  const parentProjects = new Map(parents.map(i => [i.id, i.projectId]));
-  const path = `/${encodeURIComponent(context.workspace.slug || context.workspace.id)}`;
-  const excerpt = (text: string | null) => stripHtmlToPlainText(text || '').slice(0, 1200);
+    id: { in: activities.map(a => a.itemId) } }, select: { id: true, issueKey: true, projectId: true } }) : [];
+  const parentIssues = new Map(parents.map(i => [i.id, i]));
   const results: Array<Omit<SearchResult, 'matchType' | 'score'>> = [
-    ...issues.map(i => ({ id: i.id, type: 'issue' as const, title: i.title, excerpt: excerpt(i.description), issueKey: i.issueKey,
+    ...issues.map(i => ({ id: i.id, type: 'issue' as const, sourceKind: 'issue' as const, sourceId: i.id, title: i.title, excerpt: excerpt(i.description), issueKey: i.issueKey,
       status: i.projectStatus?.name ?? (i.statusValue || i.status), assignee: i.assignee, projectId: i.projectId,
-      updatedAt: i.updatedAt.toISOString(), url: `${path}/issues/${encodeURIComponent(i.issueKey || i.id)}` })),
-    ...notes.map(n => ({ id: n.id, type: 'note' as const, title: n.title, excerpt: excerpt(n.content), projectId: n.projectId,
+      updatedAt: i.updatedAt.toISOString(), url: issueUrl(path, i) })),
+    ...notes.map(n => ({ id: n.id, type: 'note' as const, sourceKind: 'note' as const, sourceId: n.id, title: n.title, excerpt: excerpt(n.content), projectId: n.projectId,
       updatedAt: n.updatedAt.toISOString(), url: `${path}/notes/${encodeURIComponent(n.id)}` })),
-    ...activities.filter(a => parentProjects.has(a.itemId) && (!a.projectId || parentProjects.get(a.itemId) === a.projectId)).map(a => ({
-      id: a.id, type: 'activity' as const, issueId: a.itemId, title: `${a.action}${a.fieldName ? `: ${a.fieldName}` : ''}`,
-      excerpt: excerpt([a.details, a.oldValue, a.newValue].filter(Boolean).join('\n')), projectId: parentProjects.get(a.itemId)!,
-      updatedAt: a.createdAt.toISOString(), url: `${path}/issues/${encodeURIComponent(a.itemId)}` })),
+    ...activities.filter(a => parentIssues.has(a.itemId) && (!a.projectId || parentIssues.get(a.itemId)!.projectId === a.projectId)).map(a => ({
+      id: a.id, type: 'activity' as const, sourceKind: 'activity' as const, sourceId: a.id, issueId: a.itemId, title: `${a.action}${a.fieldName ? `: ${a.fieldName}` : ''}`,
+      excerpt: excerpt([a.details, a.oldValue, a.newValue].filter(Boolean).join('\n')), projectId: parentIssues.get(a.itemId)!.projectId,
+      updatedAt: a.createdAt.toISOString(), url: issueUrl(path, parentIssues.get(a.itemId)!) })),
+    ...sources.map(s => ({ id: s.sourceId, type: 'activity' as const, ...s })),
   ];
   return new Map(results.map(r => [documentKey(r), r]));
 }
@@ -68,7 +73,7 @@ async function searchPage(context: AppAuthContext, query: SearchQuery, started: 
   const hydrated = await hydrate(context, scope, selected);
   const lookahead = ranked.slice(start + query.limit, start + query.limit + 1);
   if (semantic && !audit?.documents.length) semantic.coverage.total = (await vectorScope(scope, 0)).total;
-  const allowed = await scope.recheck([...selected, ...lookahead, ...(audit?.documents ?? [])]);
+  const allowed = await scope.recheck([...selected, ...lookahead, ...(audit?.documents ?? [])].map(searchSource));
   const indexedDates = new Map((audit?.documents ?? []).map(d => [documentKey(d), d.updatedAt.toISOString()]));
   const positions = new Map(selected.map((d, i) => [documentKey(d), query.offset + i + 1]));
   const results = selected.flatMap(r => {
