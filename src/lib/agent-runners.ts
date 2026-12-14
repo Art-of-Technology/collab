@@ -25,7 +25,10 @@ const ALPHABET = 'ABCDEFGHJKMNPQRSTVWXYZ23456789';
 // Once the trial is used, only a live run on that runner still needs its seat.
 async function trialDelivery(db: DB, runnerId: string, seatId: string) {
   const current = await db.agentRunner.findFirst({ where: { id: runnerId, trialSeatId: seatId, removedAt: null },
-    select: { trialUsedAt: true, runs: { where: { seatId, endedAt: null, state: { in: ['running', 'waiting'] } }, take: 1, select: { id: true } } } });
+    select: { trialUsedAt: true, runs: {
+      where: { seatId, endedAt: null, state: { in: ['running', 'waiting'] }, leaseUntil: { gte: new Date() } },
+      take: 1, select: { id: true },
+    } } });
   if (!current) throw new HandoffError('runner_refused', 'This runner credential is not accepted', 401);
   return { usedAt: current.trialUsedAt, deliver: !current.trialUsedAt || current.runs.length > 0 };
 }
