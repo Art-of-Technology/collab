@@ -39,7 +39,7 @@ export function SeatRuleSwitch({ workspaceId }: { workspaceId: string }) {
       <Switch id="seat-rule" checked={rule.on} disabled={busy || !rule.owner} onCheckedChange={change} />
     </div>
     <p className="text-sm text-muted-foreground">
-      While this is on, every project created here, in the web app, with the CLI or through a token, gets a developer, reviewer, release and security seat and uses seats.
+      While this is on, every project created here, in the web app, with the CLI or through a token, gets a developer, reviewer, release, security and lead seat, and the workspace's planner, and uses seats. The planner is one seat for the whole workspace, made once; a project with its own planner keeps it.
       {rule.owner && (rule.runner ? ` The seats go to the runner ${rule.runner}, which fetches their tokens itself.` : ' Connect a runner first.')}
       {` At most ${rule.perDay} projects a day (UTC) get seats this way; ${rule.today} so far today. A project past that limit is created without seats, and the workspace's owner is told.`}
       {!rule.owner && " Only the workspace's owner can switch this."}
