@@ -120,7 +120,7 @@ test('Given a simulated timeout and the CLB-500 phrase, when recording results, 
     }
     const page = await checkedSearch(search, request, 'timeout');
     assert.equal(page.mode, 'keyword');
-    assert.equal(page.metadata.fallback.reason, 'provider_unavailable');
+    assert.equal(page.metadata.fallback.reason, 'provider_timeout');
     assert.equal(page.results[0].id, 'i1');
     await assert.rejects(search({ ...request, mode: 'semantic' }), { status: 503, code: 'semantic_unavailable' });
     const fallback = await search(request);

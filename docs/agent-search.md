@@ -13,7 +13,7 @@ before retrieval and again before returning content.
 
 | `mode` | Behavior |
 | --- | --- |
-| `hybrid` (default) | Fuse keyword and verified semantic rankings using reciprocal rank fusion; exact IDs and issue keys come first. |
+| `hybrid` (default) | Fuse keyword, fuzzy (typo) and verified semantic rankings using reciprocal rank fusion; complete identifiers come first. |
 | `exact` | Case-insensitive ID/key lookup and literal phrase matching in titles and content. |
 | `keyword` | PostgreSQL full-text search with the `simple` dictionary. Supports quoted phrases, `OR` and excluded terms. Titles have more weight than body text. |
 | `semantic` | Rank verified vectors by cosine similarity; prioritize exact IDs/keys. Returns `503 semantic_unavailable` if query embeddings or verified index entries are unavailable. |
@@ -22,6 +22,29 @@ before retrieval and again before returning content.
 Hybrid returns `mode: "keyword"` and an explicit `metadata.fallback` reason when
 semantic retrieval is unavailable. It never labels lexical or zero-vector results
 as semantic. Exact, keyword and fuzzy modes make no embedding or Qdrant requests.
+
+Complete identifiers rank first in every mode: a record ID, an issue key, and a
+commit hash (7 to 64 hexadecimal characters with a digit and a letter) or a path
+typed whole. A hash or path is complete in a title or body when no letter, digit,
+`_`, `.`, `/` or `-` adjoins it; a sentence's full stop may follow. Their
+`matchType` is `exact`.
+
+Hybrid's lexical half fuses the keyword and fuzzy rankings in PostgreSQL over every
+match, adding `1 / (60 + one-based rank)` per ranking, so any offset pages one
+order. Ties keep type, source kind and ID. Verified semantic results add their own
+rank term. Fuzzy ranking reads trigrams across whole sources and can take seconds
+on a large workspace: hybrid gives the fused query a 500 ms statement timeout while
+ranking keywords alone, and on timeout returns the keyword ranking with
+`metadata.typoRecovery: "time_limit"` (otherwise `"complete"`; `null` outside
+hybrid). Fuzzy mode has no such limit.
+
+| `metadata.fallback.reason` | Meaning |
+| --- | --- |
+| `not_configured` | `QDRANT_URL` or `EMBEDDING_API_URL` is not set. |
+| `vector_scope_too_large` | The authorized scope exceeds the 1,024 records one search can verify. Never sampled. |
+| `provider_timeout` | The provider did not answer within the 600 ms provider budget. |
+| `provider_unavailable` | The provider failed. |
+| others | Index state: `empty_scope`, `scope_changed`, `index_configuration_mismatch`, `invalid_embedding_configuration`, `no_verified_embeddings`, `coverage_check_time_limit`, `invalid_query_embedding`. |
 
 ## Filters and limits
 
@@ -49,9 +72,19 @@ source record for full content. Lexical search accepts scopes above 50,000
 records. Follow the returned offset even when it exceeds 50,000.
 
 Results contain source `id`, `type`, `projectId`, workspace-relative `url`,
-`updatedAt`, `title`, `excerpt`, `matchType` and `score`. Issues also include their
-key, status and assignee; activity includes the parent issue ID. Scores are
-mode-specific, not calibrated confidence probabilities.
+`updatedAt`, `title`, `excerpt`, `matchType`, `methods` and `score`. Issues also include their
+key, status and assignee; activity includes the parent issue ID. `methods` lists
+each contributing ranking once, in the order `exact`, `keyword`, `fuzzy`,
+`semantic`. `matchType` is `exact` for a complete identifier, `hybrid` when
+semantic and another ranking contributed, and otherwise the single family that did.
+Scores are mode-specific, not calibrated confidence probabilities.
+
+`searchWork(caller, query, workspaceSlug)` in `src/lib/agent-search.ts` is the one
+service for a verified session or a token caller; the route's
+`searchProjectContent` is its token form. `relatedNoteCandidates` in
+`src/lib/agent-search-related.ts` returns keyword Note candidates
+`{id, projectId, title, url, score}` through the same service and access checks,
+for run context (CLB-1567).
 
 Encrypted Notes, credential/environment/API-key Note types and personal/shared
 scope Notes are excluded from this collection endpoint. Project-only Notes use
@@ -76,10 +109,11 @@ can count as verified.
 `metadata.vectorCoverage` reports ready/partial/unavailable, the canonical scope
 size (`total`), records checked and observed missing/stale/invalid/model-unverified
 counts. Uninspected index counts are `null`, not zero. A partial audit searches only
-the verified subset and explicitly reports incomplete coverage. Provider calls
-have two-second timeouts; coverage scanning has a six-second budget between
-batches. The query embedding call can add up to two seconds. Changed source
-records lose their stale semantic match before output.
+the verified subset and explicitly reports incomplete coverage. All provider waits
+of one search share a 600 ms budget: coverage scanning stops when 200 ms remain,
+leaving them for the query embedding, and a call still pending at the deadline is
+abandoned as `provider_timeout`. Hybrid ranks lexically while the provider answers.
+Changed source records lose their stale semantic match before output.
 
 The accepted application's read-only qualification on 8 October 2026 found no
 configured Qdrant or embedding endpoint. Production semantic quality, coverage and

@@ -36,7 +36,7 @@ test('search vectors: real HTTP clients verify provenance, freshness and nonzero
   t.after(() => { server.closeAllConnections(); server.close(); });
   const url = `http://127.0.0.1:${server.address().port}`;
   const env = { QDRANT_URL: url, EMBEDDING_API_URL: url, EMBEDDING_MODEL: 'fixture-model', EMBEDDING_DIMENSIONS: '3' };
-  const globals = { Buffer, fetch, AbortSignal, process: { env }, console };
+  const globals = { Buffer, fetch, AbortSignal, process: { env }, console, setTimeout, clearTimeout };
   const embedding = load('src/lib/embedding.ts', {}, globals);
   const sync = load('src/lib/qdrant-sync.ts', {
     crypto: { default: crypto }, './qdrant-client': {}, './embedding': embedding,
@@ -110,11 +110,26 @@ test('search vectors: real HTTP clients verify provenance, freshness and nonzero
     assert.equal(result.coverage.reason, 'invalid_query_embedding');
     assert.equal(result.results.length, 0);
   });
-  await t.test('a stalled provider has a bounded timeout and exposes no invented coverage', { timeout: 8000 }, async () => {
+  await t.test('a stalled provider is cut off within the page target and exposes no invented coverage', { timeout: 8000 }, async () => {
     reset(); hang = true;
+    const started = Date.now();
     const result = await vectors.searchVectors('query', documents);
-    assert.equal(result.coverage.reason, 'provider_unavailable');
+    assert.ok(Date.now() - started < 1000, `stalled provider took ${Date.now() - started} ms`);
+    assert.equal(result.coverage.reason, 'provider_timeout');
     assert.equal(result.coverage.ready, null);
+  });
+  await t.test('a query embedding that stalls after verified coverage is cut off too', { timeout: 8000 }, async () => {
+    reset();
+    const embed = embedding.createEmbeddingService();
+    const stalled = load('src/lib/agent-search-vectors.ts', {
+      '@qdrant/js-client-rest': require('@qdrant/js-client-rest'), './qdrant-sync': sync, './agent-search-query': queryModule,
+      './embedding': { createEmbeddingService: () => ({ model: embed.model, dimensions: embed.dimensions, embed: () => new Promise(() => {}) }) },
+    }, globals);
+    const started = Date.now();
+    const result = await stalled.searchVectors('query', documents);
+    assert.ok(Date.now() - started < 1000, `stalled embedding took ${Date.now() - started} ms`);
+    assert.equal(result.coverage.reason, 'provider_timeout');
+    assert.equal(result.results.length, 0);
   });
 });
 

@@ -75,19 +75,27 @@ after(async () => { await db?.stop(); });
 
 const key = async id => (await prisma.issue.findUnique({ where: { id }, select: { issueKey: true } })).issueKey;
 const sources = page => Array.from(page.results, r => ({ id: r.id, type: r.type, sourceKind: r.sourceKind, sourceId: r.sourceId, issueId: r.issueId, url: r.url }));
+// Hybrid adds typo recovery (CLB-1565): rows only it found are labelled fuzzy, follow the keyword hits and are real
+// sources, never activity copies. These checks are about the keyword hits.
+const keywordHits = page => {
+  const first = page.requestedMode === 'hybrid' ? page.results.findIndex(r => r.matchType === 'fuzzy') : -1;
+  if (first < 0) return page;
+  assert.ok(page.results.slice(first).every(r => r.matchType === 'fuzzy' && !r.id.startsWith('copy-')), 'typo-only rows follow keyword hits');
+  return { ...page, results: page.results.slice(0, first) };
+};
 
 test('Given a comment and reply, when searching their distinct terms, then each links to its issue and identifies the matching source (1)', async () => {
   const url = `/w/issues/${await key('i5')}`;
   for (const type of ['all', 'activity']) for (const mode of ['keyword', 'exact', 'hybrid']) {
-    assert.deepEqual(sources(await search({ query: 'quasarcomment', type, mode })),
+    assert.deepEqual(sources(keywordHits(await search({ query: 'quasarcomment', type, mode }))),
       [{ id: 'src-comment', type: 'activity', sourceKind: 'comment', sourceId: 'src-comment', issueId: 'i5', url }], `${type} ${mode}`);
-    assert.deepEqual(sources(await search({ query: 'quasarreply', type, mode })),
+    assert.deepEqual(sources(keywordHits(await search({ query: 'quasarreply', type, mode }))),
       [{ id: 'src-reply', type: 'activity', sourceKind: 'reply', sourceId: 'src-reply', issueId: 'i5', url }], `${type} ${mode}`);
   }
   // The source's own time is its date, and the parent filter applies to the parent.
   assert.deepEqual(sources(await search({ query: 'quasarreply', after: '2026-03-02T00:00:00Z' })), []);
   assert.deepEqual(sources(await search({ query: 'quasarreply', projectId: 'p1' })), []);
-  assert.equal((await search({ query: 'quasarreply', projectId: 'p2' })).results.length, 1);
+  assert.equal(keywordHits(await search({ query: 'quasarreply', projectId: 'p2' })).results.length, 1);
 });
 
 test('Given a run note mirrored in activity, when both match, then return one canonical result (2)', async () => {
@@ -126,13 +134,13 @@ test('Given ordinary readable activity, when matching its text, then return its 
 test('Given an edited or deleted reply, when searching old text, then no stale event copy matches (4)', async () => {
   for (const mode of ['keyword', 'exact', 'hybrid']) {
     // Before the edit the reply itself matches, and only the reply.
-    assert.deepEqual(Array.from((await search({ query: 'stalereplyword', mode })).results, r => r.id), ['src-edited'], mode);
+    assert.deepEqual(Array.from(keywordHits(await search({ query: 'stalereplyword', mode })).results, r => r.id), ['src-edited'], mode);
   }
   await prisma.issueComment.update({ where: { id: 'src-edited' }, data: { content: 'freshreplyword' } });
   await prisma.issueComment.delete({ where: { id: 'src-deleted' } });
   for (const mode of ['keyword', 'exact', 'hybrid']) {
-    assert.deepEqual(sources(await search({ query: 'stalereplyword', mode })), [], mode);
-    assert.deepEqual(sources(await search({ query: 'vanishedreplyword', mode })), [], mode);
+    assert.deepEqual(sources(keywordHits(await search({ query: 'stalereplyword', mode }))), [], mode);
+    assert.deepEqual(sources(keywordHits(await search({ query: 'vanishedreplyword', mode }))), [], mode);
     assert.deepEqual(Array.from((await search({ query: 'freshreplyword', mode })).results, r => [r.id, r.sourceKind]), [['src-edited', 'reply']], mode);
   }
 });

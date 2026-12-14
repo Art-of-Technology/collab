@@ -113,7 +113,7 @@ function services(raw) {
       } },
       './embedding': { createEmbeddingService: () => ({ dimensions: 2 }) },
       './qdrant-sync': {}, './agent-search-query': query,
-    }, { process: { env: timeout ? { QDRANT_URL: 'mock', EMBEDDING_API_URL: 'mock' } : {} } });
+    }, { process: { env: timeout ? { QDRANT_URL: 'mock', EMBEDDING_API_URL: 'mock' } : {} }, setTimeout, clearTimeout });
     return load('src/lib/agent-search.ts', {
       ...deps, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'),
       '@/lib/html-sanitizer': load('src/lib/html-sanitizer.ts'),
@@ -179,7 +179,7 @@ async function checkedSearch(search, request, provider) {
     const fallback = page.metadata.fallback;
     assert.equal(fallback?.from, 'hybrid');
     assert.equal(fallback.to, 'keyword');
-    assert.equal(fallback.reason, provider === 'timeout' ? 'provider_unavailable' : 'not_configured');
+    assert.equal(fallback.reason, provider === 'timeout' ? 'provider_timeout' : 'not_configured');
   } else {
     assert.equal(page.mode, request.mode);
   }

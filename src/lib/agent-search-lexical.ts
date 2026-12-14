@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
-import type { RankedDocument, SearchDocument, SearchQuery, SearchType } from './agent-search-query';
+import type { RankedDocument, SearchDocument, SearchMethod, SearchQuery, SearchType } from './agent-search-query';
 import type { SearchScope } from './agent-search-scope';
 import { COPIED_NOTE, EXIT_NOTE_EVENT, LEXICAL_ONLY_ACTIONS, LEXICAL_SOURCES, MIRRORED_ACTIONS, type LexicalSource } from './agent-search-sources';
 
@@ -150,12 +150,25 @@ function keywordCandidates(tokens: Prisma.Sql, text: string) {
   return sql`${positive} = 'T' OR (${tokens}) @@ replace(${positive}, ' <-> ', ' & ')::tsquery`;
 }
 
+// A commit hash or a path typed whole. Issue keys and record IDs have their own columns.
+function identifierPattern(text: string) {
+  if (/\s/.test(text) || text.length > 256) return null;
+  const hash = /^[0-9a-f]{7,64}$/i.test(text) && /[0-9]/.test(text) && /[a-f]/i.test(text);
+  const path = /^[\w.~@+-]*\/[\w./~@+-]*[\w~@+-]$/.test(text) || /^[\w~@+-][\w.~@+-]*\.[a-z][a-z0-9]{0,9}$/i.test(text);
+  if (!hash && !path) return null;
+  // Whole: no identifier character on either side. A sentence's full stop may follow.
+  return '(^|[^[:alnum:]_./-])' + text.replace(/\W/g, '\\$&') + '($|[^[:alnum:]_./-]|\\.($|[^[:alnum:]_]))';
+}
+
 function candidates(scope: SearchScope, kind: LexicalSource, query: SearchQuery) {
   const s = source(scope, kind);
   const text = query.query;
   const identifier = sql`lower(d.id) = lower(${text}) ${kind === 'issue' ? sql`OR lower(d."issueKey") = lower(${text})` : Prisma.empty}`;
+  // Read only on rows already found: a hash or path inside a source's text is complete when nothing extends it.
+  const whole = identifierPattern(text);
+  const complete = whole ? sql`OR concat_ws(' ', ${s.title}, ${s.body}) ~* ${whole}` : Prisma.empty;
   const fields = sql`d.id, ${s.type}::text AS type, ${s.sourceKind} AS "sourceKind",
-    (${identifier}) IS TRUE AS "exactIdentifier", ${s.title} AS title, ${s.body} AS body`;
+    ((${identifier}) IS TRUE ${complete}) AS "exactIdentifier", ${s.title} AS title, ${s.body} AS body`;
   const from = sql`FROM ${s.table} d ${s.joins} WHERE ${s.eligible} AND ${s.where}`;
   if (query.mode === 'exact' && text.includes('\n')) return sql`SELECT ${fields} ${from}`;
 
@@ -233,7 +246,8 @@ function fuzzyScore(text: string) {
       greatest(${overlap(sql`ft`)}, ${overlap(sql`fb`)}) AS score FROM normalized CROSS JOIN grams)`;
 }
 
-export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = query.offset, take = query.limit + 1) {
+/** One ranking of the scope. `take` null returns every match unordered, for fusion. */
+export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = query.offset, take: number | null = query.limit + 1) {
   const text = query.query;
   const documents = union(scope.types.flatMap(type => LEXICAL_SOURCES[type]).map(kind => candidates(scope, kind, query)));
   // PostgreSQL 17 can stop at 255 positions for one lexeme even below the
@@ -268,17 +282,65 @@ export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = qu
         ranked AS MATERIALIZED (SELECT id, type, "sourceKind", "exactIdentifier", CASE
           WHEN tokens IS NULL ${saturated} THEN ${longScore()}::float
           WHEN tokens @@ terms THEN ts_rank_cd(tokens, terms)::float END AS score FROM parsed)`;
-  return sql`WITH documents AS MATERIALIZED (${documents}), ${ranking}
+  const matches = sql`WITH documents AS MATERIALIZED (${documents}), ${ranking}
     SELECT id, type, "sourceKind", coalesce(score, 0) AS score, "exactIdentifier" FROM ranked
-    ${query.mode === 'fuzzy' ? sql`WHERE "exactIdentifier" OR score >= 0.5` : sql`WHERE "exactIdentifier" OR score IS NOT NULL`}
-    ORDER BY "exactIdentifier" DESC, score DESC, type, "sourceKind", id LIMIT ${take} OFFSET ${offset}`;
+    ${query.mode === 'fuzzy' ? sql`WHERE "exactIdentifier" OR score >= 0.5` : sql`WHERE "exactIdentifier" OR score IS NOT NULL`}`;
+  return take === null ? matches : sql`${matches} ORDER BY ${RANK_ORDER} LIMIT ${take} OFFSET ${offset}`;
 }
 
-export async function searchLexical(query: SearchQuery, scope: SearchScope, offset?: number, take?: number): Promise<RankedDocument[]> {
+const RANK_ORDER = sql`"exactIdentifier" DESC, score DESC, type, "sourceKind", id`;
+
+/**
+ * Hybrid's lexical half: the keyword and typo rankings fused by reciprocal rank, 1 / (60 + one-based rank) from each
+ * list that holds a document, so a misspelling still finds its work. Fused here, over every match, so any offset pages
+ * one stable order. Complete identifiers lead; ties keep type and source identity.
+ */
+export function hybridLexicalQuery(query: SearchQuery, scope: SearchScope, offset = query.offset, take = query.limit + 1) {
+  const list = (method: 'keyword' | 'fuzzy') => sql`SELECT id, type, "sourceKind", "exactIdentifier", ${method}::text AS method,
+    row_number() OVER (ORDER BY ${RANK_ORDER}) AS rank FROM (${lexicalQuery({ ...query, mode: method }, scope, 0, null)}) ${Prisma.raw(method)}_matches`;
+  return sql`WITH lists AS (${list('keyword')} UNION ALL ${list('fuzzy')})
+    SELECT id, type, "sourceKind", bool_or("exactIdentifier") AS "exactIdentifier", sum(1.0 / (60 + rank))::float AS score,
+      array_agg(method ORDER BY method = 'fuzzy') AS methods
+    FROM lists GROUP BY id, type, "sourceKind" ORDER BY ${RANK_ORDER} LIMIT ${take} OFFSET ${offset}`;
+}
+
+/**
+ * Typo ranking reads trigrams across whole sources and can take seconds on a large workspace. Hybrid gives the fused
+ * ranking this long and meanwhile ranks keywords alone, so a page stays inside the one-second target.
+ */
+export const TYPO_BUDGET_MS = 500;
+/** `typoRecovery` is set for hybrid: whether typo ranking contributed, or ran out of time and left keyword results. */
+export type LexicalRanking = RankedDocument[] & { typoRecovery?: 'complete' | 'time_limit' };
+
+const statementTimeout = (error: unknown) => {
+  const failure = error as { code?: unknown; meta?: { code?: unknown }; message?: unknown } | null;
+  return failure?.meta?.code === '57014' || failure?.code === '57014' || /statement timeout/.test(String(failure?.message));
+};
+
+async function rank(sql: Prisma.Sql, timeoutMs?: number) {
   // Otherwise compiling even unused overflow branches dominates selective searches.
-  const [, rows] = await prisma.$transaction([
+  const results = await prisma.$transaction([
     prisma.$executeRaw`SET LOCAL jit = off`,
-    prisma.$queryRaw<Array<Omit<RankedDocument, 'matchType'>>>(lexicalQuery(query, scope, offset, take)),
+    ...(timeoutMs ? [prisma.$executeRawUnsafe(`SET LOCAL statement_timeout = ${Math.trunc(timeoutMs)}`)] : []),
+    prisma.$queryRaw<Array<Omit<RankedDocument, 'matchType'>>>(sql),
   ]);
-  return rows.map(row => ({ ...row, matchType: query.mode === 'exact' || row.exactIdentifier ? 'exact' : query.mode === 'fuzzy' ? 'fuzzy' : 'keyword' }));
+  return results.at(-1) as Array<Omit<RankedDocument, 'matchType'>>;
+}
+
+/** The lexical ranking for the query's mode. Hybrid fuses keyword and typo rankings; semantic mode reads keyword. */
+export async function searchLexical(query: SearchQuery, scope: SearchScope, offset?: number, take?: number): Promise<LexicalRanking> {
+  const single: SearchMethod = query.mode === 'exact' || query.mode === 'fuzzy' ? query.mode : 'keyword';
+  const label = (rows: Array<Omit<RankedDocument, 'matchType'>>): RankedDocument[] => rows.map(row => {
+    const methods = row.methods ?? [single];
+    return { ...row, methods, matchType: row.exactIdentifier || single === 'exact' ? 'exact' : methods.includes('keyword') ? 'keyword' : 'fuzzy' };
+  });
+  if (query.mode !== 'hybrid') return label(await rank(lexicalQuery(query, scope, offset, take)));
+  const [keyword, fused] = await Promise.all([
+    rank(lexicalQuery({ ...query, mode: 'keyword' }, scope, offset, take)),
+    rank(hybridLexicalQuery(query, scope, offset, take), TYPO_BUDGET_MS).catch(error => {
+      if (statementTimeout(error)) return null;
+      throw error;
+    }),
+  ]);
+  return Object.assign(label(fused ?? keyword), { typoRecovery: fused ? 'complete' as const : 'time_limit' as const });
 }
