@@ -209,11 +209,15 @@ async function writeSeatRow(tx: Prisma.TransactionClient, input: SeatInput, role
       where: { workspaceId: existing.workspaceId, trialSeatId: existing.id, removedAt: null },
       data: { removedAt }, select: { id: true, name: true, kind: true },
     });
-    for (const runner of ended) {
-      const revoked = await tx.appToken.updateManyAndReturn({ where: { runnerId: runner.id, isRevoked: false },
-        data: { isRevoked: true, revokedAt: removedAt }, select: { id: true } });
-      await tx.appAuditLog.create({ data: { workspaceId: existing.workspaceId, actorId: input.actorId, action: 'agent_runner.removed',
-        details: { runnerId: runner.id, name: runner.name, kind: runner.kind, reason: 'replaced', revokedTokens: revoked.map(token => token.id) } } });
+    if (ended.length) {
+      const tokens = new Map(ended.map(runner => [runner.id, [] as string[]]));
+      const revoked = await tx.appToken.updateManyAndReturn({ where: { runnerId: { in: [...tokens.keys()] }, isRevoked: false },
+        data: { isRevoked: true, revokedAt: removedAt }, select: { id: true, runnerId: true } });
+      for (const token of revoked) tokens.get(token.runnerId!)!.push(token.id);
+      await tx.appAuditLog.createMany({ data: ended.map(runner => ({
+        workspaceId: existing.workspaceId, actorId: input.actorId, action: 'agent_runner.removed',
+        details: { runnerId: runner.id, name: runner.name, kind: runner.kind, reason: 'replaced', revokedTokens: tokens.get(runner.id)! },
+      })) });
     }
   }
   const isDefault = same ? existing.isDefault : !!input.isDefault || !others.some(seat => seat.isDefault);
@@ -325,10 +329,13 @@ type RoomSource = RunnerIdentity & RunnerStatus & Figure & {
 };
 
 const trialSeats = (seatIds: string[]) => Prisma.sql`
-  SELECT t.id, t.checkout, lifetime.start, (lifetime.start IS NULL OR t.admitted >= lifetime.start) AS active
+  SELECT t.id, t.checkout, lifetime.start, GREATEST(t.checkout, t.held) >= COALESCE(lifetime.start, t."createdAt") AS active
   FROM (
-    SELECT s.id, s."workspaceId", MAX(r."trialUsedAt") AS checkout, MAX(r."admittedAt") AS admitted
+    SELECT s.id, s."workspaceId", s."createdAt", MAX(r."trialUsedAt") AS checkout, MAX(a."createdAt") AS held
     FROM "AgentSeat" s JOIN "AgentRunner" r ON r."workspaceId" = s."workspaceId" AND r."trialSeatId" = s.id
+    LEFT JOIN "AppToken" a ON r."trialUsedAt" IS NULL AND a."runnerId" = r.id
+      AND a."workspaceId" = s."workspaceId" AND a."userId" = s."userId" AND a."tokenExpiresAt" > a."createdAt"
+      AND (NOT a."isRevoked" OR a."revokedAt" > a."createdAt") AND (r."removedAt" IS NULL OR r."removedAt" > a."createdAt")
     WHERE s.id = ANY(${seatIds}) GROUP BY s.id
   ) t
   LEFT JOIN LATERAL (
@@ -432,8 +439,14 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
       ORDER BY a."createdAt" DESC, a.id DESC LIMIT 1
     ) audit ON TRUE
     WHERE s."workspaceId" = ${workspaceId} AND s.id = ANY(${seatIds})`;
-  const history = new Map(rows.map(row => [row.id, { ...row, available: false, changes: [] as Observation[] }]));
   const trials = rows.filter(row => row.trial);
+  for (const row of trials) {
+    if (row.checkout && row.checkout >= (row.startedAt ?? row.createdAt) && (!row.at || row.checkout > row.at)) {
+      row.action = NO_ROOM;
+      row.at = row.checkout;
+    }
+  }
+  const history = new Map(rows.map(row => [row.id, { ...row, available: false, before: undefined as boolean | undefined, changes: [] as Observation[] }]));
   if (!trials.length) return history;
   const sources = readings ?? await runnerRooms(db, trials.map(row => row.id), now);
   type Holding = RunnerIdentity & RunnerStatus & Figure & {
@@ -454,19 +467,21 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
             AND a."createdAt" >= LOWER(span) AND a."createdAt" < UPPER(span) AND a."createdAt" <= ${now}
           ORDER BY a."createdAt" DESC, a.id DESC LIMIT 1
         ) last
-        WHERE r.kind = 'company' AND (life.since IS NULL OR UPPER(span) > life.since)
+        WHERE UPPER(span) > life.since
         ORDER BY LOWER(span) DESC
       )) AS observations,
       ARRAY_TO_JSON(ARRAY(SELECT ARRAY[EXTRACT(EPOCH FROM LOWER(span)) * 1000, EXTRACT(EPOCH FROM UPPER(span)) * 1000]
-        FROM UNNEST(holding.usable) span)) AS usable,
+        FROM UNNEST(holding.usable) span WHERE UPPER(span) > life.since)) AS usable,
       ARRAY_TO_JSON(ARRAY(SELECT ARRAY[EXTRACT(EPOCH FROM LOWER(span)) * 1000, EXTRACT(EPOCH FROM UPPER(span)) * 1000]
-        FROM UNNEST(holding.unrevoked) span)) AS unrevoked
-    FROM (VALUES ${Prisma.join(trials.map(row => Prisma.sql`(${row.id}::text, ${row.startedAt ?? row.createdAt}::timestamp,
-      ${row.at}::timestamp)`))}) life(id, start, since)
+        FROM UNNEST(holding.unrevoked) span WHERE UPPER_INF(span) OR UPPER(span) > life.since)) AS unrevoked
+    FROM (VALUES ${Prisma.join(trials.map(row => {
+      const start = row.startedAt ?? row.createdAt;
+      return Prisma.sql`(${row.id}::text, ${start}::timestamp, ${row.at && row.at > start ? row.at : start}::timestamp)`;
+    }))}) life(id, start, since)
     JOIN "AgentSeat" s ON s.id = life.id
     JOIN "AgentRunner" r ON r."workspaceId" = s."workspaceId" AND (r.kind = 'company' OR r."ownerId" = s."ownerId")
       AND (r."trialSeatId" IS NULL OR (r."trialSeatId" = s.id AND r."trialUsedAt" IS NULL))
-      AND (r."removedAt" IS NULL OR r."removedAt" >= life.start)
+      AND (r."removedAt" IS NULL OR r."removedAt" > life.since)
     LEFT JOIN "AgentSeatRoom" f ON f."runnerId" = r.id AND f."seatId" = s.id
     CROSS JOIN LATERAL (
       SELECT MAX(t."createdAt") AS "lastToken",
@@ -475,7 +490,7 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
       FROM "AppToken" t WHERE t."runnerId" = r.id AND t."userId" = s."userId" AND t."workspaceId" = s."workspaceId" AND t."createdAt" >= life.start
         AND t."tokenExpiresAt" > t."createdAt" AND (NOT t."isRevoked" OR t."revokedAt" >= t."createdAt")
     ) holding
-    WHERE r.kind = 'person' OR holding.usable IS NOT NULL`;
+    WHERE r.kind = 'person' OR UPPER(holding.usable) > life.since`;
   const bySeat = new Map(trials.map(row => [row.id, [] as Holding[]]));
   for (const holder of holdings) bySeat.get(holder.seatId)!.push(holder);
   const checkpoints = new Map<string, [number, number][]>();
@@ -493,10 +508,6 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
   for (const row of trials) {
     const latest = history.get(row.id)!;
     const start = row.startedAt ?? row.createdAt;
-    if (row.checkout && row.checkout >= start && (!row.at || row.checkout > row.at)) {
-      latest.action = NO_ROOM;
-      latest.at = row.checkout;
-    }
     const current = sources.get(row.id)!;
     latest.available = bestRoom(current, now).room.kind !== 'no_room';
     const peers = bySeat.get(row.id)!;
@@ -509,15 +520,20 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
         peer.roomAt = source.roomAt;
       }
       const holding = peer.usable.find(([from, until]) => from <= now.getTime() && now.getTime() < until);
-      if (!readings && peer.kind === 'company' && holding && source && eligibleHolder(source) && online(peer, now)) {
+      if (!readings && holding && source && eligibleHolder(source) && online(peer, now)) {
         const previous = peer.observations.find(o => o.at >= holding[0]);
+        const seen = peer.lastSeenAt.getTime();
+        if (previous?.room === 0 && previous.seen + IDLE_MS < seen) {
+          const prior = current.map(row => row === source ? { ...row, lastSeenAt: new Date(previous.seen) } : row);
+          latest.before = bestRoom(prior, new Date(seen - 1)).room.kind === 'no_room';
+        }
         const working = !peer.state || peer.state === 'working';
         const room = working && peer.roomAt && peer.roomAt.getTime() > now.getTime() - ROOM_FRESH_MS ? peer.room : null;
         // The runner's next contact may be for a different seat. Keep the last eligible
         // heartbeat here, even if it reports the same figure or no figure at all.
         if (!previous || previous.working !== working || hasRoom(previous.room) !== hasRoom(room)
-          || (working && previous.seen !== peer.lastSeenAt.getTime())) {
-          latest.changes.push({ runnerId: peer.id, working, seen: peer.lastSeenAt.getTime(), room, roomAt: peer.roomAt?.getTime() ?? null });
+          || (working && previous.seen !== seen)) {
+          latest.changes.push({ runnerId: peer.id, working, seen, room, roomAt: peer.roomAt?.getTime() ?? null });
         }
       }
       if (peer.lastSeenAt) offline(peer.lastSeenAt.getTime());
@@ -620,7 +636,8 @@ export async function markNoRoom(tx: Prisma.TransactionClient, workspaceId: stri
   const rows = seats.flatMap(seat => {
     const latest = history.get(seat.id), spell = latest?.action === NO_ROOM;
     if (latest?.trial && !seat.after && !latest.available) return [];
-    const action = seat.after && !latest?.available ? (!spell || !seat.before) && NO_ROOM : spell && ROOM_BACK;
+    const before = latest?.before ?? seat.before;
+    const action = seat.after && !latest?.available ? (!spell || !before) && NO_ROOM : spell && ROOM_BACK;
     // Stamped with the report's own time, which the caller takes once it holds the runner's row, and always after the
     // seat's last row: the rows are read back in the order of their times, so a report handled later is later, whatever a clock said.
     return action ? [{ workspaceId, actorId: seat.userId, action, details: { seatId: seat.id }, createdAt: new Date(Math.max(now.getTime(), (latest?.at?.getTime() ?? 0) + 1)) }] : [];
