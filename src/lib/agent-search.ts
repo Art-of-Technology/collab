@@ -1,8 +1,8 @@
 import type { AppAuthContext } from '@/lib/apps/auth-middleware';
 import { prisma } from '@/lib/prisma';
-import { resolveSearchScope, searchCallerFromAppContext, type SearchScope } from './agent-search-scope';
+import { resolveSearchScope, searchCallerFromAppContext, type SearchCaller, type SearchScope } from './agent-search-scope';
 import { stripHtmlToPlainText } from '@/lib/html-sanitizer';
-import { documentKey, fuseSearchResults, responseBytes, SearchError, type RankedDocument, type SearchQuery, type SearchType } from './agent-search-query';
+import { documentKey, fuseSearchResults, rankedMethods, responseBytes, SearchError, type RankedDocument, type SearchMethod, type SearchQuery, type SearchType } from './agent-search-query';
 import { searchLexical, vectorScope } from './agent-search-lexical';
 import { searchVectors, vectorLimit } from './agent-search-vectors';
 import { hydrateWorkSources, issueUrl, searchSource, withoutCopiedNote } from './agent-search-sources';
@@ -11,13 +11,12 @@ import type { SearchSourceKind } from './agent-search-scope';
 export type SearchResult = {
   id: string; type: SearchType; sourceKind: SearchSourceKind; sourceId: string; title: string; excerpt: string; url: string; projectId: string | null;
   updatedAt: string; issueKey?: string | null; status?: string | null; assignee?: { id: string; name: string | null } | null;
-  issueId?: string; matchType: string; score: number;
+  issueId?: string; matchType: string; methods: SearchMethod[]; score: number;
 };
 
-async function hydrate(context: AppAuthContext, scope: SearchScope, selected: RankedDocument[]) {
+async function hydrate(path: string, scope: SearchScope, selected: RankedDocument[]) {
   // Comments, replies and exit notes are activity too, read from their own tables.
   const ids = (type: SearchType) => selected.filter(d => d.type === type && (d.sourceKind ?? type) === type).map(d => d.id);
-  const path = `/${encodeURIComponent(context.workspace.slug || context.workspace.id)}`;
   const excerpt = (text: string | null) => stripHtmlToPlainText(text || '').slice(0, 1200);
   const [issues, notes, activities, sources] = await Promise.all([
     ids('issue').length ? prisma.issue.findMany({ where: { AND: [scope.where.issue!], id: { in: ids('issue') } },
@@ -33,7 +32,7 @@ async function hydrate(context: AppAuthContext, scope: SearchScope, selected: Ra
   const parents = activities.length ? await prisma.issue.findMany({ where: { AND: [scope.where.parent!],
     id: { in: activities.map(a => a.itemId) } }, select: { id: true, issueKey: true, projectId: true } }) : [];
   const parentIssues = new Map(parents.map(i => [i.id, i]));
-  const results: Array<Omit<SearchResult, 'matchType' | 'score'>> = [
+  const results: Array<Omit<SearchResult, 'matchType' | 'methods' | 'score'>> = [
     ...issues.map(i => ({ id: i.id, type: 'issue' as const, sourceKind: 'issue' as const, sourceId: i.id, title: i.title, excerpt: excerpt(i.description), issueKey: i.issueKey,
       status: i.projectStatus?.name ?? (i.statusValue || i.status), assignee: i.assignee, projectId: i.projectId,
       updatedAt: i.updatedAt.toISOString(), url: issueUrl(path, i) })),
@@ -48,29 +47,45 @@ async function hydrate(context: AppAuthContext, scope: SearchScope, selected: Ra
   return new Map(results.map(r => [documentKey(r), r]));
 }
 
+/** Search for an app token: its user, workspace and scopes. */
 export async function searchProjectContent(context: AppAuthContext, query: SearchQuery) {
+  return searchWork(searchCallerFromAppContext(context), query, context.workspace.slug);
+}
+
+/**
+ * The one search service, for a verified session or a token caller. Links use the workspace slug when given; the
+ * workspace searched is always the caller's.
+ */
+export async function searchWork(caller: SearchCaller, query: SearchQuery, workspaceSlug?: string | null) {
   const started = Date.now();
-  const page = await searchPage(context, query, started) ?? await searchPage(context, query, started);
+  const path = `/${encodeURIComponent(workspaceSlug || caller.workspaceId)}`;
+  const page = await searchPage(caller, path, query, started) ?? await searchPage(caller, path, query, started);
   if (!page) throw new SearchError('scope_changed', 'Search access changed. Retry the search.', 503);
   return page;
 }
 
-async function searchPage(context: AppAuthContext, query: SearchQuery, started: number) {
-  const scope = await resolveSearchScope(prisma, searchCallerFromAppContext(context), query);
+async function searchPage(caller: SearchCaller, path: string, query: SearchQuery, started: number) {
+  const scope = await resolveSearchScope(prisma, caller, query);
   const useVectors = query.mode === 'hybrid' || query.mode === 'semantic';
   const limit = useVectors ? vectorLimit() : 0;
   // Without a provider only the displayed count is needed. Take it after hydration.
   const audit = limit ? await vectorScope(scope, limit) : null;
+  // With a provider, rank lexically while it answers: the first `limit` places hold both a fused page and a fallback page.
+  const early = limit && query.offset + query.limit + 1 <= limit ? searchLexical(query, scope, 0, limit) : null;
+  early?.catch(() => undefined);
   const semantic = useVectors ? await searchVectors(query.query, audit?.documents ?? [], audit?.total ?? 0) : null;
   if (query.mode === 'semantic' && semantic?.coverage.status === 'unavailable') throw new SearchError('semantic_unavailable', `Semantic search unavailable: ${semantic.coverage.reason}. Use keyword or hybrid mode.`, 503);
   const fallback = useVectors && semantic?.coverage.status === 'unavailable';
-  // Fusion needs the full lexical ranking only for a verified, bounded scope.
+  // Fusion needs the full lexical ranking only for a verified, bounded scope. Hybrid's lexical half is
+  // already fused from keyword and typo rankings; semantic mode keeps only complete identifiers from it.
   const fuse = !!semantic?.results.length;
-  const lexical = await searchLexical(query, scope, fuse ? 0 : query.offset, fuse ? limit : query.limit + 1);
-  const ranked = fuse && semantic ? fuseSearchResults(query.mode === 'semantic' ? lexical.filter(r => r.exactIdentifier) : lexical, semantic.results) : lexical;
+  const lexical = early ? (await early).slice(fuse ? 0 : query.offset, fuse ? limit : query.offset + query.limit + 1)
+    : await searchLexical(query, scope, fuse ? 0 : query.offset, fuse ? limit : query.limit + 1);
+  const ranked = fuse && semantic ? (query.mode === 'semantic' ? fuseSearchResults(lexical.filter(r => r.exactIdentifier), semantic.results)
+    : fuseSearchResults(lexical, semantic.results, true)) : lexical;
   const start = fuse ? query.offset : 0;
   const selected = ranked.slice(start, start + query.limit);
-  const hydrated = await hydrate(context, scope, selected);
+  const hydrated = await hydrate(path, scope, selected);
   const lookahead = ranked.slice(start + query.limit, start + query.limit + 1);
   if (semantic && !audit?.documents.length) semantic.coverage.total = (await vectorScope(scope, 0)).total;
   const allowed = await scope.recheck([...selected, ...lookahead, ...(audit?.documents ?? [])].map(searchSource));
@@ -78,8 +93,9 @@ async function searchPage(context: AppAuthContext, query: SearchQuery, started: 
   const positions = new Map(selected.map((d, i) => [documentKey(d), query.offset + i + 1]));
   const results = selected.flatMap(r => {
     const current = hydrated.get(documentKey(r));
-    if (!allowed.has(documentKey(r)) || !current || (['semantic', 'hybrid'].includes(r.matchType) && current.updatedAt !== indexedDates.get(documentKey(r)))) return [];
-    return [{ ...current, title: current.title.slice(0, 300), matchType: r.matchType, score: r.score }];
+    const methods = rankedMethods(r);
+    if (!allowed.has(documentKey(r)) || !current || (methods.includes('semantic') && current.updatedAt !== indexedDates.get(documentKey(r)))) return [];
+    return [{ ...current, title: current.title.slice(0, 300), matchType: r.matchType, methods, score: r.score }];
   });
   if (audit?.documents.some(d => !allowed.has(documentKey(d)))) {
     // A stale ranking or its coverage counters could describe a revoked source.

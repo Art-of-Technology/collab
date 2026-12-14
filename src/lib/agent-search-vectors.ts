@@ -26,6 +26,16 @@ export function cosineSimilarity(a: number[], b: number[]) {
   return dot / Math.sqrt(aa * bb);
 }
 
+/**
+ * Every provider wait of one search, together, stays inside the one-second page target (docs/agent-search.md
+ * § Frozen local protocol), leaving the rest for lexical ranking. Coverage checks stop early enough for the query embedding.
+ */
+export const PROVIDER_BUDGET_MS = 600;
+const EMBEDDING_RESERVE_MS = 200;
+
+class ProviderTimeout extends Error { name = 'TimeoutError'; }
+const timedOut = (error: unknown) => /Timeout|Abort/.test(String((error as { name?: unknown } | null)?.name));
+
 // Four retrieval batches bound memory even at the maximum embedding dimension.
 export function vectorLimit() {
   return process.env.QDRANT_URL && process.env.EMBEDDING_API_URL ? 4 * 256 : 0;
@@ -42,19 +52,36 @@ export async function searchVectors(query: string, documents: SearchDocument[], 
   const embedding = createEmbeddingService();
   if (!embedding || !Number.isSafeInteger(embedding.dimensions) || embedding.dimensions < 1 || embedding.dimensions > 4096) return unavailable('invalid_embedding_configuration');
   const collection = process.env.QDRANT_COLLECTION || 'collab_context';
-  const client = new QdrantClient({ url: process.env.QDRANT_URL, apiKey: process.env.QDRANT_API_KEY, timeout: 2000, checkCompatibility: false });
+  const deadline = Date.now() + PROVIDER_BUDGET_MS;
+  const client = new QdrantClient({ url: process.env.QDRANT_URL, apiKey: process.env.QDRANT_API_KEY, timeout: PROVIDER_BUDGET_MS, checkCompatibility: false });
+  // Coverage stops while the reserve remains, so the query embedding always has its share.
+  const coverageDeadline = deadline - EMBEDDING_RESERVE_MS;
+  // A provider that never answers is abandoned at the cutoff; its request is aborted by its own timeout.
+  function within<T>(work: Promise<T>, until: number): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new ProviderTimeout()), Math.max(0, until - Date.now())); });
+    work.catch(() => undefined);
+    return Promise.race([work, limit]).finally(() => clearTimeout(timer));
+  }
   const ready: Array<{ document: SearchDocument; vector: number[] }> = [];
-  const deadline = Date.now() + 6000;
   try {
     // Search never calls ensureCollection: a read must not create or migrate an index.
-    const info = await client.getCollection(collection);
+    const info = await within(client.getCollection(collection), coverageDeadline);
     const vectors = info.config.params.vectors;
     if (!vectors || !('size' in vectors) || vectors.size !== embedding.dimensions || vectors.distance !== 'Cosine') return unavailable('index_configuration_mismatch');
     for (let offset = 0; offset < documents.length; offset += 256) {
-      if (Date.now() >= deadline) { coverage.reason = 'coverage_check_time_limit'; break; }
+      if (Date.now() >= coverageDeadline) { coverage.reason = 'coverage_check_time_limit'; break; }
       const batch = documents.slice(offset, offset + 256);
-      const points = await client.retrieve(collection, { ids: batch.map(d => cuidToUuid(d.id)),
-        with_vector: true, with_payload: ['source_id', 'type', 'updatedAt', 'createdAt', 'embeddingModel'] });
+      let points;
+      try {
+        points = await within(client.retrieve(collection, { ids: batch.map(d => cuidToUuid(d.id)),
+          with_vector: true, with_payload: ['source_id', 'type', 'updatedAt', 'createdAt', 'embeddingModel'] }), coverageDeadline);
+      } catch (error) {
+        // Batches already verified stay usable: a partial search that says so.
+        if (!(error instanceof ProviderTimeout) || !ready.length) throw error;
+        coverage.reason = 'coverage_check_time_limit';
+        break;
+      }
       coverage.ready ??= 0;
       coverage.missing ??= 0;
       coverage.stale ??= 0;
@@ -76,7 +103,7 @@ export async function searchVectors(query: string, documents: SearchDocument[], 
       }
     }
     if (!ready.length) return unavailable(coverage.reason || 'no_verified_embeddings');
-    const vector = await embedding.embed(query, AbortSignal.timeout(2000));
+    const vector = await within(embedding.embed(query, AbortSignal.timeout(Math.max(1, deadline - Date.now()))), deadline);
     if (!validVector(vector, embedding.dimensions)) return unavailable('invalid_query_embedding');
     coverage.status = coverage.ready === coverage.total ? 'ready' : 'partial';
     coverage.reason ||= coverage.status === 'partial' ? 'incomplete_or_stale_index' : null;
@@ -84,7 +111,7 @@ export async function searchVectors(query: string, documents: SearchDocument[], 
       score: cosineSimilarity(vector, stored), exactIdentifier: false, matchType: 'semantic' }));
     results.sort((a, b) => b.score - a.score || documentKey(a).localeCompare(documentKey(b)));
     return { results, coverage };
-  } catch {
-    return unavailable('provider_unavailable');
+  } catch (error) {
+    return unavailable(timedOut(error) ? 'provider_timeout' : 'provider_unavailable');
   }
 }

@@ -1,0 +1,194 @@
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { resolve } = require('node:path');
+const { Prisma } = require('@prisma/client');
+const { seed, services, queryCases, expectedIds, p95Ms, controlAfter, related } = require('./workspace-fixture.cjs');
+const { load } = require('../security/helpers.cjs');
+
+// CLB-1565: complete identifiers lead, hybrid fuses keyword and typo rankings with each contributor named once,
+// and a missing, slow or failing provider leaves labelled keyword results.
+const context = { user: { id: 'reader' }, workspace: { id: 'w', slug: 'w' }, token: { scopes: ['issues:read', 'context:read'] } };
+
+// The search service with a configured provider whose collection call behaves as `getCollection` says.
+function withProvider(raw, getCollection) {
+  const prisma = raw.$extends(load('src/lib/issue-visibility.ts').issueVisibilityExtension(Prisma.dmmf.datamodel.models));
+  const deps = { '@/lib/prisma': { prisma }, zod: require('zod') };
+  const query = load('src/lib/agent-search-query.ts', deps, { Buffer });
+  const vectors = load('src/lib/agent-search-vectors.ts', {
+    '@qdrant/js-client-rest': { QdrantClient: class { getCollection() { return getCollection(); } } },
+    './embedding': { createEmbeddingService: () => ({ dimensions: 2, model: 'fixture-model' }) },
+    './qdrant-sync': { cuidToUuid: id => id }, './agent-search-query': query,
+  }, { process: { env: { QDRANT_URL: 'mock', EMBEDDING_API_URL: 'mock' } }, setTimeout, clearTimeout });
+  const service = load('src/lib/agent-search.ts', {
+    ...deps, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'), '@/lib/html-sanitizer': load('src/lib/html-sanitizer.ts'),
+    './agent-search-query': query, './agent-search-lexical': load('src/lib/agent-search-lexical.ts', deps), './agent-search-vectors': vectors,
+  }, { Buffer });
+  return { service, query, search: request => service.searchProjectContent(context, query.searchQuerySchema.parse(request)) };
+}
+
+const ids = page => Array.from(page.results, row => row.id);
+let db, search, provider;
+before(async () => {
+  db = await seed();
+  // The search indexes production has, so the plans under test are the ones it runs.
+  db.psql(readFileSync(resolve('prisma/migrations/20261214000100_workspace_search/migration.sql'), 'utf8'));
+  search = services(db.prisma).search;
+  provider = getCollection => withProvider(db.prisma, getCollection);
+});
+after(async () => { await db?.stop(); });
+
+test('Given STECH-907, a fixture commit hash or a path, when searching each, then its exact record ranks first', async () => {
+  for (const name of ['key', 'hash', 'path']) {
+    for (const mode of [undefined, 'keyword', 'exact']) {
+      const page = await search({ query: queryCases[name], ...(mode && { mode }) });
+      assert.equal(page.results[0]?.id, expectedIds[name][0], `${name} in ${mode ?? 'default'} mode`);
+      assert.equal(page.results[0].matchType, 'exact', `${name} in ${mode ?? 'default'} mode explains the exact match`);
+    }
+  }
+  // Part of an identifier is not the identifier: a prefix of the hash or of the path is an ordinary match.
+  for (const partial of [queryCases.hash.slice(0, 20), 'agent-search.t']) {
+    const page = await search({ query: partial });
+    assert.ok(page.results.every(row => row.matchType !== 'exact'), partial);
+  }
+});
+
+test('Given comapny pool and company pool, when using default search, then the same five IDs lead in the same order', async () => {
+  const correct = await search({ query: queryCases.correct });
+  const typo = await search({ query: queryCases.typo });
+  assert.deepEqual(ids(correct).slice(0, 5), expectedIds.correct);
+  assert.deepEqual(ids(typo).slice(0, 5), expectedIds.typo);
+  for (const page of [correct, typo]) {
+    assert.equal(page.requestedMode, 'hybrid');
+    assert.equal(page.mode, 'keyword');
+    assert.equal(page.metadata.fallback.reason, 'not_configured');
+  }
+  // The misspelling is found by typo recovery alone, and says so.
+  for (const row of typo.results.slice(0, 5)) assert.deepEqual(Array.from(row.methods), ['fuzzy']);
+  for (const row of typo.results.slice(0, 5)) assert.equal(row.matchType, 'fuzzy');
+  // One ranking for every page: following nextOffset one result at a time gives the same order, once each.
+  for (const query of [queryCases.correct, queryCases.typo]) {
+    const seen = [];
+    let offset = 0;
+    while (offset !== null && seen.length < 5) {
+      const page = await search({ query, limit: 1, offset });
+      seen.push(...ids(page));
+      offset = page.pagination.nextOffset;
+    }
+    assert.deepEqual(seen, expectedIds.correct, query);
+  }
+});
+
+test('Given a long plain-language query, default search returns a whole-workspace page within the target', async t => {
+  const query = 'please find the issue where we discussed the company pool migration and the release checklist for the new search ranking with typo recovery and provider budget limits';
+  // Keep one typo-only hit so dropping the ranking for long queries cannot pass.
+  const where = { id: 'i6000' };
+  const original = await db.prisma.issue.findUniqueOrThrow({ where, select: { title: true, updatedAt: true } });
+  await db.prisma.issue.update({ where, data: { title: query.replace('company', 'comapny') } });
+  t.after(() => db.prisma.issue.update({ where, data: original }));
+  const started = performance.now();
+  const page = await search({ query });
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < p95Ms, `long hybrid query took ${elapsed.toFixed(1)} ms`);
+  assert.equal(page.requestedMode, 'hybrid');
+  assert.equal(page.metadata.fallback.reason, 'not_configured');
+  assert.deepEqual(ids(page), ['i6000']);
+  assert.deepEqual(Array.from(page.results[0].methods), ['fuzzy']);
+});
+
+test('Given multiple matching methods, when fusing rankings, then each result lists all contributors once', async () => {
+  const page = await search({ query: queryCases.correct });
+  for (const row of page.results.slice(0, 5)) {
+    assert.deepEqual(Array.from(row.methods), ['keyword', 'fuzzy'], row.id);
+    assert.equal(row.matchType, 'keyword');
+  }
+  // Ranks, not raw scores, decide: two first places outrank one first place, whatever the scores.
+  const { fuseSearchResults } = provider(() => {}).query;
+  const lexical = [
+    { id: 'both', type: 'issue', score: 2 / 61, exactIdentifier: false, matchType: 'keyword', methods: ['keyword', 'fuzzy'] },
+    { id: 'typo', type: 'issue', score: 1 / 62, exactIdentifier: false, matchType: 'fuzzy', methods: ['fuzzy', 'fuzzy'] },
+  ];
+  const semantic = [
+    { id: 'typo', type: 'issue', score: 0.99, exactIdentifier: false, matchType: 'semantic' },
+    { id: 'both', type: 'issue', score: 0.2, exactIdentifier: false, matchType: 'semantic' },
+    { id: 'meaning', type: 'note', score: 0.1, exactIdentifier: false, matchType: 'semantic' },
+  ];
+  const fused = fuseSearchResults(lexical, semantic, true);
+  assert.deepEqual(Array.from(fused, r => r.id), ['both', 'typo', 'meaning']);
+  assert.deepEqual(Array.from(fused, r => [...r.methods]), [['keyword', 'fuzzy', 'semantic'], ['fuzzy', 'semantic'], ['semantic']]);
+  assert.deepEqual(Array.from(fused, r => r.matchType), ['hybrid', 'hybrid', 'semantic']);
+  assert.ok(Math.abs(fused[0].score - (2 / 61 + 1 / 62)) < 1e-12);
+  // Equal sums keep a stable order: type, then source identity.
+  const tied = fuseSearchResults([{ id: 'b', type: 'note', score: 1, exactIdentifier: false, matchType: 'keyword' }],
+    [{ id: 'a', type: 'note', score: 1, exactIdentifier: false, matchType: 'semantic' }]);
+  assert.deepEqual(Array.from(tied, r => r.id), ['a', 'b']);
+});
+
+test('Given no provider, timeout or failure, when requesting hybrid, then return lexical results with mode keyword and a specific fallback reason', { timeout: 30000 }, async () => {
+  const request = { query: queryCases.phrase, after: controlAfter };
+  const timeout = () => Promise.reject(Object.assign(new Error('timed out'), { name: 'QdrantClientTimeoutError' }));
+  const cases = [
+    ['not_configured', request => search(request)],
+    ['provider_timeout', request => search(request, 'timeout')],
+    ['provider_timeout', provider(timeout).search],
+    ['provider_unavailable', provider(() => Promise.reject(new Error('connection refused'))).search],
+  ];
+  for (const [reason, run] of cases) {
+    const page = await run(request);
+    assert.equal(page.requestedMode, 'hybrid');
+    assert.equal(page.mode, 'keyword', reason);
+    assert.deepEqual({ ...page.metadata.fallback }, { from: 'hybrid', to: 'keyword', reason });
+    assert.equal(page.metadata.vectorCoverage.status, 'unavailable');
+    assert.equal(page.results[0].id, expectedIds.phrase[0], reason);
+    assert.ok(page.results.every(row => !row.methods.includes('semantic')), reason);
+  }
+  // A provider that never answers is cut off within the page target, and typo recovery still runs.
+  const started = Date.now();
+  const stalled = await provider(() => new Promise(() => {})).search({ query: queryCases.typo, after: controlAfter });
+  assert.ok(Date.now() - started < 1000, `stalled provider took ${Date.now() - started} ms`);
+  assert.equal(stalled.metadata.fallback.reason, 'provider_timeout');
+  assert.deepEqual(ids(stalled).slice(0, 5), expectedIds.typo);
+  // The whole workspace is too large to verify: never sampled, and said so. Typo ranking reads titles only, so the
+  // page keeps to its target even here.
+  const wide = Date.now();
+  const large = await provider(() => { throw new Error('the scope was never checked'); }).search({ query: queryCases.phrase });
+  assert.ok(Date.now() - wide < 1500, `whole-workspace hybrid took ${Date.now() - wide} ms`);
+  assert.equal(large.metadata.fallback.reason, 'vector_scope_too_large');
+  assert.equal(large.results[0].id, expectedIds.phrase[0]);
+  assert.deepEqual(Array.from(large.results[0].methods), ['keyword', 'fuzzy']);
+});
+
+test('Given unavailable vectors, when requesting semantic only, then return 503 semantic_unavailable', async () => {
+  for (const run of [request => search(request), provider(() => Promise.reject(new Error('down'))).search]) {
+    await assert.rejects(run({ query: queryCases.phrase, mode: 'semantic', after: controlAfter }), { status: 503, code: 'semantic_unavailable' });
+  }
+});
+
+test('Given no matches, when searching, then return an empty page with no next offset', async () => {
+  for (const mode of [undefined, 'exact', 'keyword', 'fuzzy']) {
+    const page = await search({ query: queryCases.absent, ...(mode && { mode }) });
+    assert.deepEqual(ids(page), []);
+    assert.deepEqual({ ...page.pagination }, { offset: 0, nextOffset: null, hasMore: false });
+  }
+});
+
+test('Given Orbit decision, when a verified session or a run asks for related Notes, then scoped candidates carry id, project, title, link and score', async () => {
+  const { service, query } = provider(() => {});
+  const relatedNotes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  const candidates = await relatedNotes.relatedNoteCandidates(session, related.query, { workspaceSlug: 'w' });
+  assert.deepEqual(candidates.map(c => c.id).sort(), related.ids);
+  for (const candidate of candidates) {
+    assert.deepEqual(Object.keys(candidate).sort(), ['id', 'projectId', 'score', 'title', 'url']);
+    assert.equal(candidate.title, related.query);
+    assert.equal(candidate.url, `/w/notes/${candidate.id}`);
+    assert.ok(candidate.score > 0);
+  }
+  const local = await relatedNotes.relatedNoteCandidates(session, related.query, { workspaceSlug: 'w', projectId: 'p1' });
+  assert.deepEqual(local.map(c => c.id).sort(), related.local);
+  // A session search is the same service as a token search: same pages for the same access.
+  const page = await service.searchWork(session, query.searchQuerySchema.parse({ query: queryCases.typo }), 'w');
+  assert.deepEqual(ids(page).slice(0, 5), expectedIds.typo);
+  const revoked = { kind: 'session', userId: 'stranger', workspaceId: 'w' };
+  await assert.rejects(relatedNotes.relatedNoteCandidates(revoked, related.query), { status: 403 });
+});

@@ -14,13 +14,15 @@ const documents = [
 
 test('search vectors: real HTTP clients verify provenance, freshness and nonzero coverage before ranking', async t => {
   const requests = [];
-  let points = [], size = 3, fail = false, hang = false, queryVector = [1, 0, 0];
+  let points = [], size = 3, fail = false, hang = false, queryVector = [1, 0, 0], stallBatch = 0;
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null;
     requests.push({ method: request.method, url: request.url, body });
     if (hang) return;
+    // A stalled coverage batch: the nth retrieval never answers.
+    if (stallBatch && request.url.endsWith('/points') && requests.filter(r => r.url.endsWith('/points')).length === stallBatch) return;
     response.setHeader('content-type', 'application/json');
     if (fail) { response.writeHead(503); response.end('{}'); return; }
     if (request.url === '/embeddings') {
@@ -36,7 +38,7 @@ test('search vectors: real HTTP clients verify provenance, freshness and nonzero
   t.after(() => { server.closeAllConnections(); server.close(); });
   const url = `http://127.0.0.1:${server.address().port}`;
   const env = { QDRANT_URL: url, EMBEDDING_API_URL: url, EMBEDDING_MODEL: 'fixture-model', EMBEDDING_DIMENSIONS: '3' };
-  const globals = { Buffer, fetch, AbortSignal, process: { env }, console };
+  const globals = { Buffer, fetch, AbortSignal, process: { env }, console, setTimeout, clearTimeout };
   const embedding = load('src/lib/embedding.ts', {}, globals);
   const sync = load('src/lib/qdrant-sync.ts', {
     crypto: { default: crypto }, './qdrant-client': {}, './embedding': embedding,
@@ -50,7 +52,7 @@ test('search vectors: real HTTP clients verify provenance, freshness and nonzero
     updatedAt: date.toISOString(), createdAt: date.toISOString(), embeddingModel: 'fixture-model',
   } });
   const reset = () => {
-    requests.length = 0; fail = false; hang = false; size = 3; queryVector = [1, 0, 0];
+    requests.length = 0; fail = false; hang = false; size = 3; queryVector = [1, 0, 0]; stallBatch = 0;
     points = documents.map((d, i) => point(d, [[1, 0, 0], [0, 1, 0], [0.9, 0.1, 0], [0.8, 0.2, 0]][i]));
   };
 
@@ -110,11 +112,39 @@ test('search vectors: real HTTP clients verify provenance, freshness and nonzero
     assert.equal(result.coverage.reason, 'invalid_query_embedding');
     assert.equal(result.results.length, 0);
   });
-  await t.test('a stalled provider has a bounded timeout and exposes no invented coverage', { timeout: 8000 }, async () => {
+  await t.test('a stalled provider is cut off within the page target and exposes no invented coverage', { timeout: 8000 }, async () => {
     reset(); hang = true;
+    const started = Date.now();
     const result = await vectors.searchVectors('query', documents);
-    assert.equal(result.coverage.reason, 'provider_unavailable');
+    assert.ok(Date.now() - started < 1000, `stalled provider took ${Date.now() - started} ms`);
+    assert.equal(result.coverage.reason, 'provider_timeout');
     assert.equal(result.coverage.ready, null);
+  });
+  await t.test('a stalled coverage batch keeps the embedding reserve and the batches already verified', { timeout: 8000 }, async () => {
+    reset(); stallBatch = 2;
+    const many = Array.from({ length: 300 }, (_, i) => ({ id: `issue-${i}`, type: 'issue', updatedAt: date, projectId: 'p' }));
+    points = many.map((d, i) => point(d, [1, i / 300, 0]));
+    const started = Date.now();
+    const result = await vectors.searchVectors('query', many);
+    assert.ok(Date.now() - started < 1000, `coverage took ${Date.now() - started} ms`);
+    assert.equal(result.coverage.status, 'partial');
+    assert.equal(result.coverage.reason, 'coverage_check_time_limit');
+    assert.equal(result.coverage.checked, 256);
+    assert.equal(result.results.length, 256);
+    assert.equal(requests.at(-1).url, '/embeddings');
+  });
+  await t.test('a query embedding that stalls after verified coverage is cut off too', { timeout: 8000 }, async () => {
+    reset();
+    const embed = embedding.createEmbeddingService();
+    const stalled = load('src/lib/agent-search-vectors.ts', {
+      '@qdrant/js-client-rest': require('@qdrant/js-client-rest'), './qdrant-sync': sync, './agent-search-query': queryModule,
+      './embedding': { createEmbeddingService: () => ({ model: embed.model, dimensions: embed.dimensions, embed: () => new Promise(() => {}) }) },
+    }, globals);
+    const started = Date.now();
+    const result = await stalled.searchVectors('query', documents);
+    assert.ok(Date.now() - started < 1000, `stalled embedding took ${Date.now() - started} ms`);
+    assert.equal(result.coverage.reason, 'provider_timeout');
+    assert.equal(result.results.length, 0);
   });
 });
 
