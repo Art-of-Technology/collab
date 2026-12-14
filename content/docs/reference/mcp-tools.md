@@ -268,7 +268,7 @@ Reads. Scope: `issues:read` or `context:read`.
 | `after` | string | UTC time in ISO 8601, for example 2026-11-12T09:00:00Z · format: date-time |
 | `before` | string | UTC time in ISO 8601, for example 2026-11-12T09:00:00Z · format: date-time |
 | `limit` | integer | minimum: 1 · maximum: 50 |
-| `offset` | integer | minimum: 0 · maximum: 50000 |
+| `offset` | integer | minimum: 0 · maximum: 9007199254740941 |
 | `maxTokens` | integer | minimum: 1024 · maximum: 64000 |
 
 ## folders_list

@@ -688,7 +688,7 @@ status and assigneeId filter issues and their activity; neither can be used with
 | `--assignee-id` | string | minimum length: 1 · maximum length: 128 · trimmed |
 | `--after` | string | format: date-time |
 | `--before` | string | format: date-time |
-| `--offset` | integer | minimum: 0 · maximum: 50000 · CLI default: 0 |
+| `--offset` | integer | minimum: 0 · maximum: 9007199254740941 · CLI default: 0 |
 | `--limit` | integer | minimum: 1 · maximum: 50 · CLI default: 20 |
 | `--max-tokens` | integer | minimum: 1024 · maximum: 64000 · CLI default: 8000 |
 
@@ -1433,7 +1433,7 @@ List workspace folders and optionally project folders, up to 500; Follow nextOff
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--project-id` | string |  |
-| `--offset` | integer |  |
+| `--offset` | integer | minimum: 0 · maximum: 50000 |
 
 ### `collab folders get`
 
@@ -1449,7 +1449,7 @@ ID is the resource ID.
 
 | Flag | Type | Details |
 | --- | --- | --- |
-| `--offset` | integer |  |
+| `--offset` | integer | minimum: 0 · maximum: 50000 |
 
 ## files
 
