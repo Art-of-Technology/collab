@@ -79,8 +79,8 @@ async function searchPage(caller: SearchCaller, path: string, query: SearchQuery
   // Fusion needs the full lexical ranking only for a verified, bounded scope. Hybrid's lexical half is
   // already fused from keyword and typo rankings; semantic mode keeps only complete identifiers from it.
   const fuse = !!semantic?.results.length;
-  const lexicalRanking = early ? await early : await searchLexical(query, scope, fuse ? 0 : query.offset, fuse ? limit : query.limit + 1);
-  const lexical = early ? lexicalRanking.slice(fuse ? 0 : query.offset, fuse ? limit : query.offset + query.limit + 1) : lexicalRanking;
+  const lexical = early ? (await early).slice(fuse ? 0 : query.offset, fuse ? limit : query.offset + query.limit + 1)
+    : await searchLexical(query, scope, fuse ? 0 : query.offset, fuse ? limit : query.limit + 1);
   const ranked = fuse && semantic ? (query.mode === 'semantic' ? fuseSearchResults(lexical.filter(r => r.exactIdentifier), semantic.results)
     : fuseSearchResults(lexical, semantic.results, true)) : lexical;
   const start = fuse ? query.offset : 0;
@@ -113,7 +113,6 @@ async function searchPage(caller: SearchCaller, path: string, query: SearchQuery
     metadata: { generatedAt: new Date().toISOString(), elapsedMs: Date.now() - started,
       searchedTypes: scope.types,
       vectorCoverage: semantic?.coverage || null, fallback: fallback ? { from: query.mode, to: 'keyword', reason: semantic!.coverage.reason } : null,
-      typoRecovery: lexicalRanking.typoRecovery ?? null,
       budget: { maxTokens: query.maxTokens, tokenUpperBound: 0, estimator: 'utf8_bytes', truncated: false } } };
   response.metadata.budget.tokenUpperBound = responseBytes(response) + 8;
   while (response.metadata.budget.tokenUpperBound > query.maxTokens && response.results.length) {

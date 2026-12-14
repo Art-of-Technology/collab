@@ -13,7 +13,7 @@ before retrieval and again before returning content.
 
 | `mode` | Behavior |
 | --- | --- |
-| `hybrid` (default) | Fuse keyword, fuzzy (typo) and verified semantic rankings using reciprocal rank fusion; complete identifiers come first. |
+| `hybrid` (default) | Fuse keyword, fuzzy title (typo) and verified semantic rankings using reciprocal rank fusion; complete identifiers come first. |
 | `exact` | Case-insensitive ID/key lookup and literal phrase matching in titles and content. |
 | `keyword` | PostgreSQL full-text search with the `simple` dictionary. Supports quoted phrases, `OR` and excluded terms. Titles have more weight than body text. |
 | `semantic` | Rank verified vectors by cosine similarity; prioritize exact IDs/keys. Returns `503 semantic_unavailable` if query embeddings or verified index entries are unavailable. |
@@ -29,14 +29,14 @@ typed whole. A hash or path is complete in a title or body when no letter, digit
 `_`, `.`, `/` or `-` adjoins it; a sentence's full stop may follow. Their
 `matchType` is `exact`.
 
-Hybrid's lexical half fuses the keyword and fuzzy rankings in PostgreSQL over every
-match, adding `1 / (60 + one-based rank)` per ranking, so any offset pages one
-order. Ties keep type, source kind and ID. Verified semantic results add their own
-rank term. Fuzzy ranking reads trigrams across whole sources and can take seconds
-on a large workspace: hybrid gives the fused query a 500 ms statement timeout while
-ranking keywords alone, and on timeout returns the keyword ranking with
-`metadata.typoRecovery: "time_limit"` (otherwise `"complete"`; `null` outside
-hybrid). Fuzzy mode has no such limit.
+Hybrid's lexical half fuses the keyword ranking with a fuzzy (typo) ranking of
+issue and Note titles in PostgreSQL over every match, adding
+`1 / (60 + one-based rank)` per ranking, so any offset pages one order. Ties keep
+type, source kind and ID. Verified semantic results add their own rank term. The
+typo ranking reads titles only: fuzzy ranking of whole sources reads every body
+and took 15 to 27 seconds for some queries over the workspace fixture, while
+titles are short and indexed, so every page completes and ranks the same way.
+Fuzzy mode still reads whole sources, without a time limit.
 
 | `metadata.fallback.reason` | Meaning |
 | --- | --- |

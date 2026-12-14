@@ -160,7 +160,11 @@ function identifierPattern(text: string) {
   return '(^|[^[:alnum:]_./-])' + text.replace(/\W/g, '\\$&') + '($|[^[:alnum:]_./-]|\\.($|[^[:alnum:]_]))';
 }
 
-function candidates(scope: SearchScope, kind: LexicalSource, query: SearchQuery) {
+// Typo ranking within hybrid reads the titles of issues and Notes only: short, indexed text, so it always completes
+// and every page ranks the same way. Other sources join it by identifier only. Fuzzy mode reads whole sources.
+const TITLED: LexicalSource[] = ['issue', 'note'];
+
+function candidates(scope: SearchScope, kind: LexicalSource, query: SearchQuery, titlesOnly = false) {
   const s = source(scope, kind);
   const text = query.query;
   const identifier = sql`lower(d.id) = lower(${text}) ${kind === 'issue' ? sql`OR lower(d."issueKey") = lower(${text})` : Prisma.empty}`;
@@ -168,7 +172,7 @@ function candidates(scope: SearchScope, kind: LexicalSource, query: SearchQuery)
   const whole = identifierPattern(text);
   const complete = whole ? sql`OR concat_ws(' ', ${s.title}, ${s.body}) ~* ${whole}` : Prisma.empty;
   const fields = sql`d.id, ${s.type}::text AS type, ${s.sourceKind} AS "sourceKind",
-    ((${identifier}) IS TRUE ${complete}) AS "exactIdentifier", ${s.title} AS title, ${s.body} AS body`;
+    ((${identifier}) IS TRUE ${complete}) AS "exactIdentifier", ${s.title} AS title, ${titlesOnly ? sql`''` : s.body} AS body`;
   const from = sql`FROM ${s.table} d ${s.joins} WHERE ${s.eligible} AND ${s.where}`;
   if (query.mode === 'exact' && text.includes('\n')) return sql`SELECT ${fields} ${from}`;
 
@@ -176,12 +180,15 @@ function candidates(scope: SearchScope, kind: LexicalSource, query: SearchQuery)
   // concat_ws skips absent activity fields while the prefix index pads them.
   const prefixPattern = kind === 'activity' ? pattern.replaceAll(' ', '%') : pattern;
   const fuzzy = query.mode === 'fuzzy' ? fuzzyCandidates(text) : null;
-  const match = fuzzy ? sql`${fuzzy(s.prefixTitle)} OR ${fuzzy(s.prefixBody)}`
+  const match = fuzzy ? (titlesOnly ? fuzzy(s.prefixTitle) : sql`${fuzzy(s.prefixTitle)} OR ${fuzzy(s.prefixBody)}`)
     : query.mode === 'exact'
     ? sql`lower(${s.prefixTitle}) LIKE lower(${pattern}) OR lower(${s.prefixBody}) LIKE lower(${prefixPattern})`
     : keywordCandidates(vector(s.prefixTitle, s.prefixBody), text);
   // Keep the partial overflow scan separate: length() in the GIN disjunction
   // otherwise forces a table scan. Recheck the complete source before ranking.
+  // A title-only typo ranking reaches untitled sources by their identifier alone, through its index.
+  if (titlesOnly && !TITLED.includes(kind)) return sql`SELECT candidate.* FROM (SELECT d.id FROM ${s.table} d WHERE ${s.eligible} AND (${identifier})) hits
+    CROSS JOIN LATERAL (SELECT ${fields} ${from} AND d.id = hits.id OFFSET 0) candidate`;
   const ids = sql`SELECT d.id FROM ${s.table} d WHERE ${s.eligible} AND (${identifier} OR ${match})
     UNION SELECT d.id FROM ${s.table} d WHERE ${s.eligible} AND (${s.overflow})`;
   // The mutable parent key is not in the activity expression index.
@@ -247,9 +254,9 @@ function fuzzyScore(text: string) {
 }
 
 /** One ranking of the scope. `take` null returns every match unordered, for fusion. */
-export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = query.offset, take: number | null = query.limit + 1) {
+export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = query.offset, take: number | null = query.limit + 1, titlesOnly = false) {
   const text = query.query;
-  const documents = union(scope.types.flatMap(type => LEXICAL_SOURCES[type]).map(kind => candidates(scope, kind, query)));
+  const documents = union(scope.types.flatMap(type => LEXICAL_SOURCES[type]).map(kind => candidates(scope, kind, query, titlesOnly)));
   // PostgreSQL 17 can stop at 255 positions for one lexeme even below the
   // prefix limit. Recheck saturated vectors before trusting phrase matches
   // or exclusions.
@@ -291,56 +298,31 @@ export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = qu
 const RANK_ORDER = sql`"exactIdentifier" DESC, score DESC, type, "sourceKind", id`;
 
 /**
- * Hybrid's lexical half: the keyword and typo rankings fused by reciprocal rank, 1 / (60 + one-based rank) from each
- * list that holds a document, so a misspelling still finds its work. Fused here, over every match, so any offset pages
- * one stable order. Complete identifiers lead; ties keep type and source identity.
+ * Hybrid's lexical half: the keyword ranking and the typo ranking of titles fused by reciprocal rank,
+ * 1 / (60 + one-based rank) from each list that holds a document, so a misspelling still finds its work. Fused here,
+ * over every match, so any offset pages one stable order. Complete identifiers lead; ties keep type and source identity.
  */
 export function hybridLexicalQuery(query: SearchQuery, scope: SearchScope, offset = query.offset, take = query.limit + 1) {
   const list = (method: 'keyword' | 'fuzzy') => sql`SELECT id, type, "sourceKind", "exactIdentifier", ${method}::text AS method,
-    row_number() OVER (ORDER BY ${RANK_ORDER}) AS rank FROM (${lexicalQuery({ ...query, mode: method }, scope, 0, null)}) ${Prisma.raw(method)}_matches`;
+    row_number() OVER (ORDER BY ${RANK_ORDER}) AS rank
+    FROM (${lexicalQuery({ ...query, mode: method }, scope, 0, null, method === 'fuzzy')}) ${Prisma.raw(method)}_matches`;
   return sql`WITH lists AS (${list('keyword')} UNION ALL ${list('fuzzy')})
     SELECT id, type, "sourceKind", bool_or("exactIdentifier") AS "exactIdentifier", sum(1.0 / (60 + rank))::float AS score,
       array_agg(method ORDER BY method = 'fuzzy') AS methods
     FROM lists GROUP BY id, type, "sourceKind" ORDER BY ${RANK_ORDER} LIMIT ${take} OFFSET ${offset}`;
 }
 
-/**
- * Typo ranking reads trigrams across whole sources and can take seconds on a large workspace. Hybrid gives the fused
- * ranking this long and meanwhile ranks keywords alone, so a page stays inside the one-second target.
- */
-export const TYPO_BUDGET_MS = 500;
-/** `typoRecovery` is set for hybrid: whether typo ranking contributed, or ran out of time and left keyword results. */
-export type LexicalRanking = RankedDocument[] & { typoRecovery?: 'complete' | 'time_limit' };
-
-const statementTimeout = (error: unknown) => {
-  const failure = error as { code?: unknown; meta?: { code?: unknown }; message?: unknown } | null;
-  return failure?.meta?.code === '57014' || failure?.code === '57014' || /statement timeout/.test(String(failure?.message));
-};
-
-async function rank(sql: Prisma.Sql, timeoutMs?: number) {
-  // Otherwise compiling even unused overflow branches dominates selective searches.
-  const results = await prisma.$transaction([
-    prisma.$executeRaw`SET LOCAL jit = off`,
-    ...(timeoutMs ? [prisma.$executeRawUnsafe(`SET LOCAL statement_timeout = ${Math.trunc(timeoutMs)}`)] : []),
-    prisma.$queryRaw<Array<Omit<RankedDocument, 'matchType'>>>(sql),
-  ]);
-  return results.at(-1) as Array<Omit<RankedDocument, 'matchType'>>;
-}
-
 /** The lexical ranking for the query's mode. Hybrid fuses keyword and typo rankings; semantic mode reads keyword. */
-export async function searchLexical(query: SearchQuery, scope: SearchScope, offset?: number, take?: number): Promise<LexicalRanking> {
+export async function searchLexical(query: SearchQuery, scope: SearchScope, offset?: number, take?: number): Promise<RankedDocument[]> {
+  // Otherwise compiling even unused overflow branches dominates selective searches.
+  const [, rows] = await prisma.$transaction([
+    prisma.$executeRaw`SET LOCAL jit = off`,
+    prisma.$queryRaw<Array<Omit<RankedDocument, 'matchType'>>>(query.mode === 'hybrid'
+      ? hybridLexicalQuery(query, scope, offset, take) : lexicalQuery(query, scope, offset, take)),
+  ]);
   const single: SearchMethod = query.mode === 'exact' || query.mode === 'fuzzy' ? query.mode : 'keyword';
-  const label = (rows: Array<Omit<RankedDocument, 'matchType'>>): RankedDocument[] => rows.map(row => {
+  return rows.map(row => {
     const methods = row.methods ?? [single];
     return { ...row, methods, matchType: row.exactIdentifier || single === 'exact' ? 'exact' : methods.includes('keyword') ? 'keyword' : 'fuzzy' };
   });
-  if (query.mode !== 'hybrid') return label(await rank(lexicalQuery(query, scope, offset, take)));
-  const [keyword, fused] = await Promise.all([
-    rank(lexicalQuery({ ...query, mode: 'keyword' }, scope, offset, take)),
-    rank(hybridLexicalQuery(query, scope, offset, take), TYPO_BUDGET_MS).catch(error => {
-      if (statementTimeout(error)) return null;
-      throw error;
-    }),
-  ]);
-  return Object.assign(label(fused ?? keyword), { typoRecovery: fused ? 'complete' as const : 'time_limit' as const });
 }

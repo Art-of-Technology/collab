@@ -214,7 +214,8 @@ test('lexical search executes against PostgreSQL: exact, full-text, fuzzy, isola
   await t.test('combined lexical scopes above the bind limit preserve cross-type ordering', async () => {
     const result = await lexical.searchLexical(queryModule.searchQuerySchema.parse({ query: 'needle' }), scope);
     assert.equal(result.length, 6);
-    assert.deepEqual(Array.from(result.slice(0, 3), row => [row.id, row.type]),
+    // Hybrid orders the three exact IDs by their fused ranks (CLB-1565); all three lead.
+    assert.deepEqual(Array.from(result.slice(0, 3), row => [row.id, row.type]).sort(),
       [['needle', 'activity'], ['needle', 'issue'], ['needle', 'note']]);
     assert.ok(result.slice(0, 3).every(row => row.exactIdentifier));
     assert.ok(result.slice(3).every(row => !row.exactIdentifier));

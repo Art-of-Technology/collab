@@ -60,13 +60,23 @@ test('Given comapny pool and company pool, when using default search, then the s
   assert.deepEqual(ids(typo).slice(0, 5), expectedIds.typo);
   for (const page of [correct, typo]) {
     assert.equal(page.requestedMode, 'hybrid');
-    assert.equal(page.metadata.typoRecovery, 'complete');
     assert.equal(page.mode, 'keyword');
     assert.equal(page.metadata.fallback.reason, 'not_configured');
   }
   // The misspelling is found by typo recovery alone, and says so.
   for (const row of typo.results.slice(0, 5)) assert.deepEqual(Array.from(row.methods), ['fuzzy']);
   for (const row of typo.results.slice(0, 5)) assert.equal(row.matchType, 'fuzzy');
+  // One ranking for every page: following nextOffset one result at a time gives the same order, once each.
+  for (const query of [queryCases.correct, queryCases.typo]) {
+    const seen = [];
+    let offset = 0;
+    while (offset !== null && seen.length < 5) {
+      const page = await search({ query, limit: 1, offset });
+      seen.push(...ids(page));
+      offset = page.pagination.nextOffset;
+    }
+    assert.deepEqual(seen, expectedIds.correct, query);
+  }
 });
 
 test('Given multiple matching methods, when fusing rankings, then each result lists all contributors once', async () => {
@@ -121,15 +131,14 @@ test('Given no provider, timeout or failure, when requesting hybrid, then return
   assert.ok(Date.now() - started < 1000, `stalled provider took ${Date.now() - started} ms`);
   assert.equal(stalled.metadata.fallback.reason, 'provider_timeout');
   assert.deepEqual(ids(stalled).slice(0, 5), expectedIds.typo);
-  // The whole workspace is too large to verify: never sampled, and said so. Typo ranking of this phrase reads
-  // every activity and takes seconds: the page keeps to its target with keyword results and says so too.
+  // The whole workspace is too large to verify: never sampled, and said so. Typo ranking reads titles only, so the
+  // page keeps to its target even here.
   const wide = Date.now();
   const large = await provider(() => { throw new Error('the scope was never checked'); }).search({ query: queryCases.phrase });
   assert.ok(Date.now() - wide < 1500, `whole-workspace hybrid took ${Date.now() - wide} ms`);
   assert.equal(large.metadata.fallback.reason, 'vector_scope_too_large');
-  assert.equal(large.metadata.typoRecovery, 'time_limit');
   assert.equal(large.results[0].id, expectedIds.phrase[0]);
-  assert.deepEqual(Array.from(large.results[0].methods), ['keyword']);
+  assert.deepEqual(Array.from(large.results[0].methods), ['keyword', 'fuzzy']);
 });
 
 test('Given unavailable vectors, when requesting semantic only, then return 503 semantic_unavailable', async () => {

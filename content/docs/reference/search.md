@@ -35,7 +35,7 @@ When semantic ranking is not available, `hybrid` answers with keyword results, s
 
 Other reasons describe the index itself, for example `no_verified_embeddings` when no record has a current vector.
 
-Forgiving misspellings is slow on some searches of a large workspace. `hybrid` gives it 500 ms. If that is not enough, the reply holds the keyword results and says `"typoRecovery": "time_limit"` in `metadata`. Otherwise it says `"complete"`. Use `fuzzy` mode to wait for typo-forgiving results.
+In `hybrid`, misspellings are forgiven in the titles of issues and Notes. To forgive them in descriptions, comments and activity as well, use `fuzzy` mode, which can be slower on a large workspace.
 
 ## Narrow the search
 
