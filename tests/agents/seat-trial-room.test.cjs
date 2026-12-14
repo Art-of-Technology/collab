@@ -23,7 +23,8 @@ test('a company trial contributes only the capacity it can use', async t => {
   const deps = { '@/lib/prisma': database, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens,
     '@/lib/issue-assignee': load('src/lib/issue-assignee.ts', { './agent-handoffs': handoffs }) };
   const seats = load('src/lib/agent-seats.ts', deps, { Date });
-  const runners = load('src/lib/agent-runners.ts', { ...deps, '@/lib/agent-seats': seats }, { Date });
+  const runnerModule = (clock = Date) => load('src/lib/agent-runners.ts', { ...deps, '@/lib/agent-seats': seats }, { Date: clock });
+  const runners = runnerModule();
   const now = new Date(Date.now() - 2 * 60_000);
   const createdAt = new Date(now.getTime() - 86_400_000);
   await prisma.agentSeat.createMany({ data: ['a', 'b'].map(id => ({
@@ -151,10 +152,13 @@ test('a company trial contributes only the capacity it can use', async t => {
     const offline = new Date(lastSeenAt.getTime() + seats.IDLE_MS);
     await checkWaits(seat, null, new Date(offline.getTime() - 1));
     await checkWaits(seat, lastSeenAt, offline);
+    const revokedAt = new Date(offline.getTime() + 5 * 60_000);
+    await prisma.appToken.update({ where: { id: 'poll-worker' }, data: { isRevoked: true, revokedAt } });
+    await checkWaits(seat, lastSeenAt, revokedAt);
   });
 
-  for (const loss of ['revocation', 'expiry']) {
-    await t.test(`after recovery both waits start at the final holding's ${loss}`, async () => {
+  for (const loss of ['revocation', 'expiry', 'pause']) {
+    await t.test(`after recovery both waits start at the first loss through ${loss}`, async () => {
       const seat = await timingSeat(loss);
       const trial = loss + '-trial', worker = loss + '-worker';
       const { workspaceId } = seat;
@@ -166,18 +170,39 @@ test('a company trial contributes only the capacity it can use', async t => {
       await admit(worker, { workspaceId });
       const first = await runners.fetchSeats(worker, [], { rooms: [{ seat: seat.id, room: 50, program: 'test' }] });
       const second = await runners.fetchSeats(worker, []);
+      if (loss !== 'expiry') await runners.runnerGoodbye(trial);
       const revoke = tokenId => tokens.revokeAgentToken({ workspaceId, actorId: 'owner', tokenId });
       assert.equal(await revoke(first.seats[0].tokenId), true);
       await checkWaits(seat, null);
       const id = second.seats[0].tokenId;
-      if (loss === 'revocation') assert.equal(await revoke(id), true);
+      let paused;
+      if (loss === 'pause') {
+        await runners.fetchSeats(worker, [id], { state: 'paused' });
+        paused = await prisma.appAuditLog.findFirstOrThrow({ where: { actorId: seat.userId, action: 'agent_seat.no_room' },
+          orderBy: { createdAt: 'desc' } });
+        await checkWaits(seat, paused.createdAt);
+      }
+      if (loss !== 'expiry') assert.equal(await revoke(id), true);
       else await prisma.appToken.update({ where: { id }, data: { tokenExpiresAt: new Date() } });
       const held = await prisma.appToken.findUniqueOrThrow({ where: { id } });
-      const since = loss === 'revocation' ? held.revokedAt : held.tokenExpiresAt;
+      const since = paused?.createdAt ?? held.revokedAt ?? held.tokenExpiresAt;
       assert.ok(since > checkout);
       await checkWaits(seat, since);
-      if (loss === 'expiry') assert.equal(await revoke(id), true);
-      await runners.runnerGoodbye(trial);
+      if (loss === 'expiry') {
+        assert.equal(await revoke(id), true);
+        await runners.runnerGoodbye(trial);
+      } else {
+        const other = (await seats.createSeat({ workspaceId, projectId: null, actorId: 'owner', ownerId: 'owner',
+          name: worker + '-other', role: 'developer', byRunner: true, expiresInDays: 30 })).seat;
+        const project = await prisma.project.create({ data: { name: 'old', slug: 'old', workspaceId, issuePrefix: 'OLD', isArchived: true } });
+        await prisma.agentSeat.update({ where: { id: seat.id }, data: { projectId: project.id } });
+        const state = loss === 'pause' ? 'working' : 'paused';
+        const polled = await runners.fetchSeats(worker, [], { state, rooms: [{ seat: other.id, room: 0, program: 'test' }] });
+        assert.deepEqual(Array.from(polled.seats, row => row.id), [other.id]);
+        await checkWaits(seat, since);
+        await prisma.agentRunner.update({ where: { id: worker }, data: { lastSeenAt: now } });
+        await runners.fetchSeats(worker, [polled.seats[0].tokenId], { state });
+      }
       await checkWaits(seat, since);
     });
   }
@@ -202,7 +227,7 @@ test('a company trial contributes only the capacity it can use', async t => {
     });
   }
 
-  await t.test('a working report closes the checkout interval before a no-room report', async () => {
+  await t.test('silence after a recovery poll starts a new wait from that poll', async () => {
     const seat = await timingSeat('recovery');
     const { workspaceId } = seat;
     await admit('recover-trial', { workspaceId, trialSeatId: seat.id });
@@ -218,8 +243,55 @@ test('a company trial contributes only the capacity it can use', async t => {
     await checkWaits(seat, null);
     const { lastSeenAt } = await prisma.agentRunner.findUniqueOrThrow({ where: { id: 'working-again' } });
     const offline = new Date(lastSeenAt.getTime() + seats.IDLE_MS);
+    await checkWaits(seat, null, new Date(offline.getTime() - 1));
     assert.equal((await capacity(seat.id, offline)).room.kind, 'no_room');
-    await checkWaits(seat, null, offline);
+    await checkWaits(seat, lastSeenAt, offline);
+    const recovered = new Date(offline.getTime() + 1);
+    const later = runnerModule(class extends Date {
+      constructor(...args) { super(...(args.length ? args : [recovered.getTime()])); }
+    });
+    await later.fetchSeats('working-again', [], { rooms: [{ seat: seat.id, room: 45, program: 'test' }] });
+    assert.equal((await capacity(seat.id, recovered)).figure.room, 45);
+    await checkWaits(seat, null, recovered);
+  });
+
+  await t.test('a lone personal runner supplies room through token renewal until silence or goodbye', async () => {
+    const seat = await timingSeat('renewal'), { workspaceId } = seat;
+    await admit('renew-trial', { workspaceId, trialSeatId: seat.id, trialUsedAt: new Date() });
+    await admit('renew-person', { workspaceId, kind: 'person', ownerId: 'owner' });
+    await runners.fetchSeats('renew-person', [], { rooms: [{ seat: seat.id, room: 57, program: 'test' }] });
+    await runners.renewRunnerTokens({ workspaceId, actorId: 'owner', runnerId: 'renew-person' });
+    assert.equal((await capacity(seat.id)).figure.room, 57);
+    await checkWaits(seat, null);
+    const { lastSeenAt } = await prisma.agentRunner.findUniqueOrThrow({ where: { id: 'renew-person' } });
+    await checkWaits(seat, lastSeenAt, new Date(lastSeenAt.getTime() + seats.IDLE_MS));
+    await runners.runnerGoodbye('renew-person');
+    const { removedAt } = await prisma.agentRunner.findUniqueOrThrow({ where: { id: 'renew-person' } });
+    await checkWaits(seat, removedAt);
+  });
+
+  await t.test('a fresh zero outranks an unknown peer throughout the no-room interval', async () => {
+    const seat = await timingSeat('zero'), { workspaceId } = seat;
+    await admit('zero-trial', { workspaceId, trialSeatId: seat.id });
+    await runners.fetchSeats('zero-trial', [], { rooms: [{ seat: seat.id, room: 80, program: 'test' }] });
+    await admit('zero-peer', { workspaceId });
+    await runners.fetchSeats('zero-peer', [], { rooms: [{ seat: seat.id, room: 0, program: 'test' }] });
+    const checkout = new Date();
+    await prisma.agentRunner.update({ where: { id: 'zero-trial' }, data: { trialUsedAt: checkout } });
+    await admit('unknown-peer', { workspaceId });
+    await runners.fetchSeats('unknown-peer', [], { state: 'working' });
+    assert.equal((await capacity(seat.id)).room.kind, 'no_room');
+    await checkWaits(seat, checkout);
+    const unknown = await prisma.agentRunner.findUniqueOrThrow({ where: { id: 'unknown-peer' } });
+    const offline = new Date(unknown.lastSeenAt.getTime() + seats.IDLE_MS);
+    await prisma.agentRunner.update({ where: { id: 'zero-peer' }, data: { lastSeenAt: now } });
+    await runners.fetchSeats('zero-peer', []);
+    await checkWaits(seat, checkout, offline);
+    await runners.runnerGoodbye('unknown-peer');
+    await checkWaits(seat, checkout);
+    await runners.fetchSeats('zero-peer', [], { rooms: [{ seat: seat.id, room: 50, program: 'test' }] });
+    assert.equal((await capacity(seat.id)).figure.room, 50);
+    await checkWaits(seat, null);
   });
 
   await t.test('the Seats page shows the holder instead of attributing cached trial room to the owner', async () => {

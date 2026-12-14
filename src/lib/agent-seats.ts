@@ -423,44 +423,101 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
   const trials = rows.filter(row => row.trial);
   if (!trials.length) return history;
   const sources = readings ?? await runnerRooms(db, trials.map(row => row.id), now);
-  const recordLoss = (id: string, at: Date | null) => {
-    const row = history.get(id)!;
-    if (at && at >= (row.startedAt ?? row.createdAt) && (!row.at || at > row.at)) {
-      row.action = NO_ROOM;
-      row.at = at;
-    }
+  type Holding = RunnerIdentity & RunnerStatus & Figure & {
+    seatId: string; admittedAt: Date; removedAt: Date | null; lastToken: Date | null; cached: boolean;
+    usable: [number, number][]; unrevoked: [number, number | null][];
   };
-  for (const row of trials) {
-    recordLoss(row.id, row.checkout);
-    const holders = sources.get(row.id)!;
-    const personal = personalRoom(holders);
-    for (const holder of holders) {
-      if (holder !== personal && !eligibleHolder(holder)) continue;
-      if (runnerRoom(holder, now).kind !== 'no_room') history.get(row.id)!.available = true;
-      const seen = holder.lastSeenAt;
-      if (seen && seen.getTime() <= now.getTime() - IDLE_MS && !saysNoRoom(holder, holder.state, seen)) recordLoss(row.id, seen);
-    }
-  }
-  const ended = await db.$queryRaw<(RunnerStatus & Pick<Figure, 'room' | 'roomAt'> & { seatId: string; id: string; endedAt: Date })[]>`
-    SELECT s.id AS "seatId", r.id, r.state, r."lastSeenAt", f.room, f.at AS "roomAt",
-      LEAST(r."removedAt", holding.until) AS "endedAt"
+  const holdings = await db.$queryRaw<Holding[]>`
+    SELECT s.id AS "seatId", r.id, r.name, r.kind, r.state, r."lastSeenAt", r."admittedAt", r."removedAt",
+      f.room, f.at AS "roomAt", f.program AS "roomProgram", (f.at = s."roomAt" AND f.room = s.room) IS TRUE AS cached,
+      holding."lastToken",
+      ARRAY_TO_JSON(ARRAY(SELECT ARRAY[EXTRACT(EPOCH FROM LOWER(span)) * 1000, EXTRACT(EPOCH FROM UPPER(span)) * 1000]
+        FROM UNNEST(holding.usable) span)) AS usable,
+      ARRAY_TO_JSON(ARRAY(SELECT ARRAY[EXTRACT(EPOCH FROM LOWER(span)) * 1000, EXTRACT(EPOCH FROM UPPER(span)) * 1000]
+        FROM UNNEST(holding.unrevoked) span)) AS unrevoked
     FROM (VALUES ${Prisma.join(trials.map(row => Prisma.sql`(${row.id}::text, ${row.startedAt ?? row.createdAt}::timestamp)`))}) life(id, start)
     JOIN "AgentSeat" s ON s.id = life.id
     JOIN "AgentRunner" r ON r."workspaceId" = s."workspaceId" AND (r.kind = 'company' OR r."ownerId" = s."ownerId")
       AND (r."trialSeatId" IS NULL OR (r."trialSeatId" = s.id AND r."trialUsedAt" IS NULL))
+      AND (r."removedAt" IS NULL OR r."removedAt" >= life.start)
     LEFT JOIN "AgentSeatRoom" f ON f."runnerId" = r.id AND f."seatId" = s.id
     CROSS JOIN LATERAL (
-      SELECT MAX(LEAST(t."tokenExpiresAt", t."revokedAt")) AS until FROM "AppToken" t
-      WHERE t."runnerId" = r.id AND t."userId" = s."userId" AND t."createdAt" >= life.start
-        AND t."tokenExpiresAt" > t."createdAt" AND (NOT t."isRevoked" OR t."revokedAt" IS NOT NULL)
+      SELECT MAX(t."createdAt") AS "lastToken",
+        RANGE_AGG(TSRANGE(t."createdAt", LEAST(t."tokenExpiresAt", t."revokedAt"))) AS usable,
+        RANGE_AGG(TSRANGE(t."createdAt", t."revokedAt")) FILTER (WHERE r.kind = 'person') AS unrevoked
+      FROM "AppToken" t WHERE t."runnerId" = r.id AND t."userId" = s."userId" AND t."createdAt" >= life.start
+        AND t."tokenExpiresAt" > t."createdAt" AND (NOT t."isRevoked" OR t."revokedAt" >= t."createdAt")
     ) holding
-    WHERE (holding.until IS NOT NULL OR (r.kind = 'person' AND r."removedAt" IS NOT NULL))
-      AND LEAST(r."removedAt", holding.until) BETWEEN life.start AND ${now}`;
-  for (const holder of ended) {
-    if (personalRoom(sources.get(holder.seatId)!)?.id === holder.id) continue;
-    const seen = holder.lastSeenAt;
-    const at = seen && seen.getTime() <= holder.endedAt.getTime() - IDLE_MS ? seen : holder.endedAt;
-    if (!saysNoRoom(holder, holder.state, at)) recordLoss(holder.seatId, holder.endedAt);
+    WHERE r.kind = 'person' OR holding.usable IS NOT NULL`;
+  const bySeat = new Map(trials.map(row => [row.id, [] as Holding[]]));
+  for (const holder of holdings) bySeat.get(holder.seatId)!.push(holder);
+
+  for (const row of trials) {
+    const latest = history.get(row.id)!;
+    const start = row.startedAt ?? row.createdAt;
+    if (row.checkout && row.checkout >= start && (!row.at || row.checkout > row.at)) {
+      latest.action = NO_ROOM;
+      latest.at = row.checkout;
+    }
+    const current = sources.get(row.id)!;
+    latest.available = bestRoom(current, now).room.kind !== 'no_room';
+    const peers = bySeat.get(row.id)!;
+    const losses = new Map<number, number>();
+    const recovery = row.action === ROOM_BACK ? row.at?.getTime() : undefined;
+    const reportedAt = (peer: Holding, time: number) => {
+      const report = peer.roomAt?.getTime();
+      return report !== undefined && report <= time && (peer.cached || report === recovery) ? report : null;
+    };
+    for (const peer of peers) {
+      const personal = peer.kind === 'person' && current.find(source => source.id === peer.id);
+      if (personal) {
+        peer.room = personal.room;
+        peer.roomAt = personal.roomAt;
+      }
+      const end = peer.usable.at(-1)?.[1];
+      if (peer.kind === 'company' && end !== undefined && end <= now.getTime()) {
+        const report = reportedAt(peer, end);
+        const recovered = recovery !== undefined && recovery <= end && report !== null;
+        if (peer.lastSeenAt && peer.lastSeenAt.getTime() > end) {
+          peer.lastSeenAt = recovered ? new Date(Math.max(report, peer.lastToken!.getTime())) : null;
+        } else if (row.action === NO_ROOM && row.at && row.at.getTime() <= end && peer.lastSeenAt && peer.lastSeenAt <= row.at
+          && peer.lastToken! <= row.at && (!peer.roomAt || peer.roomAt <= row.at)) {
+          peer.lastSeenAt = null;
+        }
+        if (recovered) peer.state = 'working';
+      }
+      if (peer.lastSeenAt) {
+        const seen = peer.lastSeenAt.getTime(), offline = seen + IDLE_MS;
+        losses.set(offline, Math.max(seen, losses.get(offline) ?? 0));
+      }
+      for (const [, until] of peer.usable) losses.set(until, until);
+      if (peer.removedAt) losses.set(peer.removedAt.getTime(), peer.removedAt.getTime());
+    }
+    const availableAt = (time: number) => {
+      const at = new Date(time);
+      const includes = ([from, until]: [number, number | null]) => from <= time && (until === null || time < until);
+      const candidates = peers.flatMap(peer => {
+        if (peer.admittedAt > at || (peer.removedAt && peer.removedAt <= at)) return [];
+        const usable = Number(peer.usable.some(includes));
+        const tokens = usable || Number(peer.unrevoked.some(includes));
+        let { lastSeenAt, state } = peer;
+        if ((lastSeenAt && lastSeenAt > at) || (peer.roomAt && peer.roomAt > at)) {
+          const report = reportedAt(peer, time);
+          lastSeenAt = report === null ? null : new Date(report);
+          state = null;
+        }
+        return [{ ...peer, lastSeenAt, state, eligible: true, legacy: false, tokens, usable }];
+      });
+      return bestRoom(candidates, at).room.kind !== 'no_room';
+    };
+    for (const [at, since] of [...losses].sort(([a], [b]) => b - a)) {
+      if (at <= now.getTime() && at >= start.getTime() && (!latest.at || at > latest.at.getTime())
+        && availableAt(at - 1) && !availableAt(at)) {
+        latest.at = new Date(Math.max(since, start.getTime(), latest.action === NO_ROOM ? latest.at!.getTime() : 0));
+        latest.action = NO_ROOM;
+        break;
+      }
+    }
   }
   return history;
 }
@@ -506,7 +563,7 @@ export async function noRoomDue(db: DB, seat: { id: string; userId: string; work
   const last = (await roomHistory(db, seat.workspaceId, [seat.id], now, readings)).get(seat.id);
   const due = (since: number, delay = wait) => new Date(Math.max(since + delay, (last?.startedAt?.getTime() ?? 0) + wait));
   if (last?.trial) {
-    if (last.available || last.action === ROOM_BACK) return null;
+    if (last.action === ROOM_BACK) return null;
     if (last.at) return due(last.at.getTime());
   }
   if (!connected.length) {
