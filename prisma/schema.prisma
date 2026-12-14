@@ -3254,6 +3254,9 @@ model AgentRunner {
   createdAt        DateTime   @default(now())
   updatedAt        DateTime   @updatedAt
   state            String? // working | paused | disk_full, as the runner last reported; null from a runner that reports none
+  // A trial keeps its selected seat ID and first use even after deleting the seat or issue.
+  trialSeatId      String?
+  trialUsedAt      DateTime?
   workspace        Workspace? @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   owner            User?      @relation(fields: [ownerId], references: [id], onDelete: Cascade)
   runs             AgentRun[]
