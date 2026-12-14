@@ -22,8 +22,8 @@ export const RUNNER_STATES = ['working', 'paused', 'disk_full'] as const;
 // No 0, O, 1, I, L or U: the code is read off one screen and typed into another.
 const ALPHABET = 'ABCDEFGHJKMNPQRSTVWXYZ23456789';
 
-// A reused name keeps its seat ID. Retirement and admission both lock the seat and
-// record their events in the same transaction, even when the runner stays offline.
+// A reused name keeps its seat ID. Compare retirement events with those seen under the seat lock
+// at admission so an offline runner cannot inherit a replacement seat.
 async function retiredTrials(db: DB, runnerIds: string[]) {
   const rows = runnerIds.length ? await db.$queryRaw<{ id: string }[]>`
     SELECT DISTINCT r.id FROM "AgentRunner" r
@@ -223,7 +223,7 @@ export async function removeRunner(input: RunnerAction) {
   }));
 }
 
-/** Revoke only this runner's tokens. Its next ask gets fresh ones. */
+/** Revoke only this runner's tokens. Renewal never resets a trial or changes its selected seat. */
 export async function renewRunnerTokens(input: RunnerAction) {
   const find = await managedRunner(input);
   return prisma.$transaction(async tx => {
@@ -394,8 +394,8 @@ export async function revokeProjectRunnerTokens(tx: Prisma.TransactionClient, wo
 }
 
 /**
- * What a runner asks with its credential: the seats that are its to run, which are the seats made for a runner, not
- * retired, in its workspace and owned by its person or, for company runners, any active member. `have` lists the ids of the tokens the runner
+ * A personal runner can fetch its owner's eligible seats. An ordinary company runner can serve several owners.
+ * A trial must pass `trialDelivery` even when it skips minting. `have` lists the IDs of the tokens the runner
  * holds. A seat for which it holds a usable token with more than `RUNNER_RENEW_DAYS` left is answered without one. A
  * seat for which it holds none gets a new token: a first ask, a lost file and a lost answer all read the same. Inside
  * the renewal window the ask carries a new token as well, so the seat holds a working new token before the old one
@@ -408,13 +408,12 @@ export async function revokeProjectRunnerTokens(tx: Prisma.TransactionClient, wo
  * is never decrypted to be sent again.
  *
  * The ask may carry a `report` (CLB-774): the runner's own state, and per seat the room it has left and the program it
- * would run next. A figure is stored, with the time it arrived, only for a seat this ask lists; any other seat's id is
- * answered under `refused` and nothing is stored for it, so a seat retired since the runner's last ask does not cost
- * the runner its answer. A report also opens or ends each seat's spell without room (`markNoRoom` in
+ * would run next. Recheck eligibility under lock before storing a figure with its arrival time. Checkout can
+ * commit during the ask, ending room reports while the trial run still needs its token. `refused` lists the seat IDs.
+ * A report also opens or ends each seat's spell without room (`markNoRoom` in
  * src/lib/agent-seats.ts), which is how Collab later knows for how long a seat has had none (CLB-780). A report may
- * also name, under `ended`, the program each run of these seats used (CLB-779); the first program stored for a run
- * stays, and a run that is not of a seat this ask lists, or does not exist, is answered under `refusedRuns`. An ask
- * without a report makes no report writes and is answered as before. The credential does nothing else.
+ * also name, under `ended`, the program a run used (CLB-779). The first program stored for a run stays. Unknown
+ * or ineligible run IDs go under `refusedRuns`. A heartbeat alone leaves saved figures and no-room spells unchanged.
  */
 export async function fetchSeats(credential: string, have: string[],
   report: { state?: typeof RUNNER_STATES[number]; rooms?: { seat: string; room: number; program: string }[]; ended?: { run: string; program: string }[] } = {}) {
@@ -527,7 +526,7 @@ export async function fetchSeats(credential: string, have: string[],
       await tx.agentSeatRoom.upsert({ where: { seatId_runnerId: key }, create: { ...key, room, program, at }, update: { room, program, at } });
     }
     await refreshRoom(tx, workspaceId, current, at, before, reported);
-    // The program a run used (CLB-779), for a run of a seat this ask lists, under the same conditions. The first value stays.
+    // A trial can report its own finished run after delivery stops, so check the eligible seat independently of the reply.
     const ours = { seatId: { in: ids }, seat: mine, ...(trialSeatId && { runnerId: runner.id }) };
     for (const { run: id, program } of report.ended ?? []) {
       if (!(await tx.agentRun.updateMany({ where: { id, ...ours, program: null }, data: { program } })).count

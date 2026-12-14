@@ -8,9 +8,9 @@ Cem Sisman approved the CLB-1297 plan on 11 December 2026 and the five waves of 
 
 | # | Question | Answer |
 | --- | --- | --- |
-| Q1 | Who owns a company runner? | A. The workspace. Mark it as a company runner and log who connected it. It keeps working until removed, regardless of who connected it. Connecting it ends no other runner. |
+| Q1 | Who owns a company runner? | A. The workspace. Mark it as a company runner and log who connected it. The runner stays connected if that person leaves. Connecting it ends no other runner. |
 | Q2 | Who can manage it? | B. Admins, Owners and the primary owner can connect, remove and renew tokens. Only they see those buttons. Members cannot perform these actions. |
-| Q3 | Which seats get tokens? | A. Every runner-run seat in the workspace whose owner is an active member, even if the owner has no runner. Skip retired seats, archived projects and hand-run seats. |
+| Q3 | Which seats get tokens? | A. By default, every runner-run seat in the workspace whose owner is an active member, even if the owner has no runner. Skip retired seats, archived projects and hand-run seats. See the [one-seat trial](#optional-one-seat-trial-clb-1551-through-clb-1555) for the exception. |
 | Q4 | How many runs at once? | A. One live run per seat across all runners. Refuse a second start with “the seat is already running”. The runner tries again later. Keep the per-issue limit. For parallel work use more seats and each runner's “Runs at the same time” setting. |
 | Q4a | Does a lost run hold the seat? | A. No. Only running and waiting runs hold it. A lost run still blocks its own issue. |
 | Q4b | Does the limit cover hand-run seats? | A. Yes. The same limit applies to every seat. |
@@ -54,10 +54,10 @@ Use the runner list and seat data below for the two views in Q8. Gate the manage
 
 Decision 25 adds two nullable fields to `AgentRunner` for an optional company trial. Both fields stay null on personal, pending and ordinary company runners.
 
-- `AgentRunner.trialSeatId` is the one selected seat. Admission sets it in the same update as the workspace. It cannot change afterwards. Keep this ID when a seat disappears. Clearing it would allow all eligible seats. Validate the workspace and the seat on admission, fetch and checkout. Retiring and reusing a seat name must never pass a trial to the replacement.
+- `AgentRunner.trialSeatId` is the one selected seat. Admission sets it in the same update as the workspace. It cannot change afterwards. Keep this ID when a seat disappears. Clearing it would allow all eligible seats. Validate the workspace and the seat on admission, fetch and checkout.
 - `AgentRunner.trialUsedAt` is the time of the first committed checkout. Set it in the transaction that creates the run. A rollback leaves the trial available. Updating or deleting the run, issue or seat cannot clear the time or start another run.
 
-Apply the reviewed migration before sending either field to a shared database. Decision 25 covers pull requests and review only.
+Apply the reviewed migration before sending either field to a shared database.
 
 The schema in `prisma/schema.prisma` and the migration add `AgentRunner.kind` (`person` or `company`), `AgentRun.runnerId` and `AgentRun.account`. The new table `AgentSeatRoom` holds `seatId`, `runnerId`, `room`, `program` and `at`. The partial index is `AgentRun_one_live_per_seat`. See `tests/agents/seats-schema.test.cjs`.
 
@@ -67,43 +67,45 @@ The schema in `prisma/schema.prisma` and the migration add `AgentRunner.kind` (`
 
 ### `agent-runners` to `agents-ui`
 
-Connect a company runner using `POST /api/workspaces/[workspaceId]/agent-runners` with `{ code, kind: "company" }`. `listRunners` also returns `company: [{ id, name, admittedAt, lastSeenAt, state, seats }]` and `mayManageCompany`. `seatRunners(db, seatIds)` returns `[{ runnerId, name, kind, tokenState, room }]` for each seat. See `tests/agents/runners.test.cjs` and `tests/agents/room.test.cjs`.
+Connect an ordinary company runner using `POST /api/workspaces/[workspaceId]/agent-runners` with `{ code, kind: "company" }`. `listRunners` returns `company: [{ id, name, admittedAt, lastSeenAt, state, seats }]` and `mayManageCompany`. See the [one-seat trial](#optional-one-seat-trial-clb-1551-through-clb-1555) for the extra request and response fields. `seatRunners(db, seatIds)` returns `[{ runnerId, name, kind, tokenState, room }]` for each seat. See `tests/agents/runners.test.cjs` and `tests/agents/room.test.cjs`.
 
-The agents page (CLB-1554) uses one batch from `runnerRooms` and the same timestamp for `seatRunnerHolders` and `bestRoom`. This keeps the list of token holders and the capacity reading in sync.
+For the agents page (CLB-1554), use one batch from `runnerRooms` and the same timestamp for `seatRunnerHolders` and `bestRoom`. This keeps the list of token holders and the capacity reading in sync.
 
 ### `agent-runs` to `issue-run-view` and to stech's runner
 
-Checkout keeps the free-text `runner` input from older runners and stores it in `AgentRun.runner`. It also accepts an optional `account` (text, at most 64 characters). A refused second run answers `409 seat_running`.
+Checkout keeps the free-text `runner` input from older runners and stores it in `AgentRun.runner`. It also accepts an optional `account` (text, at most 64 characters). A seat with a live run returns `409 seat_running`. A used trial returns `409 runner_trial_used` even after its run ends.
 
 The read responses from `openRun` and `getRun` add `runner: { id, name, kind } | null` and `account`. The response builds `runner` from the token-linked `runnerId` and returns null when there is no link. Neither read exposes the stored free-text field. See `tests/agents/runs-lease.test.cjs`.
 
 ### Pairing
 
-### How a client identifies the seat owner
+The pairing route and personal runner replies stay the same.
 
-The pairing route and personal runner replies stay the same. A personal runner names its owner in `runner.ownerId`.
+#### How a client identifies the seat owner
+
+A personal runner names its owner in `runner.ownerId`.
 
 On `POST /api/runner/seats`, a company reply has `runner.kind` equal to `company` and `runner.ownerId` equal to `null`. Each entry in `seats` carries its own nonempty `ownerId`, including held seats and entries with a `problem`. This is the seat's actual owner. Payment, login and consent are separate decisions. The administrator who paired the runner has no effect on that identity.
 
 A valid company reply may have an empty list. A missing owner, a conflicting personal owner or an incomplete response must never clear the client's held state. Verify both products together before pairing. The companion client change is [STECH-1347](https://collab.weez.boo/weezboo/issues/STECH-1347).
 
-Only a scoped company runner includes `runner.trial`. Its `seatId` is fixed and its `usedAt` is initially null, then a UTC timestamp. A reply can contain at most the matching seat. After checkout, the original run can still renew and finish. The trial fields alone never authorize a start.
+Only a company trial includes `runner.trial` in admission and refresh replies. Its `seatId` is fixed and its `usedAt` is initially null, then a UTC timestamp. The trial fields alone never authorize a start.
 
 Compare the Collab first-use time with the independent Stech run record after the trial. If only one side recorded a start, stop for reconciliation. Do not start another task to try to make the records agree.
 
 ### Optional one-seat trial (CLB-1551 through CLB-1555)
 
-Decision 25 covers review of this feature. Pairing a real runner and applying the migration to a shared database need separate approval.
+Decision 25 covers pull requests and review only. Pairing a real runner and applying the migration to a shared database need separate approval.
 
-**Release dependency.** CLB-1553 must ship with or after CLB-1555. A seat created under a retired name can reuse its ID. CLB-1555 criterion 5 removes every trial bound to that seat in the retirement transaction. The replacement needs fresh admission even when its ID is unchanged.
+**Release dependency.** CLB-1553 must ship with or after CLB-1555. Criterion 5 of CLB-1555 requires removing bound trials in the seat retirement transaction.
 
 When a poll carries no state, room figures or ended runs, it updates the runner heartbeat (`AgentRunner.lastSeenAt`) on the usual cadence. It leaves saved figures and no-room spells unchanged. CLB-1555 uses the last eligible contact, including a heartbeat without a figure, to time a later loss of capacity. It owns the eligibility and history calculations.
 
-1. A workspace Owner or Admin opens Runners. The workspace runners response includes `trialSeats` for managers, with the ID, name, role and project of each eligible seat. A workspace-wide seat has a null project.
-2. The manager selects one seat for a new company runner. The page posts `{ code, kind: "company", trial: { seatId } }`. Only omitting `trial` requests ordinary company admission. An invalid trial, a personal runner or an unavailable selection fails before the pairing code is consumed.
-3. The runner keeps its original seat ID. A refresh, a held token, a capacity report and a renewal all use that same selection. An archived project, an inactive owner, a retired seat or a deleted seat yields no replacement. The runner may report the program for its own run only.
-4. The first committed checkout sets `trialUsedAt`. A failed transaction leaves the trial available. A used runner has no capacity for another start. Only its own running or waiting run on the selected seat can keep or renew the token, and only while the lease is valid. Batch completion cannot add another issue. A lost run, removal of the issue or a later renewal leaves the trial spent.
-5. The runner response includes `runner.trial` with `seatId` and `usedAt` for a trial. The workspace list shows zero or one available seat and the first-use time. Only managers receive the selected ID in that list. After the run ends, refresh returns no seats. Remove the runner at the end of the test to revoke previously issued tokens.
+1. Only managers (Q2) receive `trialSeats` in the workspace runners response. Each eligible seat has an ID, name, role and project. A workspace-wide seat has a null project. CLB-1554 covers the seat picker.
+2. To select one seat, send `{ code, kind: "company", trial: { seatId } }`. Omit `trial` for an ordinary company runner. An invalid trial shape or a trial on a personal runner returns `400`. An ineligible selection returns `422 trial_seat_unavailable`. Neither consumes the pairing code.
+3. Refresh returns at most the selected seat, including when the runner holds or renews its token. An archived project, inactive owner or deleted seat leaves the list empty. A retirement recorded after admission hides the trial from the workspace list and makes refresh return `401 runner_refused`. A replacement needs fresh admission even if it reuses the name and ID. See `tests/agents/runner-trial.test.cjs`.
+4. The workspace list shows `trial.usedAt` to everyone who can see the runner and `trial.seatId` only to managers. The seat count is one for an unused trial with an eligible seat and zero otherwise. After checkout, only the original run can keep or renew its token while running or waiting with a valid lease. Once the run ends or the lease expires, refresh returns no seats. Batch completion cannot add another issue.
+5. A trial can report room only for the selected seat before checkout. The reply lists seat IDs for rejected figures under `refused`. The runner can still report the program for its own run on that eligible seat under `ended`, even when the reply lists no seats. Other run IDs appear in `refusedRuns`. Remove the runner at the end of the test to revoke previously issued tokens.
 
 Collab enforces these rules by itself. The operator-led pool test also needs Stech's independent limits for the selected company-paid account, program and single start. Confirm both controls before any sign-in.
 
