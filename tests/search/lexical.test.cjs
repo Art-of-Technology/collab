@@ -342,6 +342,12 @@ test('indexed workspace search', async t => {
       ['keyword', 'boundaryhit -"tailhit endword"', []], ['keyword', 'missingprobe OR tailhit', ['i8']],
     ]) assert.deepEqual(ids(await search({ mode, type: 'issue', query })), expected);
   });
+  await t.test('overflow phrases include occurrences past the tsvector per-word position limit', async () => {
+    db.psql(`UPDATE "Issue" SET description = repeat('echo ',1800) || 'tailmarker' WHERE id = 'i8'`);
+    for (const [query, expected] of [['"echo tailmarker"', ['i8']], ['tailmarker -"echo tailmarker"', []]]) {
+      assert.deepEqual(ids(await search({ mode: 'keyword', type: 'issue', query })), expected, query);
+    }
+  });
   await t.test('project seat restricts ranking and counts across all types, including shared and trashed Notes', async () => {
     await db.prisma.agentSeat.create({ data: { id: 'seat', name: 'Reader', userId: 'reader', workspaceId: 'w', projectId: 'p1', role: 'developer' } });
     await db.prisma.contextFolder.create({ data: { id: 'folder', name: 'Trash', workspaceId: 'w', createdById: 'owner', deletedAt: new Date() } });
