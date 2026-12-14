@@ -169,6 +169,20 @@ test('returns only field names on invalid input', () => {
     onlyNames(malformed, path);
     assert.deepEqual(malformed.missing, ['context'], path);
   }
+  // "Nothing" beside a declared path contradicts itself: the path is never dropped for a no-write card.
+  for (const change of ['nothing, `src/PRIVATE.ts`', 'nothing in the repository, src/PRIVATE.ts', 'Nothing else, Dockerfile']) {
+    const contradiction = read(card({ context: `- Context: issues. May change: ${change}` }));
+    onlyNames(contradiction, change);
+    assert.deepEqual(contradiction.missing, ['context'], change);
+  }
+  // Every interface written like one is read; one that is not a supported Name@N spoils the card.
+  assert.deepEqual(read(card({ produces: '- Produces: Card@1 and Plan@2.' })).card.produces, ['Card@1', 'Plan@2']);
+  for (const line of ['- Consumes: Zeta@1, PRIVATE@1234567', '- Produces: Zeta@1, PRIVATE@1.2', '- Produces: PRIVATE@v2',
+    '- Consumes: x.PRIVATE@1', '- Produces: Zeta@1 or PRIVATE_MARKER@1']) {
+    const malformed = read(card({ ...private_, [line.startsWith('- Consumes') ? 'consumes' : 'produces']: line }));
+    onlyNames(malformed, line);
+    assert.deepEqual(malformed, { ok: false, reason: 'unreadable', missing: [] }, line);
+  }
   for (const needs of ['- Needs: ZETA-9 merged, PRIVATE-12345678 merged', '- Needs: ZETA-9, Private-9 merged', '- Needs: ZETA-9, PRIVATE-ABCDE9']) {
     const malformed = read(card({ ...private_, needs }));
     onlyNames(malformed, needs);
