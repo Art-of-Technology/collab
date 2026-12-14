@@ -88,7 +88,10 @@ const labelled = (text: string) => {
 const unfilled = (value: string) => value === '' || /<[^<>]*>/.test(value);
 const startsNothing = (value: string) => /^nothing\b/i.test(value);
 
-const ISSUE_KEY = /\b[A-Z][A-Z0-9]{1,9}-\d{1,7}\b/g;
+// PREFIX-NUMBER or PREFIX-TYPE+NUMBER, as in CLB-12 and DNN1-T2.
+const ISSUE_KEY = /\b[A-Z][A-Z0-9]{1,9}-[A-Z]{0,4}\d{1,7}\b/g;
+// Anything written like an issue key, so a key that is not one is noticed instead of left out.
+const KEY_LIKE = /\b[A-Z][A-Za-z0-9]*-[A-Za-z]*\d+\b/g;
 const INTERFACE = /(?<![\w@.])[A-Za-z][A-Za-z0-9]{0,63}@\d{1,6}(?![\w@])/g;
 const CONTEXT_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -100,20 +103,22 @@ function repositoryPath(token: string): string | null {
   const raw = token.replace(/^[`'"“”‘’]+|[`'"“”‘’]+$/g, '');
   if (escapes(raw)) return null;
   const path = raw.replace(/[.,;:]+$/, '');
-  if (!path || path.length > MAX_TEXT || !/[./]/.test(path)) return null;
+  if (!path || path.length > MAX_TEXT) return null;
   if (!/^[A-Za-z0-9._\-/*{},[\]()@+!]+$/.test(path)) return null;
   if (path.startsWith('/') || path.split('/').some(part => part === '..')) return null;
   return path;
 }
 
 // "May change": the first word of each comma-separated item, in code or not; the rest of an item is
-// a note. Words that are not paths are left out; one that leaves the repository spoils them all.
+// a note, and an item starting "nothing" ("nothing else") is a note alone. A first word that is not
+// a repository path spoils them all: a declared path is never left out quietly.
 function changedPaths(text: string): string[] | null {
   const paths: string[] = [];
   for (const token of splitItems(text).map(item => item.split(' ')[0])) {
-    if (escapes(token.replace(/^[`'"“”‘’]+|[`'"“”‘’]+$/g, ''))) return null;
+    if (/^nothing\b/i.test(token)) continue;
     const path = repositoryPath(token);
-    if (path && !paths.includes(path)) paths.push(path);
+    if (!path) return null;
+    if (!paths.includes(path)) paths.push(path);
   }
   return paths;
 }
@@ -147,6 +152,7 @@ function readNeeds(lines: Item[]) {
   const value = labelled(lines[0].text)!.value;
   if (unfilled(value)) return null;
   const keys = [...new Set(value.match(ISSUE_KEY) ?? [])];
+  if ((value.match(KEY_LIKE) ?? []).some(token => !keys.includes(token))) return null;
   return keys.length || startsNothing(value) ? keys : null;
 }
 
