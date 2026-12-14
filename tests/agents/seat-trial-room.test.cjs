@@ -394,6 +394,21 @@ test('a company trial contributes only the capacity it can use', async t => {
     });
   }
 
+  const quietContact = async (seat, runner, tokenId, tick, payload, noRoom) => {
+    const report = payload === 'state' ? { state: 'working' } : payload === 'empty' ? { rooms: [] } : undefined;
+    const next = await runnersAt(tick).fetchSeats(runner, [tokenId], report);
+    assert.equal(next.seats[0].tokenId, tokenId);
+    if (payload !== 'state') {
+      assert.deepEqual((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runner } })).lastSeenAt, tick);
+      await prisma.$transaction(tx => seats.markNoRoom(tx, seat.workspaceId,
+        [{ id: seat.id, userId: seat.userId, before: noRoom, after: noRoom }], tick));
+    }
+  };
+  const replacementToken = (seat, runnerId, at) => prisma.appToken.create({ data: {
+    workspaceId: seat.workspaceId, userId: seat.userId, runnerId, accessToken: runnerId + '-replacement', scopes: [],
+    createdAt: at, tokenExpiresAt: new Date(at.getTime() + 30 * 86_400_000),
+  } });
+
   for (const payload of ['state', 'omitted', 'empty']) for (const idle of [false, true]) {
     await t.test(`a later poll remembers a ${idle ? 'silent' : 'live'} peer after ${payload} reports reach markNoRoom`, async () => {
       const name = 'contact-' + payload + '-' + idle, seat = await timingSeat(name);
@@ -405,14 +420,7 @@ test('a company trial contributes only the capacity it can use', async t => {
       const tokenId = initial.seats[0].tokenId;
       for (const minutes of [4, 8, 12, 16]) {
         const tick = at(minutes);
-        const report = payload === 'state' ? { state: 'working' } : payload === 'empty' ? { rooms: [] } : undefined;
-        const next = await runnersAt(tick).fetchSeats(name, [tokenId], report);
-        assert.equal(next.seats[0].tokenId, tokenId);
-        if (payload !== 'state') {
-          assert.deepEqual((await prisma.agentRunner.findUniqueOrThrow({ where: { id: name } })).lastSeenAt, tick);
-          await prisma.$transaction(tx => seats.markNoRoom(tx, workspaceId,
-            [{ id: seat.id, userId: seat.userId, before: false, after: false }], tick));
-        }
+        await quietContact(seat, name, tokenId, tick, payload, false);
         await checkWaits(seat, null, tick);
       }
       const revokedAt = at(idle ? 28 : 17), since = idle ? at(16) : revokedAt;
@@ -422,7 +430,66 @@ test('a company trial contributes only the capacity it can use', async t => {
     });
   }
 
+  for (const contact of ['held token', 'repeated figure', 'replacement token']) {
+    await t.test(`a ${contact} within one minute preserves both idle deadlines after a seat switch`, async () => {
+      const runner = 'throttled-' + contact, seat = await timingSeat(runner), { workspaceId } = seat;
+      await admit(runner + '-trial', { workspaceId, trialSeatId: seat.id, trialUsedAt: new Date() });
+      await admit(runner, { workspaceId });
+      const start = new Date(Date.now() + 60_000), at = minutes => new Date(start.getTime() + minutes * 60_000);
+      const figure = { state: 'working', rooms: [{ seat: seat.id, room: 55, program: 'test' }] };
+      const { seats: [first] } = await runnersAt(start).fetchSeats(runner, [], figure);
+      const tokenId = contact === 'replacement token' ? (await replacementToken(seat, runner, at(1))).id : first.tokenId;
+      await runnersAt(at(1)).fetchSeats(runner, [tokenId], contact === 'repeated figure' ? figure : undefined);
+      assert.deepEqual((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runner } })).lastSeenAt, start);
+      const revokedAt = at(10.5);
+      await prisma.appToken.updateMany({ where: { runnerId: runner }, data: { isRevoked: true, revokedAt } });
+      await checkWaits(seat, start, revokedAt);
+      await switchSeat(seat, runner, 'paused', start, at(12));
+    });
+  }
+
   for (const kind of ['person', 'company']) {
+    for (const { payload = 'state', minute, renew, refresh, since } of [
+      { minute: 8, since: 8 }, { minute: 8, payload: 'omitted', since: 8 }, { minute: 8, payload: 'empty', since: 8 },
+      { minute: 9, since: 9 }, { minute: 5, since: 0 }, { minute: 8, refresh: 9, since: 0 },
+      { minute: 5, renew: 19, since: 0 }, { minute: 8, renew: 19, since: 8 },
+      { minute: 8, renew: 12, since: kind === 'person' ? 8 : 0 },
+      { minute: 8, renew: 16, since: kind === 'person' ? 8 : 16 },
+    ]) {
+      const extra = refresh ? ' with a refreshed zero' : renew ? ' through renewal at +' + renew : '';
+      await t.test(`a ${kind} zero after ${payload} contact at +${minute} keeps both waits${extra}`, async () => {
+        const runner = ['stale', kind, payload, minute, renew, refresh].join('-'), seat = await timingSeat(runner), { workspaceId } = seat;
+        await admit(runner + '-trial', { workspaceId, trialSeatId: seat.id, trialUsedAt: new Date() });
+        await admit(runner, { workspaceId, kind, ownerId: kind === 'person' ? 'owner' : null });
+        const start = new Date(Date.now() + 60_000), at = minutes => new Date(start.getTime() + minutes * 60_000);
+        const zero = { state: 'working', rooms: [{ seat: seat.id, room: 0, program: 'test' }] };
+        const { seats: [first] } = await runnersAt(start).fetchSeats(runner, [], zero);
+        await quietContact(seat, runner, first.tokenId, at(minute), payload, true);
+        if (refresh) {
+          await runnersAt(at(refresh)).fetchSeats(runner, [first.tokenId], zero);
+          assert.deepEqual((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runner } })).lastSeenAt, at(minute));
+        }
+        const renewTokens = () => runnersAt(at(renew)).renewRunnerTokens({ workspaceId, actorId: 'owner', runnerId: runner });
+        if (renew === 12) await renewTokens();
+        await checkWaits(seat, start, new Date(at(15).getTime() - 1));
+        assert.equal((await capacity(seat.id, at(15))).room.kind, since ? 'unknown' : 'no_room');
+        if (since) await checkWaits(seat, null, new Date(at(renew === 16 ? 16 : minute + 10).getTime() - 1));
+        if (renew === 16) await renewTokens();
+        await checkWaits(seat, at(since), at(minute + 10));
+        if (renew === 19) await renewTokens();
+        await checkWaits(seat, at(since), at(19));
+        const tokenId = renew ? (await replacementToken(seat, runner, at(20))).id : first.tokenId;
+        for (const tick of [20, 22]) {
+          await runnersAt(at(tick)).fetchSeats(runner, [tokenId], zero);
+          await checkWaits(seat, at(since), at(tick));
+        }
+        await runnersAt(at(24)).fetchSeats(runner, [tokenId], { rooms: [{ seat: seat.id, room: 55, program: 'test' }] });
+        await checkWaits(seat, null, at(24));
+        await runnersAt(at(26)).fetchSeats(runner, [tokenId], zero);
+        await checkWaits(seat, at(26), at(26));
+      });
+    }
+
     await t.test(`a repeated ${kind} zero keeps both waits through an unknown peer's revocation`, async () => {
       const seat = await timingSeat('held-zero-' + kind), { workspaceId } = seat;
       const worker = workspaceId + '-worker', other = workspaceId + '-other';
@@ -737,6 +804,28 @@ test('a company trial contributes only the capacity it can use', async t => {
     assert.equal((await prisma.appToken.findUniqueOrThrow({ where: { id: 'batch-ordinary-keep' } })).isRevoked, false);
     assert.deepEqual((await prisma.appToken.findUniqueOrThrow({ where: { id: ids[1] + '-old' } })).revokedAt, now);
   });
+
+  for (const scope of ['workspace', 'project']) for (const offline of [false, true]) {
+    await t.test(`the first unfetched trial on a reused ${scope} seat preserves both ${offline ? 'offline' : 'disconnected'} deadlines`, async () => {
+      const workspaceId = 'ordinary-' + scope + '-' + offline;
+      await prisma.workspace.create({ data: { id: workspaceId, name: workspaceId, slug: workspaceId, ownerId: 'owner' } });
+      const projectId = scope === 'workspace' ? null : (await prisma.project.create({ data: {
+        workspaceId, name: 'original', slug: 'original', issuePrefix: 'ORG',
+      } })).id;
+      const create = async () => (await seats.createSeat({ workspaceId, projectId, actorId: 'owner', ownerId: 'owner',
+        name: 'ordinary', role: 'developer', byRunner: true, expiresInDays: 30 })).seat;
+      const original = await create();
+      await prisma.agentSeat.update({ where: { id: original.id }, data: { createdAt } });
+      const lastSeenAt = new Date(createdAt.getTime() + 60_000);
+      if (offline) await admit(workspaceId + '-person', { workspaceId, kind: 'person', ownerId: 'owner', lastSeenAt });
+      await seats.retireSeat({ workspaceId, actorId: 'owner', seatId: original.id });
+      const seat = await create();
+      assert.equal(seat.id, original.id);
+      await checkWaits(seat, offline ? lastSeenAt : createdAt);
+      await admit(workspaceId + '-pending', { workspaceId, trialSeatId: seat.id, admittedAt: new Date(), lastSeenAt: null });
+      await checkWaits(seat, offline ? lastSeenAt : createdAt);
+    });
+  }
 
   await t.test('retiring the seat ends its trial even if its name is reused', async () => {
     for (const id of ['old', 'new']) {

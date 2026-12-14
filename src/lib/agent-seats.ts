@@ -336,7 +336,7 @@ const trialSeats = (seatIds: string[]) => Prisma.sql`
     LEFT JOIN "AppToken" a ON r."trialUsedAt" IS NULL AND a."runnerId" = r.id
       AND a."workspaceId" = s."workspaceId" AND a."userId" = s."userId" AND a."tokenExpiresAt" > a."createdAt"
       AND (NOT a."isRevoked" OR a."revokedAt" > a."createdAt") AND (r."removedAt" IS NULL OR r."removedAt" > a."createdAt")
-    WHERE s.id = ANY(${seatIds}) GROUP BY s.id
+    WHERE s.id = ANY(${seatIds}) AND (r."trialUsedAt" IS NOT NULL OR a.id IS NOT NULL) GROUP BY s.id
   ) t
   LEFT JOIN LATERAL (
     SELECT MIN(c."createdAt") AS start FROM "AppAuditLog" c
@@ -446,17 +446,18 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
       row.at = row.checkout;
     }
   }
-  const history = new Map(rows.map(row => [row.id, { ...row, available: false, before: undefined as boolean | undefined, changes: [] as Observation[] }]));
+  const history = new Map(rows.map(row => [row.id, { ...row, available: false, before: undefined as boolean | undefined,
+    missedLoss: null as Date | null, changes: [] as Observation[] }]));
   if (!trials.length) return history;
   const sources = readings ?? await runnerRooms(db, trials.map(row => row.id), now);
   type Holding = RunnerIdentity & RunnerStatus & Figure & {
-    seatId: string; admittedAt: Date; removedAt: Date | null; lastToken: Date | null;
+    seatId: string; admittedAt: Date; removedAt: Date | null;
     observations: (Observation & { at: number })[];
     usable: [number, number][]; unrevoked: [number, number | null][];
   };
   const holdings = await db.$queryRaw<Holding[]>`
     SELECT s.id AS "seatId", r.id, r.name, r.kind, r.state, r."lastSeenAt", r."admittedAt", r."removedAt",
-      f.room, f.at AS "roomAt", f.program AS "roomProgram", holding."lastToken",
+      f.room, f.at AS "roomAt", f.program AS "roomProgram",
       ARRAY_TO_JSON(ARRAY(
         SELECT last.status FROM UNNEST(holding.usable) span
         CROSS JOIN LATERAL (
@@ -484,8 +485,7 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
       AND (r."removedAt" IS NULL OR r."removedAt" > life.since)
     LEFT JOIN "AgentSeatRoom" f ON f."runnerId" = r.id AND f."seatId" = s.id
     CROSS JOIN LATERAL (
-      SELECT MAX(t."createdAt") AS "lastToken",
-        RANGE_AGG(TSRANGE(t."createdAt", LEAST(t."tokenExpiresAt", t."revokedAt"))) AS usable,
+      SELECT RANGE_AGG(TSRANGE(t."createdAt", LEAST(t."tokenExpiresAt", t."revokedAt"))) AS usable,
         RANGE_AGG(TSRANGE(t."createdAt", t."revokedAt")) FILTER (WHERE r.kind = 'person') AS unrevoked
       FROM "AppToken" t WHERE t."runnerId" = r.id AND t."userId" = s."userId" AND t."workspaceId" = s."workspaceId" AND t."createdAt" >= life.start
         AND t."tokenExpiresAt" > t."createdAt" AND (NOT t."isRevoked" OR t."revokedAt" >= t."createdAt")
@@ -495,15 +495,6 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
   for (const holder of holdings) bySeat.get(holder.seatId)!.push(holder);
   const checkpoints = new Map<string, [number, number][]>();
   const hasRoom = (room: number | null) => room === null ? null : room > 0;
-  const observedAt = (peer: Holding, from: number, time: number) => {
-    const status = peer.observations.find(o => o.at >= from && o.at <= time);
-    if (!status) return;
-    let seen = status.seen;
-    for (const contact of [peer.roomAt, peer.lastToken]) {
-      if (contact && contact.getTime() > status.at && contact.getTime() <= time) seen = Math.max(seen, contact.getTime());
-    }
-    return { ...status, seen };
-  };
 
   for (const row of trials) {
     const latest = history.get(row.id)!;
@@ -521,29 +512,23 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
       }
       const holding = peer.usable.find(([from, until]) => from <= now.getTime() && now.getTime() < until);
       if (!readings && holding && source && eligibleHolder(source) && online(peer, now)) {
-        const previous = peer.observations.find(o => o.at >= holding[0]);
+        const previous = peer.observations[0];
         const seen = peer.lastSeenAt.getTime();
-        if (previous?.room === 0 && previous.seen + IDLE_MS < seen) {
-          const prior = current.map(row => row === source ? { ...row, lastSeenAt: new Date(previous.seen) } : row);
-          latest.before = bestRoom(prior, new Date(seen - 1)).room.kind === 'no_room';
-        }
         const working = !peer.state || peer.state === 'working';
-        const room = working && peer.roomAt && peer.roomAt.getTime() > now.getTime() - ROOM_FRESH_MS ? peer.room : null;
+        const roomAt = peer.roomAt?.getTime() ?? null;
+        const room = working && roomAt !== null && roomAt > now.getTime() - ROOM_FRESH_MS ? peer.room : null;
+        const refreshedZero = room === 0 && previous?.roomAt != null && previous.roomAt !== roomAt
+          && previous.roomAt + ROOM_FRESH_MS < seen + IDLE_MS;
         // The runner's next contact may be for a different seat. Keep the last eligible
         // heartbeat here, even if it reports the same figure or no figure at all.
-        if (!previous || previous.working !== working || hasRoom(previous.room) !== hasRoom(room)
-          || (working && previous.seen !== seen)) {
-          latest.changes.push({ runnerId: peer.id, working, seen, room, roomAt: peer.roomAt?.getTime() ?? null });
+        if (!previous || previous.at < holding[0] || previous.working !== working || hasRoom(previous.room) !== hasRoom(room)
+          || refreshedZero || (working && previous.seen !== seen)) {
+          latest.changes.push({ runnerId: peer.id, working, seen, room, roomAt });
         }
       }
       if (peer.lastSeenAt) offline(peer.lastSeenAt.getTime());
-      for (const [from, until] of peer.usable) {
-        if (peer.lastSeenAt && peer.lastSeenAt.getTime() >= until) {
-          const last = observedAt(peer, from, until - 1);
-          if (last) offline(last.seen);
-        }
-        losses.set(until, until);
-      }
+      for (const last of peer.observations) offline(last.seen);
+      for (const [, until] of peer.usable) losses.set(until, until);
       if (peer.removedAt) losses.set(peer.removedAt.getTime(), peer.removedAt.getTime());
     }
     checkpoints.set(row.id, [...losses].filter(([at]) => at <= now.getTime() && at >= start.getTime()
@@ -595,7 +580,8 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
         const holding = peer.usable.find(includes);
         const usable = holding ? 1 : 0;
         const tokens = usable || Number(peer.unrevoked.some(includes));
-        const observation = holding && observedAt(peer, holding[0], time);
+        const renewing = !tokens && peer.kind === 'person' && peer.usable.some(([from]) => from > time);
+        const observation = peer.observations.find(o => o.at <= time && (holding ? o.at >= holding[0] : renewing));
         let { lastSeenAt, state, room, roomAt } = peer;
         if (observation) state = observation.working ? 'working' : 'paused';
         if (lastSeenAt && lastSeenAt > at) lastSeenAt = observation ? new Date(observation.seen) : null;
@@ -607,10 +593,16 @@ async function roomHistory(db: DB, workspaceId: string, seatIds: string[], now: 
       });
       return bestRoom(candidates, at).room.kind !== 'no_room';
     };
+    const returning = latest.changes.find(({ runnerId, seen }) => {
+      const previous = peers.find(peer => peer.id === runnerId)!.observations[0];
+      return previous?.room === 0 && previous.seen + IDLE_MS <= seen;
+    });
+    if (returning && !latest.available) latest.before = !availableAt(returning.seen - 1);
     for (const [at, since] of checkpoints.get(row.id)!) {
       if (availableAt(at - 1) && !availableAt(at)) {
         latest.at = new Date(Math.max(since, start.getTime(), latest.action === NO_ROOM ? latest.at!.getTime() : 0));
         latest.action = NO_ROOM;
+        if (latest.before && (!row.at || latest.at > row.at)) latest.missedLoss = latest.at;
         break;
       }
     }
@@ -637,10 +629,13 @@ export async function markNoRoom(tx: Prisma.TransactionClient, workspaceId: stri
     const latest = history.get(seat.id), spell = latest?.action === NO_ROOM;
     if (latest?.trial && !seat.after && !latest.available) return [];
     const before = latest?.before ?? seat.before;
-    const action = seat.after && !latest?.available ? (!spell || !before) && NO_ROOM : spell && ROOM_BACK;
-    // Stamped with the report's own time, which the caller takes once it holds the runner's row, and always after the
-    // seat's last row: the rows are read back in the order of their times, so a report handled later is later, whatever a clock said.
-    return action ? [{ workspaceId, actorId: seat.userId, action, details: { seatId: seat.id }, createdAt: new Date(Math.max(now.getTime(), (latest?.at?.getTime() ?? 0) + 1)) }] : [];
+    const action = seat.after && !latest?.available ? (!spell || !before || latest?.missedLoss) && NO_ROOM : spell && ROOM_BACK;
+    if (!action) return [];
+    // A late report can reveal that the last runner went offline earlier. Use that loss time
+    // so the wait starts when capacity ran out. Otherwise keep each report after the previous event,
+    // even if the clock moved backwards while the caller waited for the runner lock.
+    const createdAt = latest?.missedLoss ?? new Date(Math.max(now.getTime(), (latest?.at?.getTime() ?? 0) + 1));
+    return [{ workspaceId, actorId: seat.userId, action, details: { seatId: seat.id }, createdAt }];
   });
   if (rows.length || observations.length) await tx.appAuditLog.createMany({ data: [...rows, ...observations] });
 }
