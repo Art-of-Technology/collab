@@ -53,3 +53,13 @@ test('anyone else sees the rule and its count, and cannot switch it', async () =
     assert.doesNotMatch(document.body.textContent, /Connect a runner first/);
   } finally { await React.act(async () => root.unmount()); }
 });
+
+test('the sentence under the switch names the six seats', async () => {
+  const root = await render([200, { on: false, owner: true, perDay: 5, today: 0, runner: 'mac' }]);
+  try {
+    const text = document.body.textContent;
+    assert.match(text, /gets a developer, reviewer, release, security and lead seat, and the workspace's planner/);
+    assert.match(text, /The planner is one seat for the whole workspace, made once/);
+    assert.doesNotMatch(text, /developer, reviewer, release and security seat/);
+  } finally { await React.act(async () => root.unmount()); }
+});

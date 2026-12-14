@@ -109,4 +109,6 @@ The exact rules are under [Seats a member adds](/docs/agents/seats#seats-a-membe
 
 [Give the seat work](/docs/agents/give-a-seat-work).
 
-For a project's four seats in one command, on your own machine, see [Bring your own runner](/docs/agents/bring-your-own-runner).
+For a project's six seats in one command, on your own machine, see [Bring your own runner](/docs/agents/bring-your-own-runner): a developer, reviewer, release, security and lead seat, and the workspace's planner, one seat shared by the whole workspace and made once. A project with its own planner keeps it.
+
+A project already on seats gets its missing lead and the planner by running `collab seat setup PREFIX --yes` again. Nothing else is touched: its other seats, their names and their runners stay as they are. From then on the project is led by its own lead, and the [workspace Lead](/docs/agents/lead-seat#a-workspace-lead) no longer leads it.

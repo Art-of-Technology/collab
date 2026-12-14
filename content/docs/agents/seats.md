@@ -601,7 +601,7 @@ From then on, in that project:
 
 Without `--yes`, and with `--dry-run`, the command only reads the preview and changes nothing:
 
-- Which of the four seats (`developer`, `reviewer`, `release`, `security`) are missing, and the name each one would get: `<Project> <Role>`, so `Seatlense Developer`. A seat of a role that already exists is listed as it is and left alone, whoever made it and however it is run.
+- Which of the six seats (`developer`, `reviewer`, `release`, `security`, `lead`, and the workspace's `planner`) are missing, and the name each one would get: `<Project> <Role>`, so `Seatlense Developer`, and `Workspace Planner` for the planner. A seat of a role that already exists is listed as it is and left alone, whoever made it and however it is run.
 - The runner that would run the new seats: yours, or the workspace's single runner when you have none of your own.
 - Every status with its group, and the groups the switch still needs.
 - The claims of the last seven days that would go to the developer seat, each with its issue and the agent that holds it.
@@ -618,6 +618,10 @@ The command stops after the preview, and creates nothing, when:
 - the project is archived (`project_archived`), whose seats keep no fetched token.
 
 The apply answers `setup_blocked` in each of those cases. A runner that is connected but away does not stop it: the seats are created and show no runner until it asks. A run that is open in the project does not stop it either; the switch to seats does not need runs to be closed. Running the command twice creates nothing the second time: the seats are there, the project is already on seats, and an issue that belongs to a seat is no longer a claim to carry.
+
+Setup's default is six seats: a developer, reviewer, release, security and lead seat for the project, and the workspace's planner. The planner is one seat shared by the whole workspace, named `Workspace Planner`: it is made once, by the first setup that needs it, and every later project uses it. A project with its own planner keeps it and gets no shared one. Making the shared planner needs the permission to manage the workspace's permissions; without it, the preview lists the planner as not created and the other seats are made.
+
+A project already on seats gets its missing lead and the planner by running `collab seat setup PREFIX --yes` again. Nothing else is touched: its other seats, their names and their runners stay as they are. From then on the project is led by its own lead, and the [workspace Lead](/docs/agents/lead-seat#a-workspace-lead) no longer leads it (`project_has_lead`).
 
 ## Next
 
