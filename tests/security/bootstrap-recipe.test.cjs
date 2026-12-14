@@ -20,7 +20,7 @@ test('bootstrap contract matches the actual schema and complete migration histor
 test('the bootstrap recipe pins the new migration', () => {
   const sha = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   const contract = JSON.parse(fs.readFileSync(path.join(root, 'prisma/bootstrap-contract.json'), 'utf8'));
-  for (const name of ['20261125000200_manage_agents_permission', '20261125000300_manage_agents_rows']) {
+  for (const name of ['20261125000200_manage_agents_permission', '20261125000300_manage_agents_rows', '20261214000100_workspace_search']) {
     assert.equal(contract.migrations.find(row => row.name === name)?.sha256, sha(path.join(root, 'prisma/migrations', name, 'migration.sql')), name);
   }
 });
@@ -69,6 +69,7 @@ test('actual bootstrap CLI emits one guarded schema transaction then ordered nat
   assert.equal(result.status, 0, result.stderr); assert.equal(result.calls.length, contract.migrations.length + 2);
   assert.deepEqual(result.calls[0].args.slice(1, 4), ['migrate', 'diff', '--from-empty']);
   const apply = result.calls[1]; assert.equal(apply.command, 'psql');
+  assert.match(apply.input, /CREATE INDEX wssearch_agentrun_fts/);
   assert.deepEqual(apply.args, ['-X', '-q', '-w', '-v', 'ON_ERROR_STOP=1', '--file=-']);
   assert.equal(apply.pg.PGHOST, '127.0.0.1'); assert.equal(apply.pg.PGDATABASE, 'empty'); assert.equal(apply.pg.PGHOSTADDR, undefined);
   assert.equal(apply.pg.PGSSLMODE, 'require');
@@ -85,6 +86,7 @@ test('actual bootstrap CLI emits one guarded schema transaction then ordered nat
     '20261212000200_company_runners',
     '20261213000100_heartbeat',
     '20261213000200_workspace_transfer',
+    '20261214000100_workspace_search',
   ];
   assert.deepEqual(contract.migrations.slice(-expectedMigrations.length).map(row => row.name), expectedMigrations);
   // The seat rules Prisma cannot model reach a fresh database as the migration's own statements.
