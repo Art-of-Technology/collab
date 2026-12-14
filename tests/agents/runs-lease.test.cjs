@@ -374,26 +374,30 @@ test('runs: checkout, the lease, lost runs and who may clear them', async t => {
     assert.equal((await checkout(personToken, target))[0], 200);
   });
 
+  const waitForBlocked = async (tx, pid, lock = '') => {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      await tx.$executeRaw`SELECT pg_stat_clear_snapshot()`;
+      const rows = await tx.$queryRaw`SELECT pid FROM pg_locks JOIN pg_stat_activity USING (pid)
+        WHERE NOT granted AND ${pid} = ANY(pg_blocking_pids(pid)) AND query LIKE ${`%${lock}%`}`;
+      if (rows.length) return rows[0].pid;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail(`no transaction waited on backend ${pid} for ${lock}`);
+  };
+  const waitForCheckout = async (tx, lock) => {
+    const [{ pid }] = await tx.$queryRaw`SELECT pg_backend_pid() AS pid`;
+    return waitForBlocked(tx, pid, lock);
+  };
+
   /** Holds `change` open in a transaction, starts a checkout, shows it waits on `lock`, then lets the change commit. */
   const during = async (change, lock, target, by) => {
-    let release, ready;
-    const held = new Promise(resolve => { release = resolve; }), locked = new Promise(resolve => { ready = resolve; });
-    const competing = raw.$transaction(async tx => { await change(tx); ready(); await held; }, { timeout: 15000 });
-    await locked;
-    const taking = checkout(by.token, target);
-    try {
-      const deadline = Date.now() + 5000;
-      let blocked = false;
-      while (!blocked && Date.now() < deadline) {
-        const rows = await raw.$queryRaw`SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE ${`%${lock}%`} AND pid <> pg_backend_pid()`;
-        blocked = rows.length > 0;
-        if (!blocked) await new Promise(resolve => setTimeout(resolve, 20));
-      }
-      assert.ok(blocked, `the checkout waits on ${lock}`);
-    } finally {
-      release();
-      await competing;
-    }
+    let taking;
+    await raw.$transaction(async tx => {
+      await change(tx);
+      taking = checkout(by.token, target);
+      await waitForCheckout(tx, lock);
+    }, { timeout: 15000 });
     return taking;
   };
 
@@ -562,11 +566,30 @@ test('runs: checkout, the lease, lost runs and who may clear them', async t => {
       select: { id: true, name: true, kind: true } });
     const token = 'collab_' + name;
     await raw.appToken.create({ data: { appId: 'agent-app', workspaceId: 'w', userId: shared.userId, runnerId: runner.id,
-      accessToken: Buffer.from(token).toString('base64'), scopes } });
+      accessToken: Buffer.from(token).toString('base64'), scopes, tokenExpiresAt: new Date(Date.now() + 3_600_000) } });
     return { runner, token };
   };
   const local = await runnerToken('local', 'person', person);
   const pool = await runnerToken('stech-pool-1', 'company', null);
+
+  await t.test('a trial checkout leaves the runner available to a token renewal holding the seat account', async () => {
+    const trial = await runnerToken('renewal', 'company', null, shared.id);
+    const target = await issue(shared);
+    let taking;
+    const renewed = await tokens.createAgentToken({
+      workspaceId: 'w', actorId: shared.userId, name: shared.name, access: 'write', expiresInDays: 30, runnerId: trial.runner.id,
+      seat: async tx => {
+        taking = checkout(trial.token, target);
+        await waitForCheckout(tx);
+        await tx.$queryRaw`SELECT id FROM "AgentRunner" WHERE id = ${trial.runner.id} FOR SHARE NOWAIT`;
+      },
+    });
+    assert.ok(renewed.token);
+    const [status, { run }] = await taking;
+    assert.equal(status, 200);
+    assert.equal((await stored(run.id)).runnerId, trial.runner.id);
+    assert.equal((await act(renewed.token, run.id, 'renew'))[0], 200);
+  });
 
   await t.test('a trial waits for the owner leaving, then refuses the checkout without spending it', async () => {
     const trial = await runnerToken('owner-leaving', 'company', null, shared.id);
@@ -577,6 +600,156 @@ test('runs: checkout, the lease, lost runs and who may clear them', async t => {
       assert.equal((await raw.agentRunner.findUniqueOrThrow({ where: { id: trial.runner.id } })).trialUsedAt, null);
       assert.equal(await raw.agentRun.count({ where: { issueId: target.id } }), 0);
     } finally { await change(raw, true); }
+  });
+
+  await t.test('a waiting trial starts once only if the outgoing owner becomes an active member', async () => {
+    const trial = await runnerToken('owner-transfer', 'company', null, shared.id);
+    const target = await issue(shared);
+    const member = { workspaceId: 'w', userId: owner };
+    const setOwner = (db, ownerId) => db.workspace.update({ where: { id: 'w' }, data: { ownerId } });
+    assert.equal(await raw.workspaceMember.count({ where: member }), 0);
+    await raw.agentSeat.update({ where: { id: shared.id }, data: { ownerId: owner } });
+    try {
+      await refused(during(tx => setOwner(tx, person), '"Workspace"%FOR SHARE', target, trial), 403, 'runner_trial_scope');
+      assert.equal((await raw.agentRunner.findUniqueOrThrow({ where: { id: trial.runner.id } })).trialUsedAt, null);
+      assert.equal(await raw.agentRun.count({ where: { issueId: target.id } }), 0);
+
+      await setOwner(raw, owner);
+      const [status, { run }] = await during(async tx => {
+        await setOwner(tx, person);
+        await tx.workspaceMember.create({ data: { ...member, role: 'OWNER', status: true } });
+      }, '"Workspace"%FOR SHARE', target, trial);
+      assert.equal(status, 200);
+      assert.equal(run.issueId, target.id);
+      assert.ok((await raw.agentRunner.findUniqueOrThrow({ where: { id: trial.runner.id } })).trialUsedAt);
+      await refused(checkout(trial.token, target), 409, 'runner_trial_used');
+      assert.equal(await raw.agentRun.count({ where: { runnerId: trial.runner.id } }), 1);
+    } finally {
+      await setOwner(raw, owner);
+      await raw.workspaceMember.deleteMany({ where: member });
+      await raw.agentSeat.update({ where: { id: shared.id }, data: { ownerId: person } });
+    }
+  });
+
+  await t.test('a trial rechecks both the seat account and the presented token after a concurrent revocation', async () => {
+    for (const revoke of [false, true]) {
+      const trial = await runnerToken(revoke ? 'token-revoked' : 'seat-disabled', 'company', null, shared.id);
+      const target = await issue(shared);
+      const member = { workspaceId: 'w', userId: shared.userId };
+      let taking;
+      try {
+        await raw.$transaction(async tx => {
+          await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${shared.userId} FOR UPDATE`;
+          taking = checkout(trial.token, target);
+          await waitForCheckout(tx, '"User"%FOR KEY SHARE');
+          if (revoke) await tx.appToken.updateMany({ where: { runnerId: trial.runner.id }, data: { isRevoked: true } });
+          else await tx.workspaceMember.updateMany({ where: member, data: { status: false } });
+        }, { timeout: 15000 });
+        await refused(taking, 403, 'runner_trial_scope');
+        assert.equal((await raw.agentRunner.findUniqueOrThrow({ where: { id: trial.runner.id } })).trialUsedAt, null);
+        assert.equal(await raw.agentRun.count({ where: { issueId: target.id } }), 0);
+      } finally {
+        if (!revoke) await raw.workspaceMember.updateMany({ where: member, data: { status: true } });
+      }
+    }
+  });
+
+  for (const [field, changed, original] of [
+    ['isSystemApp', false, true],
+    ['status', 'SUSPENDED', 'PUBLISHED'],
+    ['slug', 'renamed-agent', 'collab-agent'],
+  ]) {
+    await t.test(`a trial waits for the agent app's ${field} change and refuses checkout without spending it`, async () => {
+      const trial = await runnerToken('app-' + field, 'company', null, shared.id);
+      const target = await issue(shared);
+      const change = (db, value) => db.app.update({ where: { id: 'agent-app' }, data: { [field]: value } });
+      try {
+        await refused(during(tx => change(tx, changed), '"App"%FOR SHARE', target, trial), 403, 'runner_trial_scope');
+        assert.equal((await raw.agentRunner.findUniqueOrThrow({ where: { id: trial.runner.id } })).trialUsedAt, null);
+        assert.equal(await raw.agentRun.count({ where: { issueId: target.id } }), 0);
+        assert.equal(await statusOf(target), target.statusId);
+      } finally { await change(raw, original); }
+      assert.equal((await checkout(trial.token, target))[0], 200);
+    });
+  }
+
+  await t.test('an insert referencing the parent can finish while a trial waits for the project', async () => {
+    const trial = await runnerToken('child-insert', 'company', null, shared.id);
+    const target = await issue(shared);
+    let taking;
+    await raw.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM "Project" WHERE id = ${A} FOR UPDATE`;
+      taking = checkout(trial.token, target);
+      await waitForCheckout(tx, '"Project"%FOR SHARE');
+      // The child holds a key share on its parent until commit.
+      await tx.issue.create({ data: { workspaceId: 'w', projectId: A, parentId: target.id, title: 'Child',
+        issueKey: 'K-' + ++count, statusId: A + '-to_do' } });
+    }, { timeout: 15000 }).catch(async error => {
+      // A failed insert releases the project lock. Let checkout settle before
+      // afterEach stops open runs, even on the regression path.
+      await Promise.allSettled([taking]);
+      throw error;
+    });
+    const [status, { run }] = await taking;
+    assert.equal(status, 200);
+    assert.equal((await stored(run.id)).runnerId, trial.runner.id);
+  });
+
+  const mode = load('src/lib/agent-mode.ts', { ...deps, '@/lib/agent-handoffs': handoffs }, { Date });
+  const claimant = await raw.agentRegistration.create({ data: { workspaceId: 'w', userId: person, name: 'worker' } });
+  for (const first of ['checkout', 'carry-over']) {
+    await t.test(`trial checkout and mode carry-over complete when ${first} gets the project first`, async () => {
+      const trial = await runnerToken('mode-' + first, 'company', null, shared.id);
+      const target = await issue(person);
+      await raw.agentHandoff.create({ data: { workspaceId: 'w', issueId: target.id, sourceKey: target.id,
+        status: 'claimed', content: 'Work in progress', claimedById: claimant.id, claimedOnce: true } });
+      const preview = await mode.agentModeState(prisma, A);
+      assert.ok(preview.claims.some(claim => claim.issueId === target.id));
+      assert.equal(preview.carryTo.userId, devA.userId);
+      if (first === 'checkout') await raw.issue.update({ where: { id: target.id }, data: { assigneeId: shared.userId } });
+      const carry = () => mode.setAgentMode({ workspaceId: 'w', projectId: A, actorId: owner, mode: 'seats',
+        carryOver: [target.id] }).catch(error => error);
+      let taking, switching;
+      try {
+        await raw.$transaction(async tx => {
+          await tx.$queryRaw`SELECT id FROM "Project" WHERE id = ${A} FOR UPDATE`;
+          if (first === 'checkout') taking = checkout(trial.token, target);
+          else switching = carry();
+          const firstPid = await waitForCheckout(tx, '"Project"');
+          if (first === 'checkout') switching = carry();
+          else taking = checkout(trial.token, target);
+          await waitForBlocked(tx, firstPid, 'pg_advisory_xact_lock');
+        }, { timeout: 15000 });
+        const [reply, result] = await Promise.all([taking, switching]);
+        const { trialUsedAt } = await raw.agentRunner.findUniqueOrThrow({ where: { id: trial.runner.id } });
+        if (first === 'checkout') {
+          assert.equal(reply[0], 200);
+          assert.equal(result.code, 'invalid_request');
+          assert.ok(trialUsedAt);
+          assert.equal(await raw.agentRun.count({ where: { issueId: target.id, runnerId: trial.runner.id } }), 1);
+        } else {
+          assert.equal(result.mode, 'seats');
+          assert.equal((await raw.issue.findUniqueOrThrow({ where: { id: target.id } })).assigneeId, devA.userId);
+          await refused(reply, 403, 'not_assigned');
+          assert.equal(trialUsedAt, null);
+          assert.equal(await raw.agentRun.count({ where: { issueId: target.id } }), 0);
+        }
+      } finally {
+        await Promise.allSettled([taking, switching]);
+        if (first === 'carry-over') await raw.project.update({ where: { id: A }, data: { agentMode: 'handoffs', agentSwitchedAt: null } });
+      }
+    });
+  }
+
+  await t.test('a trial cannot start in a project the issue moved to during checkout', async () => {
+    const trial = await runnerToken('project-move', 'company', null, shared.id);
+    const target = await issue(person, { project: B });
+    await refused(during(tx => tx.issue.update({ where: { id: target.id }, data: {
+      projectId: A, statusId: A + '-to_do', assigneeId: shared.userId,
+    } }), '"Issue"%FOR NO KEY UPDATE', target, trial), 403, 'runner_trial_scope');
+    assert.equal((await raw.agentRunner.findUniqueOrThrow({ where: { id: trial.runner.id } })).trialUsedAt, null);
+    assert.equal(await raw.agentRun.count({ where: { issueId: target.id } }), 0);
+    assert.equal((await checkout(trial.token, target))[0], 200);
   });
 
   await t.test('only the authenticated runner spends its trial when three runners share a seat', async () => {

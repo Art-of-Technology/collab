@@ -5,6 +5,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const { createHash } = require('node:crypto');
+const { databaseFromSchema, seatsDatabase } = require('../agents/seats-db.cjs');
 const root = path.resolve(__dirname, '../..');
 const schemaSql = 'CREATE TABLE "GeneratedFixture" (id INTEGER);';
 
@@ -20,12 +21,12 @@ test('bootstrap contract matches the actual schema and complete migration histor
 test('the bootstrap recipe pins the new migration', () => {
   const sha = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   const contract = JSON.parse(fs.readFileSync(path.join(root, 'prisma/bootstrap-contract.json'), 'utf8'));
-  for (const name of ['20261125000200_manage_agents_permission', '20261125000300_manage_agents_rows']) {
+  for (const name of ['20261125000200_manage_agents_permission', '20261125000300_manage_agents_rows', '20261214000100_workspace_search']) {
     assert.equal(contract.migrations.find(row => row.name === name)?.sha256, sha(path.join(root, 'prisma/migrations', name, 'migration.sql')), name);
   }
 });
 
-function fixture(t) {
+function fixture(t, generatedSql = schemaSql) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'collab-bootstrap-recipe-'));
   for (const name of ['scripts', 'prisma/migrations']) fs.mkdirSync(path.join(dir, name), { recursive: true });
   fs.copyFileSync(path.join(root, 'scripts/bootstrap-empty-database.mjs'), path.join(dir, 'scripts/bootstrap-empty-database.mjs'));
@@ -43,7 +44,7 @@ child.spawnSync = (command, args, options) => {
   fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify(calls));
   if (command === 'psql' && ['ENOENT', 'ETIMEDOUT'].includes(process.env.FIXTURE_PSQL)) return { status: null, stdout: null, stderr: null, error: { code: process.env.FIXTURE_PSQL } };
   if (command === 'psql') return { status: process.env.FIXTURE_PSQL === 'lost' ? 74 : process.env.FIXTURE_PSQL === 'nonempty' ? 1 : 0, stderr: process.env.FIXTURE_PSQL === 'nonempty' ? 'COLLAB_BOOTSTRAP_DATABASE_NOT_EMPTY' : '' };
-  if (args[2] === 'diff') return { status: process.env.FIXTURE_DIFF === 'fail' ? 1 : 0, stdout: ${JSON.stringify(schemaSql)} };
+  if (args[2] === 'diff') return { status: process.env.FIXTURE_DIFF === 'fail' ? 1 : 0, stdout: ${JSON.stringify(generatedSql)} };
   if (args[2] === 'resolve') return { status: process.env.FIXTURE_RESOLVE === 'fail' ? 1 : 0 };
   throw new Error('Unexpected process');
 };
@@ -69,6 +70,7 @@ test('actual bootstrap CLI emits one guarded schema transaction then ordered nat
   assert.equal(result.status, 0, result.stderr); assert.equal(result.calls.length, contract.migrations.length + 2);
   assert.deepEqual(result.calls[0].args.slice(1, 4), ['migrate', 'diff', '--from-empty']);
   const apply = result.calls[1]; assert.equal(apply.command, 'psql');
+  assert.match(apply.input, /CREATE INDEX wssearch_agentrun_fts/);
   assert.deepEqual(apply.args, ['-X', '-q', '-w', '-v', 'ON_ERROR_STOP=1', '--file=-']);
   assert.equal(apply.pg.PGHOST, '127.0.0.1'); assert.equal(apply.pg.PGDATABASE, 'empty'); assert.equal(apply.pg.PGHOSTADDR, undefined);
   assert.equal(apply.pg.PGSSLMODE, 'require');
@@ -86,6 +88,7 @@ test('actual bootstrap CLI emits one guarded schema transaction then ordered nat
     '20261213000100_heartbeat',
     '20261213000200_workspace_transfer',
     '20261213000600_company_runner_trial',
+    '20261214000100_workspace_search',
   ];
   assert.deepEqual(contract.migrations.slice(-expectedMigrations.length).map(row => row.name), expectedMigrations);
   // The seat rules Prisma cannot model reach a fresh database as the migration's own statements.
@@ -95,13 +98,6 @@ test('actual bootstrap CLI emits one guarded schema transaction then ordered nat
     assert.ok(statement?.includes(' WHERE ') && apply.input.includes(statement), `${name} is created at bootstrap`);
   }
   assert.ok(apply.input.includes('CREATE UNIQUE INDEX "ProjectStatus_one_default" ON "ProjectStatus" ("projectId") WHERE "isDefault";'));
-  for (const rule of ['AgentRunner_kind_check', 'AgentSeatRoom_room_check', 'AgentRun_one_live_per_seat']) {
-    assert.ok(apply.input.includes('"' + rule + '"'), rule + ' is created at bootstrap');
-  }
-  const trial = fs.readFileSync(path.join(root, 'prisma/migrations/20261213000600_company_runner_trial/migration.sql'), 'utf8');
-  const trialRules = trial.slice(trial.indexOf('ALTER TABLE "AgentRunner" ADD CONSTRAINT'), -'COMMIT;\n'.length);
-  assert.ok(trialRules.includes('CREATE TRIGGER "guard_runner_trial"') && apply.input.includes(trialRules),
-    'empty install matches the migration chain for runner trial rules');
   const workspaceSeats = fs.readFileSync(path.join(root, 'prisma/migrations/20261126000100_seat_without_project/migration.sql'), 'utf8');
   const workspaceDefault = workspaceSeats.split('\n').find(line => line.startsWith('CREATE UNIQUE INDEX "AgentSeat_one_workspace_default"'));
   assert.ok(workspaceDefault?.includes(' WHERE ') && apply.input.includes(workspaceDefault), 'AgentSeat_one_workspace_default is created at bootstrap');
@@ -114,6 +110,97 @@ test('actual bootstrap CLI emits one guarded schema transaction then ordered nat
   assert.ok(finishTracking.includes('CREATE TRIGGER "track_issue_finish"') && apply.input.includes(finishTracking));
   assert.deepEqual(result.calls.slice(2).map(call => call.args.at(-1)), contract.migrations.map(row => row.name));
   assert.ok(result.calls.slice(2).every(call => call.args[2] === 'resolve' && call.args.at(-2) === '--applied'));
+});
+
+function freshRunnerDatabase(t) {
+  return databaseFromSchema(({ schema, psql }) => {
+    const result = fixture(t, schema).run();
+    assert.equal(result.status, 0, result.stderr);
+    const apply = result.calls[1];
+    assert.equal(apply.command, 'psql');
+    psql(apply.input);
+  });
+}
+
+test('empty install matches the migration chain', async t => {
+  const fresh = await freshRunnerDatabase(t);
+  t.after(fresh.stop);
+  const migrated = await seatsDatabase();
+  t.after(migrated.stop);
+  // Compare what PostgreSQL installed, including trigger state and the function it actually calls.
+  const catalog = db => db.prisma.$queryRaw`
+    SELECT 'constraint' AS kind, conname::text AS name, pg_get_constraintdef(oid) AS definition
+      FROM pg_constraint WHERE conrelid = '"AgentRunner"'::regclass
+    UNION ALL
+    SELECT 'trigger', tgname::text, tgenabled::text || ' ' || pg_get_triggerdef(oid)
+      FROM pg_trigger WHERE tgrelid = '"AgentRunner"'::regclass AND NOT tgisinternal
+    UNION ALL
+    SELECT 'function', p.proname::text, pg_get_functiondef(p.oid)
+      FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+      WHERE t.tgrelid = '"AgentRunner"'::regclass AND NOT t.tgisinternal
+    ORDER BY 1, 2, 3`;
+  const expected = await catalog(migrated);
+  for (const [kind, name] of [['constraint', 'AgentRunner_trial_check'], ['trigger', 'guard_runner_trial'], ['function', 'guard_runner_trial']]) {
+    assert.ok(expected.some(row => row.kind === kind && row.name === name), `missing ${kind} ${name} after migration`);
+  }
+  assert.deepEqual(await catalog(fresh), expected);
+});
+
+test('fresh bootstrap enforces company runner limits and keeps the trial seat and first use', async t => {
+  const { prisma, stop } = await freshRunnerDatabase(t);
+  t.after(stop);
+  await prisma.user.createMany({ data: [{ id: 'owner' }, { id: 'agent' }] });
+  await prisma.workspace.createMany({ data: ['w', 'other'].map(id => ({ id, name: id, slug: id, ownerId: 'owner' })) });
+  await prisma.project.create({ data: { id: 'p', workspaceId: 'w', name: 'Project', slug: 'p', issuePrefix: 'P' } });
+  await prisma.agentSeat.create({ data: {
+    id: 'a', workspaceId: 'w', projectId: 'p', userId: 'agent', name: 'Agent', role: 'developer', byRunner: true,
+  } });
+  await prisma.issue.createMany({ data: ['P-1', 'P-2'].map(id => ({ id, issueKey: id, workspaceId: 'w', projectId: 'p', title: id })) });
+
+  const select = { trialSeatId: true, trialUsedAt: true };
+  const create = data => prisma.agentRunner.create({ data: { id: 'r', name: 'Runner', credentialHash: 'example', ...data }, select });
+  const update = data => prisma.agentRunner.update({ where: { id: 'r' }, data, select });
+  const company = { kind: 'company', workspaceId: 'w', admittedAt: new Date('2026-12-13T11:00:00Z') };
+  const trial = { ...company, trialSeatId: 'a' };
+  const used = new Date('2026-12-13T12:00:00.123Z');
+  for (const invalid of [{ kind: 'other' }, { ownerId: 'owner' }, { workspaceId: null }]) {
+    await assert.rejects(create({ ...company, ...invalid }), /AgentRunner_kind_check/);
+  }
+  for (const invalid of [
+    { kind: 'person', ownerId: 'owner' }, { admittedAt: null }, { trialSeatId: '' },
+    { trialSeatId: ' ' }, { trialSeatId: null, trialUsedAt: used },
+  ]) {
+    await assert.rejects(create({ ...trial, ...invalid }), /AgentRunner_trial_check/);
+  }
+  const unscoped = { trialSeatId: null, trialUsedAt: null };
+  assert.deepEqual(await create({ ...company, id: 'general', credentialHash: 'general' }), unscoped);
+  assert.deepEqual(await create({ id: 'personal', credentialHash: 'personal', workspaceId: 'w', ownerId: 'owner' }), unscoped);
+  assert.deepEqual(await create({}), unscoped);
+  assert.deepEqual(await update(trial), { trialSeatId: 'a', trialUsedAt: null });
+  for (const change of [{ trialSeatId: null }, { trialSeatId: 'b' }, { workspaceId: 'other' }]) {
+    await assert.rejects(update(change), /23514/);
+  }
+
+  const room = { seatId: 'a', runnerId: 'r', at: used };
+  for (const value of [-1, 101]) {
+    await assert.rejects(prisma.agentSeatRoom.create({ data: { ...room, room: value } }), /AgentSeatRoom_room_check/);
+  }
+  await prisma.agentSeatRoom.create({ data: { ...room, room: 100 } });
+  const run = (issueId, state) => prisma.agentRun.create({ data: {
+    workspaceId: 'w', seatId: 'a', runnerId: 'r', issueId, userId: 'agent', runner: 'test', generation: 'g', state,
+  } });
+  await run('P-1', 'running');
+  await assert.rejects(run('P-2', 'waiting'), { code: 'P2002' });
+  const consumed = { trialSeatId: 'a', trialUsedAt: used };
+  assert.deepEqual(await update({ trialUsedAt: used }), consumed);
+  assert.deepEqual(await update(consumed), consumed);
+  await prisma.issue.delete({ where: { id: 'P-1' } });
+  assert.equal(await prisma.agentRun.count(), 0);
+  await prisma.agentSeat.delete({ where: { id: 'a' } });
+  await assert.rejects(update(unscoped), /23514/);
+  await assert.rejects(update({ trialUsedAt: null }), /23514/);
+  await assert.rejects(update({ trialUsedAt: new Date(used.getTime() + 1) }), /23514/);
+  assert.deepEqual(await update({ removedAt: new Date() }), consumed);
 });
 
 for (const change of ['schema', 'migration', 'added-history', 'removed-history', 'cli']) test(`changed ${change} refuses before generation or connection`, t => {

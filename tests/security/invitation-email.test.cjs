@@ -1,6 +1,10 @@
 const { assert, test, load, readFileSync, resolve } = require('./helpers.cjs');
 const yaml = require('js-yaml');
 
+// A domain verified in the Resend account: a sender on any other domain is refused with 403.
+const DEFAULT_SENDER = 'Collab <collab@updates.weezboo.com>';
+
+// `response` may be a function that answers each request with the next response.
 function fixture({ env = {}, response = new Response(JSON.stringify({ id: 'email-1' }), { status: 200 }), failure } = {}) {
   const calls = [];
   const logs = [];
@@ -10,7 +14,7 @@ function fixture({ env = {}, response = new Response(JSON.stringify({ id: 'email
     process: { env: { RESEND_API_KEY: 'test-resend-key', NEXT_PUBLIC_APP_URL: 'https://collab.example.test', ...env } },
     URL, AbortSignal,
     console: { error: (...args) => logs.push(args) },
-    fetch: async (...args) => { calls.push(args); if (failure) throw failure; return response; },
+    fetch: async (...args) => { calls.push(args); if (failure) throw failure; return typeof response === 'function' ? response() : response; },
   });
   return { ...api, calls, logs };
 }
@@ -26,10 +30,24 @@ test('shared email sender uses Resend and the authorized Collab address', async 
   assert.equal(options.method, 'POST');
   assert.equal(options.headers.Authorization, 'Bearer test-resend-key');
   const body = JSON.parse(options.body);
-  assert.equal(body.from, 'Collab <collab@weezboo.com>');
+  assert.equal(body.from, DEFAULT_SENDER);
   assert.deepEqual(body.to, ['recipient@example.test']);
   assert.equal(body.text, 'Ready');
   assert.ok(options.signal instanceof AbortSignal);
+});
+
+test('the default sender is on updates.weezboo.com', async () => {
+  // What a new deployment copies: the example shows the address Collab falls back to.
+  const example = /^EMAIL_FROM="([^"]+)"$/m.exec(readFileSync(resolve(__dirname, '../../.env.example'), 'utf8'))?.[1];
+  assert.equal(example, DEFAULT_SENDER);
+  // Not set, and set to nothing, as the Swarm file forwards it when the deployment leaves it out.
+  for (const EMAIL_FROM of [undefined, '', '   ']) {
+    const f = fixture({ env: { EMAIL_FROM } });
+    const result = await f.sendEmail({ to: 'recipient@example.test', subject: 'Notification', html: '<p>Ready</p>' });
+    assert.equal(result.success, true);
+    assert.equal(f.calls.length, 1);
+    assert.equal(JSON.parse(f.calls[0][1].body).from, example);
+  }
 });
 
 test('shared email sender only includes caller-supplied plain text', async () => {
@@ -65,7 +83,98 @@ test('Swarm service forwards the Resend key and leaves the default sender to the
   const f = fixture({ env: { EMAIL_FROM: '' } });
   const result = await f.sendEmail({ to: 'recipient@example.test', subject: 'Invite', html: '<p>Invite</p>' });
   assert.equal(result.success, true);
-  assert.equal(JSON.parse(f.calls[0][1].body).from, 'Collab <collab@weezboo.com>');
+  assert.equal(JSON.parse(f.calls[0][1].body).from, DEFAULT_SENDER);
+});
+
+// A refused send: Resend's answer, what was sent, and the one line it must leave.
+const token = '7f3c9a51e2d84b06a5c7';
+const url = `https://collab.example.test/workspace-invitation/${token}`;
+const email = { to: 'recipient@example.test', subject: 'Private subject', html: `<p>Accept: ${url}</p>`, text: 'Private text' };
+const refused = 'The email service did not accept the message. Please retry from workspace invitations.';
+const lines = f => f.logs.map(([line, fields]) => [line, { ...fields }]);
+const send = async (status, answer, logged, sent = email, env = {}) => {
+  const f = fixture({ env, response: answer instanceof Response ? answer : new Response(answer, { status }) });
+  const result = await f.sendEmail(sent);
+  assert.equal(result.success, false, answer);
+  assert.equal(result.error, refused, answer);
+  assert.equal(f.calls.length, 1, 'no automatic resend after rejection');
+  // One line, with these fields and no other.
+  assert.deepEqual(lines(f), [['Resend email request failed', logged]], String(answer));
+};
+
+test("a refused send logs the status and Resend's error name, never its message", async () => {
+  // Resend's message is free text. It may repeat what it was sent, such as the subject, the token of a link or the
+  // recipient, in another case and inside a longer word. So it is never logged, and nor is any other part of the answer.
+  // The name is logged only when Resend documents it, so it is one of its own names and no value that was sent.
+  // A name that is logged: with a message and without one, whatever else the answer holds.
+  for (const [status, answer, name] of [
+    // What Resend answers when the sender's domain is not verified.
+    [403, '{"statusCode":403,"name":"validation_error","message":"The `weezboo.com` domain is not verified. Please, add and verify your domain."}',
+      'validation_error'],
+    // A message that repeats the subject, a token inside a longer word, the recipient and the key, each in another case.
+    [422, JSON.stringify({ name: 'validation_error', message: 'Rejected xx7F3C9A51E2Dyy for RECIPIENT@EXAMPLE.TEST, "PRIVATE SUBJECT", key TEST-RESEND-KEY.' }),
+      'validation_error'],
+    [422, '{"name":"validation_error"}', 'validation_error'],
+    [401, '{"name":"missing_api_key"}', 'missing_api_key'],
+    [500, '{"statusCode":500,"name":"application_error","requestId":"private request id"}', 'application_error'],
+  ]) {
+    await send(status, answer, { status, name });
+  }
+  // Only the status is logged when the answer holds no name Resend documents: another kind of name, a code it does not
+  // document, no name, a body that is not JSON or a body that cannot be read.
+  for (const [status, answer, sent = email, env = {}] of [
+    // Digits, capitals, a space, other characters, nothing, or more than 64 characters.
+    [422, '{"name":"validation_error2"}'], [422, '{"name":"7f3c9a51e2d"}'], [422, '{"name":"Validation_Error"}'],
+    [422, '{"name":"validation error"}'], [422, '{"name":"validation-error"}'], [422, '{"name":"recipient@example.test"}'],
+    [422, `{"name":"${'a'.repeat(65)}"}`], [422, '{"name":""}'],
+    // A code Resend does not document, short and long.
+    [422, '{"name":"unlisted_name"}'], [422, `{"name":"${'a'.repeat(64)}"}`],
+    // A name that is not text.
+    [422, '{"name":123}'], [422, '{"name":["validation_error"]}'], [422, '{"name":null}'],
+    [422, '{"message":"private provider detail"}'], [422, '{}'], [422, 'null'], [422, 'not JSON'], [502, ''],
+    [502, new Response(new ReadableStream({ start(controller) { controller.error(new Error('private provider detail')); } }), { status: 502 })],
+    // A name that is a value that was sent, when each is a short code: the key, the subject and a body.
+    [422, '{"name":"collab_updates_weezboo"}', email, { RESEND_API_KEY: 'collab_updates_weezboo' }],
+    [422, '{"name":"collab_updates_weezboo"}', email, { RESEND_API_KEY: 'Collab_Updates_Weezboo' }],
+    [422, '{"name":"daily_summary"}', { ...email, subject: 'daily_summary' }],
+    [422, '{"name":"daily_summary"}', { ...email, subject: 'Daily_Summary' }],
+    [422, '{"name":"daily_summary"}', { ...email, text: 'daily_summary' }],
+    [422, '{"name":"daily_summary"}', { ...email, html: 'daily_summary' }],
+  ]) {
+    await send(status, answer, { status }, sent, env);
+  }
+});
+
+// The names Resend documents for an error, as its reference lists them (https://resend.com/docs/api-reference/errors).
+const DOCUMENTED_NAMES = [
+  'application_error', 'concurrent_idempotent_requests', 'daily_quota_exceeded', 'daily_search_quota_exceeded',
+  'dns_lookup_failed', 'email_above_quota', 'forge_not_enabled', 'forge_unavailable', 'invalid_attachment',
+  'invalid_idempotency_key', 'invalid_idempotent_request', 'invalid_parameter', 'invalid_permission',
+  'method_not_allowed', 'missing_api_key', 'missing_required_field', 'missing_required_parameter',
+  'monthly_quota_exceeded', 'not_found', 'rate_limit_exceeded', 'resource_in_use', 'resource_locked',
+  'restricted_api_key', 'return_path_unavailable', 'service_unavailable', 'suspended_api_key', 'validation_error',
+];
+
+test('a name is logged only when Resend documents it, so nothing that was sent can be on the line', async () => {
+  // A rule that compares the name with what was sent cannot be closed: a review found the subject `ab` inside the name
+  // `a_x_b`. So the card author ruled on 13 December that no value that was sent is compared at all. The name is logged
+  // only when it is one Resend documents, and what is logged is that name from the source.
+  // Every name Resend documents is logged, whatever was sent. Here each value sent is such a name as well.
+  const sent = { to: 'not_found@example.test', subject: 'validation_error', html: '<p>application_error</p>', text: 'missing_api_key' };
+  for (const name of DOCUMENTED_NAMES) {
+    await send(403, `{"statusCode":403,"name":"${name}","message":"private provider detail"}`, { status: 403, name }, sent, { RESEND_API_KEY: 'restricted_api_key' });
+  }
+  // Only the status is logged for any other name, whatever was sent.
+  for (const [answer, values = email] of [
+    // The subject `ab`, with another letter between its two. And a documented name with other letters in it or around it.
+    ['{"name":"a_x_b"}', { ...email, subject: 'ab' }],
+    ['{"name":"validation_error_x"}'], ['{"name":"x_validation_error"}'], ['{"name":"valid_ation_error"}'],
+    ['{"name":"validationerror"}'], ['{"name":"validation__error"}'],
+    // A code Resend does not document, short and long.
+    ['{"name":"unlisted_name"}'], [`{"name":"${'a'.repeat(64)}"}`],
+  ]) {
+    await send(422, answer, { status: 422 }, values);
+  }
 });
 
 test('unsuccessful headers report rejection without leaking provider details or retrying', async () => {
