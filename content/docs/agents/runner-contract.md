@@ -6,7 +6,7 @@ A runner is the program that starts a session for each issue of a seat. Collab d
 
 ## Before you start
 
-- Every call is under `/api/apps/auth` on the Collab server and carries the seat's token: `Authorization: Bearer TOKEN`.
+- The [eight seat calls](#the-calls) use `/api/apps/auth` and carry the seat's token in `Authorization: Bearer TOKEN`. For pairing and token delivery, see [A runner fetches its seats](#a-runner-fetches-its-seats).
 - The token needs the scopes `issues:read` and `issues:write`.
 - A success is HTTP 200 with a JSON body, also for a checkout and a new request.
 - An error is `{ "error": "<code>", "error_description": "<text>" }`. Some errors add keys, named below.
@@ -532,6 +532,8 @@ A seat's status change, assignment, comment, mention and ack can now reach peopl
 
 For a company runner, `POST /api/runner/seats` sets `runner.kind` to `company` and `runner.ownerId` to null. Use the `ownerId` on each seat, including held seats and responses with a `problem`. Two seats on the same runner can have different owners. A personal response still identifies its owner with `runner.ownerId`.
 
+Validate the reply before updating stored tokens. Leave them unchanged if the reply is incomplete, a required owner ID is missing or a seat names a different owner from its personal runner.
+
 Collab can return a seat with a null `project` for work across a workspace. A runner that needs a project key must skip that seat. See the [seat selection steps for the first Stech pool test](/docs/agents/admit-a-runner#first-stech-pool-test).
 
 For a [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial), the response adds `runner.trial` with `seatId` and `usedAt`. A null `usedAt` means the allowance is unused. The first committed checkout sets it. A response can contain at most that seat, including on refresh or renewal. An empty list never authorizes a substitute.
@@ -552,7 +554,7 @@ A runner can get its seats' tokens from Collab instead of having them entered by
 2. Call `seats` about once a minute, not more often. Until a person has typed the code into Collab it answers `403 runner_pending`.
 3. Keep each token you are given. Send the ids of the tokens you hold as `have` on every call: `{"have":[]}` only while you hold none, because every new token costs the server work.
 4. When an answer carries a token for a seat you already have one for, that is a renewal: start using the new one. The token it replaces ends on your first request with the new one.
-5. When a seat is no longer in the answer, stop running it and delete its token.
+5. When a valid reply omits a seat, stop running it and delete its token. This also applies when `seats` is empty.
 6. To report room, add `state` and `rooms` to the same call: see [Report room](#report-room).
 7. Before the machine is deleted on purpose, call `goodbye` as the last act.
 

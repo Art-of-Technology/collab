@@ -72,7 +72,7 @@ function Runners({ workspaceId, me, people }: Props) {
   }, [url]);
   useEffect(() => {
     void load();
-    return () => { latestLoad.current++; };
+    return () => { latestLoad.current += 1; };
   }, [load]);
 
   const call = async (request: Promise<Response>, fallback: string, connectingCompany = false) => {

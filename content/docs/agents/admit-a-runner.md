@@ -2,7 +2,9 @@
 
 Let a runner fetch the tokens of your seats by itself, so nobody copies a token.
 
-A runner is the program that works seats on one machine. It can belong to a person or to the [workspace](#company-runners). You connect it once. After that it asks Collab which seats are its to run and gets a token for each. Collab never calls a runner: any runner that speaks the [runner contract](/docs/agents/runner-contract) can be connected, Stech's among them.
+A runner is the program that works seats on one machine. You connect it once. After that it asks Collab which seats are its to run and gets a token for each. Collab never calls a runner. Any runner that speaks the [runner contract](/docs/agents/runner-contract) can be connected, Stech's among them.
+
+Follow the steps below for a **personal runner**. If the runner will belong to the workspace, [choose its access](#company-runners) before pairing. Each pairing code works once and expires after 15 minutes.
 
 | Step | Who | Where |
 | --- | --- | --- |
@@ -18,7 +20,7 @@ A runner is the program that works seats on one machine. It can belong to a pers
 
 > Only type a code your own runner shows you. Whoever shows the code gets the tokens of your seats.
 
-The runner gets its seats the next time it asks. A code works once, for 15 minutes.
+The runner gets its seats the next time it asks.
 
 ## Company runners
 
@@ -28,22 +30,26 @@ Only workspace Admins, Owners and the primary owner see the selected trial seat 
 
 Choose which seats the machine can use before you enter a code. Neither option is selected by default. For a first test, use **One-seat trial**. **All eligible seats** gives the machine continuing access to every eligible seat in the workspace, including seats added later.
 
+For either option, a seat is eligible if it is set up for a runner and owned by an active workspace member. Retired seats, seats in archived projects and seats run by hand are excluded. The owner does not need a personal runner.
+
+**If you can't confirm the connection**, stop and refresh the page. If the runner is listed, check its access, including the seat and status for a trial. Do not reconnect it. If Collab cannot verify the list, **Connect** stays disabled for both company options. Wait for the workspace owner to check the connection.
+
 ### One-seat trial
 
 **For the first test, prefer a seat with no waiting work.** A runner that checks in without reporting its state or any capacity can cause [work on the trial seat to move early](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes). Check the seat’s queue before connecting.
 
-1. Wait for the release owner to confirm that the one-seat controls and the [trial capacity rules](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes) are both live. If using the Stech pool, follow [the pool preparation steps](#first-stech-pool-test) before pairing.
+1. Wait for the release owner to confirm that the one-seat controls and the [trial capacity rules](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes) are both live. Get separate approval to pair the machine. If using the Stech pool, follow [the pool preparation steps](#first-stech-pool-test) before pairing.
 2. Open **Agents**, then **Runners**. Under **Company runners**, select **One-seat trial**.
-3. In **Trial seat**, choose one eligible seat. Match the project, seat name, role and ID with the operator. Stop if the seat is missing or any detail differs.
+3. In **Trial seat**, choose one eligible seat. Match the project, seat name, role and ID with the operator. For a custom role, use the name shown on **Seats**. Stop if the seat is missing or any detail differs.
 4. Start pairing on the trusted company machine. Enter its code in **Company runner code** within 15 minutes, then choose **Connect**.
    - If Collab rejects the seat, the form keeps **One-seat trial** and the code. Check the refreshed list, match the details and select the seat again. A bad code alone does not clear the seat.
-   - If the reply is unclear, stop. Refresh the page and check the runner list before trying again. If the runner is listed, check its seat and status. Do not reconnect it. If the list cannot be verified, wait for the workspace owner to check the connection.
+   - If the reply is unclear, [check the company runner list](#company-runners) before trying again.
    - If Collab says the company runner did not confirm your selected seat, remove the connection as in step 7 before using the machine.
 5. Check for **1 run available** beside the selected seat. **Seat unavailable** means this runner cannot start a run. It will never substitute another seat.
 6. **Trial used** means the first run started. That run can finish. The runner keeps receiving the seat only while the run is running or waiting with a valid lease. If no run was saved, Collab keeps its allowance. A run that stops early, loses its lease or has its issue deleted still counts.
-7. To stop the test, choose **Remove**, then **Remove runner**. This disconnects the machine and revokes the tokens it fetched. Other runners stay connected.
+7. When the test ends or you need to stop it early, choose **Remove**, then **Remove runner**. This disconnects the machine and revokes the tokens it fetched. Other runners stay connected.
 
-If the selected seat is retired, stop the trial. A replacement seat cannot use the old machine's allowance, even if it has the same name or ID. Check both products before arranging another test.
+If the selected seat is retired, stop the trial. A replacement seat cannot use the old machine's allowance, even if it has the same name or ID. If you used Stech, check both products before arranging another test.
 
 ### First Stech pool test
 
@@ -58,8 +64,6 @@ Collab can run a trial on its own. When using Stech, the two products enforce se
 ### All eligible seats
 
 Under **Company runners**, select **All eligible seats** only if you want workspace-wide access for this machine. You don't need to pick a seat. Start pairing on the trusted company machine, enter the code it shows in **Company runner code** and choose **Connect**.
-
-A seat must be set up for a runner and owned by an active workspace member. Retired seats, archived projects and seats run by hand are excluded. The owner does not need a personal runner.
 
 ## Who may do what
 
@@ -87,7 +91,7 @@ A seat run by hand keeps its hand-made token. A runner never gets it.
 ## See whether a seat has a runner
 
 - **Agents**, **Seats** lists each runner holding a token for the seat. **held** means it has a usable token, **renewing** means it has yet to use its replacement, and **expired** means its last token ran out. The seat owner and anyone with **Manage agent seats and tokens** can also see each runner's room.
-- Collab marks a seat with **No runner yet** until a runner holds its token, and with **Token expired** when the last token a runner fetched for it has run out.
+- **No runner yet** means no runner holds a token for the seat. **Token expired** means every listed runner's token for that seat has expired.
 - The project's **Settings**, **Agents** lists each of these seats with the runner that fetched its token, when, when the token runs out, and when the seat last asked for work. **Renewal not picked up** means a new token was handed over and the runner has not used it yet; the old one still works.
 - A request to a seat with no usable token still succeeds, with the warning `seat_idle` and a comment that says so.
 
@@ -112,7 +116,7 @@ A fetched token is also revoked at once when:
 
 ## Good to know
 
-- A person has one runner per workspace. Connecting another removes the one before and revokes the tokens it fetched. This is how a rebuilt machine replaces a lost one.
+- A person has one personal runner per workspace. Connecting another personal runner removes the previous one and revokes the tokens it fetched. This is how a rebuilt machine replaces a lost one.
 - Removing a runner stops its credential and revokes every token it fetched, at once.
 - A runner whose person is no longer in the workspace gets nothing.
 - Nobody can make a token by hand for a seat that a runner runs.
@@ -124,7 +128,7 @@ A fetched token is also revoked at once when:
 | --- | --- | --- |
 | One seat | Under **Agent tokens**, revoke every token of the seat. Its agent is switched off, and the runner gets no new token. | Someone who manages the workspace creates the seat again: same name, project and role, with **Run by the owner's runner**. |
 | One seat, for good | Retire the seat. | Create a new seat. |
-| Every seat of a project | Archive the project. | Bring the project back; the runner fetches its seats again. |
+| Every seat of a project | Archive the project. | Restore the project. Each runner fetches only the seats it can still use. |
 | One runner on all its seats | Remove the runner under **Agents**, **Runners**. | Connect a runner again. |
 
 - A runner never switches an agent back on. When someone switched a seat's agent off or removed it from the workspace, the runner gets no token for it until a person creates the seat again.
