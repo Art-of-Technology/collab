@@ -177,8 +177,13 @@ test('returns only field names on invalid input', () => {
   }
   // Every interface written like one is read; one that is not a supported Name@N spoils the card.
   assert.deepEqual(read(card({ produces: '- Produces: Card@1 and Plan@2.' })).card.produces, ['Card@1', 'Plan@2']);
+  // A module path is no interface.
+  assert.deepEqual(read(card({ consumes: '- Consumes: Plan@1 through `@/lib/comment-html` and `@types/node`' })).card.consumes, ['Plan@1']);
   for (const line of ['- Consumes: Zeta@1, PRIVATE@1234567', '- Produces: Zeta@1, PRIVATE@1.2', '- Produces: PRIVATE@v2',
-    '- Consumes: x.PRIVATE@1', '- Produces: Zeta@1 or PRIVATE_MARKER@1']) {
+    '- Consumes: x.PRIVATE@1', '- Produces: Zeta@1 or PRIVATE_MARKER@1',
+    // An incomplete interface, with no version or no name, beside a valid one.
+    '- Produces: Zeta@1, PRIVATE@', '- Consumes: Zeta@1 and `PRIVATE@`.', '- Produces: Zeta@1, PRIVATE@ 1', '- Consumes: Zeta@1, PRIVATE @1',
+    '- Produces: Zeta@1, @1']) {
     const malformed = read(card({ ...private_, [line.startsWith('- Consumes') ? 'consumes' : 'produces']: line }));
     onlyNames(malformed, line);
     assert.deepEqual(malformed, { ok: false, reason: 'unreadable', missing: [] }, line);
