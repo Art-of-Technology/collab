@@ -91,6 +91,39 @@ const manage = { runners: [], company: [], mayManageCompany: true, trialSeats: [
 const limited = { ...pool, seats: 1, trial: { seatId: chosen.id, usedAt: null } };
 const spent = { ...limited, seats: 0, trial: { seatId: chosen.id, usedAt: '2026-12-12T12:05:00Z' } };
 
+for (const [scope, problem, reply] of [
+  ['personal', 'an unreadable reply', undefined],
+  ['personal', 'a null reply', null],
+  ['personal', 'a blank runner ID', { runner: { ...mac, id: '  ' }, replaced: [] }],
+  ['personal', 'a missing runner ID', { runner: { name: mac.name }, replaced: [] }],
+  ['all', 'a missing replacement list', { runner: pool }],
+  ['all', 'a numeric name', { runner: { ...pool, name: 42 }, replaced: [] }],
+  ['all', 'an unnamed replacement', { runner: pool, replaced: [null] }],
+  ['trial', 'a malformed replacement list', { runner: limited, replaced: 'old' }],
+  ['trial', 'no trial confirmation', { runner: pool, replaced: [] }],
+  ['trial', 'a missing runner name', { runner: { ...limited, name: null }, replaced: [] }],
+]) {
+  test(`Connect (${scope}) keeps the code and warns after ${problem}`, async () => {
+    const root = await render([], [200, manage]);
+    try {
+      const personal = scope === 'personal', section = personal ? document : companySection();
+      if (!personal) await click(section.querySelector(`#company-${scope}`));
+      if (scope === 'trial') await choose(section.querySelector('#company-trial-seat'), chosen.id);
+      const input = section.querySelector(personal ? '#runner-code' : '#company-runner-code');
+      await type(input, 'AAAA-BBBB');
+      answers = [[201, reply], [200, manage]];
+      await click(action(section, 'Connect'));
+      assert.deepEqual(calls.map(call => call[1]), ['GET', 'POST', 'GET']);
+      assert.equal(input.value, 'AAAA-BBBB');
+      assert.deepEqual(notices.map(notice => notice.variant), ['destructive']);
+      assert.match(notices[0].description, /Connection unconfirmed|did not confirm/i);
+      assert.doesNotMatch(JSON.stringify(notices), /is connected|One run for/);
+      if (!personal) assert.equal(section.querySelector(`#company-${scope}`).checked, true);
+      if (scope === 'trial') assert.equal(section.querySelector('#company-trial-seat').value, chosen.id);
+    } finally { await React.act(async () => root.unmount()); }
+  });
+}
+
 test('a trial needs one eligible seat before Connect and an invalid code preserves the selection', async () => {
   const root = await render([], [200, manage]);
   try {
@@ -157,6 +190,61 @@ test('trial choices, preview and confirmation use the Seats role name and a rena
     assert.match(notices.at(-1).description, /QA-1 · QA Lead/);
     assert.match(section.querySelector('tbody').textContent, /QA-1 · QA Lead/);
     assert.doesNotMatch(section.textContent, /developer|QA Tester/);
+  } finally { await React.act(async () => root.unmount()); }
+});
+
+test('a renamed seat in the first successful response needs verification using the new name', async () => {
+  const qa = { ...chosen, customRole: 'QA Tester' };
+  const root = await render([], [200, { ...manage, trialSeats: [qa] }]);
+  try {
+    const section = companySection();
+    await click(section.querySelector('#company-trial'));
+    await choose(section.querySelector('#company-trial-seat'), qa.id);
+    const input = section.querySelector('#company-runner-code');
+    await type(input, 'AAAA-BBBB');
+    answers = [[201, { runner: limited, replaced: [] }],
+      [200, { ...manage, company: [limited], trialSeats: [{ ...qa, customRole: 'QA Lead' }] }]];
+    await click(action(section, 'Connect'));
+    assert.deepEqual(calls.map(call => call[1]), ['GET', 'POST', 'GET']);
+    assert.match(section.querySelector('tbody').textContent, /QA Lead/);
+    assert.match(notices.at(-1).description, /QA Lead/);
+    assert.match(notices.at(-1).description, /verify/i);
+    assert.doesNotMatch(JSON.stringify(notices), /QA Tester|One run for/);
+    assert.equal(input.value, '');
+    assert.equal(action(section, 'Connect').disabled, true);
+  } finally { await React.act(async () => root.unmount()); }
+});
+
+test('a successful response without a matching current runner and seat never confirms stale trial details', async () => {
+  for (const reply of [[0], [200, manage], [200, { ...manage, company: [limited], trialSeats: [] }],
+    [200, { ...manage, company: [pool] }], [200, { ...manage, company: [limited], mayManageCompany: false }]]) {
+    const root = await render([], [200, manage]);
+    try {
+      const section = companySection();
+      await click(section.querySelector('#company-trial'));
+      await choose(section.querySelector('#company-trial-seat'), chosen.id);
+      await type(section.querySelector('#company-runner-code'), 'AAAA-BBBB');
+      answers = [[201, { runner: limited, replaced: [] }], reply];
+      await click(action(section, 'Connect'));
+      assert.deepEqual(calls.map(call => call[1]), ['GET', 'POST', 'GET']);
+      assert.match(notices.at(-1).description, /verify|unconfirmed/i);
+      assert.doesNotMatch(JSON.stringify(notices), /One run|is connected|MCN Planner/);
+    } finally { await React.act(async () => root.unmount()); }
+  }
+});
+
+test('checkout during the connection confirms the used trial without offering another run', async () => {
+  const root = await render([], [200, manage]);
+  try {
+    const section = companySection();
+    await click(section.querySelector('#company-trial'));
+    await choose(section.querySelector('#company-trial-seat'), chosen.id);
+    await type(section.querySelector('#company-runner-code'), 'AAAA-BBBB');
+    answers = [[201, { runner: limited, replaced: [] }], [200, { ...manage, company: [spent] }]];
+    await click(action(section, 'Connect'));
+    assert.match(section.textContent, /Trial used/);
+    assert.match(notices.at(-1).description, /already used/);
+    assert.doesNotMatch(notices.at(-1).description, /One run for/);
   } finally { await React.act(async () => root.unmount()); }
 });
 

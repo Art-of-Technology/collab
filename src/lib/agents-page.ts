@@ -44,19 +44,45 @@ export async function readRunnersTab(userId: string, workspaceIdOrSlug: string) 
 export async function readSeats(userId: string, workspaceIdOrSlug: string) {
   const workspace = await prisma.workspace.findFirst({ where: postWorkspaceAccessWhere(userId, workspaceIdOrSlug), select: { id: true, slug: true } });
   if (!workspace) return null;
-  const rows = await prisma.agentSeat.findMany({
-    // A seat of the whole workspace (no project, CLB-613) is listed to everyone who may see the workspace.
-    where: { workspaceId: workspace.id, retiredAt: null, OR: [{ projectId: null }, { project: { workspaceId: workspace.id, ...issueAccessWhere(userId) } }] },
-    select: {
-      id: true, userId: true, name: true, role: true, isDefault: true, byRunner: true, projectId: true, project: { select: { name: true } },
-      ownerId: true, room: true, roomProgram: true, roomAt: true, customRole: { select: { name: true } },
-      owner: { select: { id: true, name: true, email: true } },
-      // A runner works one issue at a time, but a lost run stays open until someone clears it, so a seat can have several.
-      runs: { where: { endedAt: null, issue: issueReadAccessWhere(userId) }, orderBy: { startedAt: 'desc' },
-        select: { id: true, state: true, leaseUntil: true, startedAt: true, issue: { select: { id: true, issueKey: true, title: true, project: { select: { name: true } } } } } },
-    },
-    orderBy: [{ project: { name: 'asc' } }, { role: 'asc' }, { name: 'asc' }],
-  });
+  // A retired seat ID can be reused. Read its owner and all runner data in the same snapshot.
+  // Keep the per-seat inbox queries outside this short transaction.
+  const { rows, now, sources, runnerNames, holders, fetched } = await prisma.$transaction(async tx => {
+    const rows = await tx.agentSeat.findMany({
+      // A seat of the whole workspace (no project, CLB-613) is listed to everyone who may see the workspace.
+      where: { workspaceId: workspace.id, retiredAt: null, OR: [{ projectId: null }, { project: { workspaceId: workspace.id, ...issueAccessWhere(userId) } }] },
+      select: {
+        id: true, userId: true, name: true, role: true, isDefault: true, byRunner: true, projectId: true, project: { select: { name: true } },
+        ownerId: true, room: true, roomProgram: true, roomAt: true, customRole: { select: { name: true } },
+        owner: { select: { id: true, name: true, email: true } },
+        // A runner works one issue at a time, but a lost run stays open until someone clears it, so a seat can have several.
+        runs: { where: { endedAt: null, issue: issueReadAccessWhere(userId) }, orderBy: { startedAt: 'desc' },
+          select: { id: true, state: true, leaseUntil: true, startedAt: true, issue: { select: { id: true, issueKey: true, title: true, project: { select: { name: true } } } } } },
+      },
+      orderBy: [{ project: { name: 'asc' } }, { role: 'asc' }, { name: 'asc' }],
+    });
+    const now = new Date();
+    const owned = rows.flatMap(({ id, byRunner, ownerId }) => byRunner && ownerId ? [{ id, ownerId }] : []);
+    const sources = owned.length ? await runnerRooms(tx, owned.map(seat => seat.id), now) : null;
+    // A person has one runner per workspace; should two ever stand, the one admitted last is the person's.
+    const runnerNames = new Map<string, string | null>();
+    if (sources) for (const { id, ownerId } of owned) {
+      const candidates = sources.get(id) ?? [];
+      const personal = candidates.filter(row => row.kind === 'person')
+        .sort((a, b) => b.admittedAt.getTime() - a.admittedAt.getTime() || a.id.localeCompare(b.id))[0];
+      runnerNames.set(ownerId, personal?.name ?? null);
+      sources.set(id, candidates.filter(row => row.kind !== 'person' || row === personal));
+    }
+    const holders = sources && seatRunnerHolders(sources, now);
+    const manualOwners = rows.flatMap(({ ownerId }) => ownerId && !runnerNames.has(ownerId) ? [ownerId] : []);
+    if (manualOwners.length) {
+      const runners = await tx.agentRunner.findMany({ where: { workspaceId: workspace.id, ownerId: { in: manualOwners }, removedAt: null },
+        orderBy: [{ admittedAt: 'desc' }, { id: 'asc' }], select: { ownerId: true, name: true } });
+      for (const { ownerId, name } of runners) if (ownerId && !runnerNames.has(ownerId)) runnerNames.set(ownerId, name);
+    }
+    // Seats without an owner have no per-runner readings. Keep their account-level warnings.
+    const fetched = await fetchedBy(tx, rows.filter(seat => seat.byRunner && !seat.ownerId).map(seat => seat.userId));
+    return { rows, now, sources, runnerNames, holders, fetched };
+  }, { isolationLevel: 'RepeatableRead' });
   const inboxes: InboxItem[][] = [];
   // shortcut: one small read per seat, one after the other so a page view holds one database connection; fine for
   // tens of seats. Read all seats in one query when a workspace has hundreds.
@@ -66,28 +92,6 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
   const ids = inboxes.flat().map(item => item.issueId);
   const readable = new Map((ids.length ? await prisma.issue.findMany({ where: { id: { in: ids }, ...issueReadAccessWhere(userId) },
     select: { id: true, project: { select: { name: true } } } }) : []).map(issue => [issue.id, issue.project.name]));
-  const now = new Date();
-  // Read warnings and holders together so a renewal cannot leave an expired warning beside a live token.
-  const owned = rows.flatMap(({ id, byRunner, ownerId }) => byRunner && ownerId ? [{ id, ownerId }] : []);
-  const sources = await runnerRooms(prisma, owned.map(seat => seat.id), now);
-  // A person has one runner per workspace; should two ever stand, the one admitted last is the person's.
-  const runnerNames = new Map<string, string | null>();
-  for (const { id, ownerId } of owned) {
-    const candidates = sources.get(id) ?? [];
-    const personal = candidates.filter(row => row.kind === 'person')
-      .sort((a, b) => b.admittedAt.getTime() - a.admittedAt.getTime() || a.id.localeCompare(b.id))[0];
-    runnerNames.set(ownerId, personal?.name ?? null);
-    sources.set(id, candidates.filter(row => row.kind !== 'person' || row === personal));
-  }
-  const holders = seatRunnerHolders(sources, now);
-  const manualOwners = rows.flatMap(({ ownerId }) => ownerId && !runnerNames.has(ownerId) ? [ownerId] : []);
-  if (manualOwners.length) {
-    const runners = await prisma.agentRunner.findMany({ where: { workspaceId: workspace.id, ownerId: { in: manualOwners }, removedAt: null },
-      orderBy: [{ admittedAt: 'desc' }, { id: 'asc' }], select: { ownerId: true, name: true } });
-    for (const { ownerId, name } of runners) if (ownerId && !runnerNames.has(ownerId)) runnerNames.set(ownerId, name);
-  }
-  // Seats without an owner have no per-runner readings. Keep their account-level warnings.
-  const fetched = await fetchedBy(prisma, rows.filter(seat => seat.byRunner && !seat.ownerId).map(seat => seat.userId));
   // The projects that use seats, each with its owner's switch and the roles the person already has a seat of there.
   // A project that stopped using seats or was archived stays listed while the person has such a seat, to remove it.
   const own = { ownerId: userId, retiredAt: null, role: { in: [...MEMBER_ROLES] } };
@@ -99,15 +103,16 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
   const maySeeRoom = (ownerId: string | null) => canManage || ownerId === userId;
   const roomFor = (seat: typeof rows[number]) => {
     if (!maySeeRoom(seat.ownerId)) return null;
+    if (!seat.byRunner || !seat.ownerId) return seatRoom(seat, null, now);
     // The last cached figure can belong to a revoked trial. Use the same sources as the holders, even when none remain.
-    const reading = seatRoom(seat, sources.get(seat.id) ?? [], now);
+    const reading = seatRoom(seat, sources?.get(seat.id) ?? [], now);
     if (reading.kind !== 'room') return reading;
     return { kind: reading.kind, room: reading.room, program: reading.program, at: reading.at };
   };
   const tokenStatus = (seat: typeof rows[number]) => {
     if (!seat.byRunner) return { noRunner: false, tokenExpired: false };
     if (!seat.ownerId) return { noRunner: !fetched.has(seat.userId), tokenExpired: fetched.get(seat.userId)?.state === 'expired' };
-    const tokens = holders.get(seat.id) ?? [];
+    const tokens = holders?.get(seat.id) ?? [];
     return {
       noRunner: tokens.length === 0,
       tokenExpired: tokens.length > 0 && tokens.every(token => token.tokenState === 'expired'),

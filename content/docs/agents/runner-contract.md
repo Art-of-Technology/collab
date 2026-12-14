@@ -538,7 +538,7 @@ Collab can return a seat with a null `project` for work across a workspace. A ru
 
 For a [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial), the response adds `runner.trial` with `seatId` and `usedAt`. A null `usedAt` means the allowance is unused. The first committed checkout sets it. A response can contain at most that seat, including on refresh or renewal. An empty list never authorizes a substitute.
 
-After checkout, Collab returns the selected seat only while the trial runner’s own run is `running` or `waiting` with a valid lease. This applies whether the runner holds the token or needs a new one. [Finish that run alone](#finish-the-run-patch-runsid).
+After checkout, Collab returns the selected seat only while the trial runner’s own run is `running` or `waiting` with a valid lease. This applies whether the runner holds the token or needs a new one. [Finish that run alone](#finish-the-run-patch-runsid). Keep sending `state` and omit `rooms` for the used trial, even while its seat still appears.
 
 Once the run ends or its lease expires, `seats` is empty. The trial runner can still [report the program its own run used](#report-the-program-a-run-used) if the selected seat remains eligible. With the [trial capacity rules](#report-room) in place, a used trial contributes no capacity to another start. Ordinary company and personal runners omit `runner.trial`.
 
@@ -616,17 +616,17 @@ Room is the percent of allowance a seat has left on the program it would run nex
 Both `state` and `rooms` are optional. In an entry of `rooms`, all three fields are required.
 
 - **Room reports carry only the seat ID, percentage and program name.** Keep the optional account label on checkout. Collab refuses extra keys in a room report.
-- Collab stores a figure with the time it arrived, by its own clock. Send the figures with every call: a figure at least 15 minutes old counts as unknown.
+- Collab stores a figure with the time it arrived, by its own clock. Report each eligible seat on every call. Omit figures for used trials. Figures at least 15 minutes old count as unknown.
 - A seat that is retired and made again, or given another project, role or owner, starts with no figure. Send the figures with your first call after pairing.
 - A call without `state` and `rooms` stores no state and no figure, and is answered exactly as before.
 - A value outside the table is `400 invalid_request`, and a body over 64 KiB is `413 body_too_large`. Nothing of that call is stored and no seats are answered.
-- A figure for a seat that this call's answer does not list is not stored. The call is still answered, and the answer names those seats' ids under `refused`. That happens when a seat was retired since your last call: stop running it, as in step 5.
+- Collab lists rejected figures by seat ID under `refused`. If a retired seat disappears from the response, stop running it as in step 5. A used trial can also refuse a figure while still listing the seat for its current run.
 
 Collab keeps reports separately for each runner. When several runners serve a seat, the largest recent figure from an eligible working runner with a usable token counts.
 
-Once the trial capacity rules are released, a [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial) can contribute a figure only for the selected seat and only until its first checkout commits. After that, even a fresh report cannot make the trial available for another start. Other eligible runners keep their own figures. Retiring a seat ends its trial. A replacement seat cannot inherit the allowance.
+Once the trial capacity rules are released, a [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial) can contribute a figure only for the selected seat and only until its first checkout commits. After checkout, omit the trial’s figure even while the lease is active. A refused figure alone does not end the current run or authorize a new one. Other eligible runners keep their own figures. Retiring a seat ends its trial. A replacement seat cannot inherit the allowance.
 
-**One-seat trial limitation.** A check-in without `state` can leave an earlier reassignment timer running if `rooms` is missing or empty. Send the current state and accurate capacity readings on every call. See [when waiting work can move early](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes).
+**One-seat trial limitation.** A check-in without `state` can leave an earlier reassignment timer running if `rooms` is missing or empty. Send the current `state` on every call, including those without figures. See [when waiting work can move early](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes).
 
 Collab reads each eligible runner’s report as follows.
 
@@ -638,7 +638,7 @@ Collab reads each eligible runner’s report as follows.
 
 A runner that never sent a `state` counts as working. What a runner says about itself comes before the figure: a paused runner has no room, however new its figure is.
 
-Eligible work can move after a seat has had no room: see [When a seat has had no room for 10 minutes](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes). Keep sending `state` and the figures with every call, also while you are paused or at your cap.
+Eligible work can move after a seat has had no room: see [When a seat has had no room for 10 minutes](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes). Send `state` even while paused or at your cap. Keep reporting figures for ordinary seats and for an unused trial’s selected seat.
 
 Collab places work by the figure: see [Placed by room](/docs/agents/seats#placed-by-room). It shows the figure under **Agents**, **Seats**, to the seat's owner and to anyone with the **Manage agent seats and tokens** permission: see [Room on the Seats tab](/docs/agents/overview#room-on-the-seats-tab).
 

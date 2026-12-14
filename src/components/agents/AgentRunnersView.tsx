@@ -18,6 +18,9 @@ interface Runner {
 }
 interface TrialSeat { id: string; name: string; role: string; customRole: string | null; project: { id: string; name: string } | null }
 const seatLabel = (seat: TrialSeat) => [seat.project?.name ?? 'Whole workspace', seat.name, seat.customRole ?? seat.role].join(' · ');
+const sameSeat = (a: TrialSeat, b: TrialSeat) => a.id === b.id && a.name === b.name && a.role === b.role &&
+  a.customRole === b.customRole && a.project?.id === b.project?.id && a.project?.name === b.project?.name;
+const hasText = (value: unknown) => typeof value === 'string' && value.trim().length > 0;
 interface RunnerList {
   runners: (Runner & { ownerId: string; ownerName: string | null })[];
   company: (Runner & { state: string | null })[] | null;
@@ -53,9 +56,10 @@ function Runners({ workspaceId, me, people }: Props) {
   const [renewing, setRenewing] = useState<Runner | null>(null);
   const failed = (description: string) => toast({ title: 'Error', description, variant: 'destructive' });
 
-  const latestLoad = useRef(0);
+  const latestLoad = useRef<symbol | null>(null);
   const load = useCallback(async () => {
-    const request = ++latestLoad.current;
+    const request = Symbol();
+    latestLoad.current = request;
     const next: RunnerList | null = await fetch(url).then(r => r.ok ? r.json() : null).catch(() => null);
     if (request !== latestLoad.current) return;
     if (!next || !Array.isArray(next.runners) || (next.mayManageCompany && !Array.isArray(next.company))) {
@@ -65,17 +69,17 @@ function Runners({ workspaceId, me, people }: Props) {
       return;
     }
     setList(next);
-    setSelected(previous => previous && next.mayManageCompany && next.trialSeats?.some(seat =>
-      seat.id === previous.id && seat.name === previous.name && seat.role === previous.role && seat.customRole === previous.customRole &&
-      seat.project?.id === previous.project?.id && seat.project?.name === previous.project?.name) ? previous : null);
+    setSelected(previous => previous && next.mayManageCompany && next.trialSeats?.some(seat => sameSeat(seat, previous)) ? previous : null);
+    return next;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url]);
   useEffect(() => {
     void load();
-    return () => { latestLoad.current += 1; };
+    return () => { latestLoad.current = null; };
   }, [load]);
 
-  const call = async (request: Promise<Response>, fallback: string, connectingCompany = false) => {
+  const call = async (request: Promise<Response>, fallback: string, connection?: 'company' | 'personal') => {
+    const connectingCompany = connection === 'company';
     setBusy(true);
     try {
       const response = await request;
@@ -86,9 +90,13 @@ function Runners({ workspaceId, me, people }: Props) {
         failed(body?.error ?? fallback);
         return null;
       }
-      await load();
-      if (connectingCompany && !body?.runner?.id) { failed(fallback); return null; }
-      return body;
+      const refreshed = await load();
+      if (connection && (!hasText(body?.runner?.id) || !hasText(body.runner.name) ||
+        !Array.isArray(body.replaced) || !body.replaced.every(hasText))) {
+        failed(fallback);
+        return null;
+      }
+      return body ? { body, refreshed } : null;
     } catch {
       if (connectingCompany) await load();
       failed(fallback);
@@ -101,13 +109,16 @@ function Runners({ workspaceId, me, people }: Props) {
   const connect = async (event: React.FormEvent, company = false) => {
     event.preventDefault();
     if (busy || (company && !ready)) return;
+    const trial = company ? selected : null;
     const request = company
-      ? { code: companyCode, kind: 'company', ...(selected && { trial: { seatId: selected.id } }) }
+      ? { code: companyCode, kind: 'company', ...(trial && { trial: { seatId: trial.id } }) }
       : { code, ...(ownerId !== me && { ownerId }) };
-    const body = await call(fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(request) }), 'Connection unconfirmed. Check the runner list before trying again.', company);
-    if (!body) return;
-    if (company && selected && body.runner.trial?.seatId !== selected.id) {
+    const unconfirmed = 'Connection unconfirmed. Check the runner list before trying again.';
+    const result = await call(fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request) }), unconfirmed, company ? 'company' : 'personal');
+    if (!result) return;
+    const { body, refreshed } = result;
+    if (trial && body.runner.trial?.seatId !== trial.id) {
       failed('The runner did not confirm the selected trial seat. Remove the connection before using it.');
       return;
     }
@@ -116,8 +127,19 @@ function Runners({ workspaceId, me, people }: Props) {
       setSelected(null);
       setScope(null);
     } else setCode('');
-    if (company && selected) {
-      toast({ title: `${body.runner.name} is connected`, description: `One run for ${seatLabel(selected)}.` });
+    if (trial) {
+      const runner = refreshed?.company?.find(row => row.id === body.runner.id);
+      const seat = refreshed?.mayManageCompany && refreshed.trialSeats?.find(row => row.id === trial.id);
+      if (!seat || runner?.trial?.seatId !== trial.id) {
+        failed('Trial unconfirmed. Verify the runner and its seat before using it.');
+        return;
+      }
+      if (!sameSeat(seat, trial)) {
+        toast({ title: 'Seat details changed', description: `Verify ${seatLabel(seat)} before using this runner.`, variant: 'destructive' });
+        return;
+      }
+      toast({ title: `${runner.name} is connected`, description: runner.trial.usedAt
+        ? `Trial already used for ${seatLabel(seat)}.` : `One run for ${seatLabel(seat)}.` });
       return;
     }
     toast({ title: `${body.runner.name} is connected`, description: body.replaced.length
@@ -126,14 +148,16 @@ function Runners({ workspaceId, me, people }: Props) {
 
   const remove = async () => {
     if (!removing) return;
-    const body = await call(fetch(`${url}/${removing.id}`, { method: 'DELETE' }), 'The runner could not be removed.');
+    const result = await call(fetch(`${url}/${removing.id}`, { method: 'DELETE' }), 'The runner could not be removed.');
+    const body = result?.body;
     setRemoving(null);
     if (body) toast({ title: `${removing.name} is removed`, description: `${body.revokedTokens === 1 ? '1 token it fetched was' : `${body.revokedTokens} tokens it fetched were`} revoked.` });
   };
 
   const renew = async () => {
     if (!renewing) return;
-    const body = await call(fetch(`${url}/${renewing.id}/renew`, { method: 'POST', headers: { 'Content-Type': 'application/json' } }), 'The tokens could not be renewed.');
+    const result = await call(fetch(`${url}/${renewing.id}/renew`, { method: 'POST', headers: { 'Content-Type': 'application/json' } }), 'The tokens could not be renewed.');
+    const body = result?.body;
     setRenewing(null);
     if (body) toast({ title: `${renewing.name} renews its tokens`, description: renewing.trial
       ? 'The previous tokens were revoked. Renewal does not reset the trial.'
