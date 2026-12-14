@@ -185,6 +185,51 @@ test('one seat for a company trial', async t => {
     assert.deepEqual(Array.from(personal.seats, seat => [seat.id, seat.ownerId]), [[next.id, undefined]]);
   });
 
+  await t.test('a quiet company poll records a new contact only on eligible seats with a trial history', async () => {
+    const company = await runners.startPairing('peer');
+    await connect({ code: company.code, kind: 'company' });
+    const first = await runners.fetchSeats(company.credential, [], { state: 'working' });
+    const held = first.seats.map(seat => seat.tokenId);
+    assert.equal(held.length, 2);
+    const where = { id: first.runner.id };
+    const pending = await runners.startPairing('pending');
+    const newlyScoped = await connect({ code: pending.code, kind: 'company', trial: { seatId: next.id } });
+    const contacts = [];
+    // Observe the capacity boundary and run the real implementation in the same transaction.
+    const peer = load('src/lib/agent-runners.ts', { ...deps, '@/lib/agent-seats': { ...seats,
+      markNoRoom: async (tx, workspaceId, rows, at) => {
+        const current = await tx.agentRunner.findUniqueOrThrow({ where });
+        contacts.push([workspaceId, Array.from(rows, row => row.id), current.lastSeenAt.getTime()]);
+        return seats.markNoRoom(tx, workspaceId, rows, at);
+      },
+    } }, globals);
+    const earlier = () => prisma.agentRunner.update({ where, data: { lastSeenAt: new Date(Date.now() - 240_000) } });
+    for (const report of [undefined, { rooms: [] }]) {
+      await earlier();
+      const result = await peer.fetchSeats(company.credential, held, report);
+      assert.equal(result.seats.length, 2);
+      assert.ok(result.seats.every(row => held.includes(row.tokenId) && row.token === undefined));
+      const updated = await prisma.agentRunner.findUniqueOrThrow({ where });
+      assert.deepEqual(contacts.splice(0), [['w', [chosen.id], updated.lastSeenAt.getTime()]]);
+      await peer.fetchSeats(company.credential, held, report);
+      assert.deepEqual(contacts, []);
+    }
+    await status(false);
+    try {
+      await earlier();
+      const result = await peer.fetchSeats(company.credential, held);
+      assert.deepEqual(Array.from(result.seats, row => row.id), [next.id]);
+      assert.deepEqual(contacts, []);
+    } finally { await status(true); }
+    // Admission alone was irrelevant to the peer. The first silent fetch now holds this seat.
+    where.id = newlyScoped.id;
+    const scoped = await peer.fetchSeats(pending.credential, []);
+    assert.deepEqual(Array.from(scoped.seats, row => row.id), [next.id]);
+    assert.ok(scoped.seats[0].tokenId);
+    const seen = await prisma.agentRunner.findUniqueOrThrow({ where });
+    assert.deepEqual(contacts, [['w', [next.id], seen.lastSeenAt.getTime()]]);
+  });
+
   await t.test('retiring or deleting the selected seat cannot expose other seats', async () => {
     const other = await runners.startPairing('retire');
     await connect({ ...body, code: other.code });
