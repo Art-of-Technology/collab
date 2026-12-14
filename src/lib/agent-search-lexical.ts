@@ -192,12 +192,15 @@ function fuzzyScore(text: string) {
 export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = query.offset, take = query.limit + 1) {
   const text = query.query;
   const documents = union(scope.types.map(type => candidates(scope, type, query)));
+  // A tsvector keeps only 256 positions per lexeme. Even a modest overflow
+  // row can lose the only occurrence adjacent to the rest of a quoted phrase.
+  const singleVectorLimit = text.includes('"') ? 8192 : 30000;
   const ranking = query.mode === 'exact' ? sql`ranked AS (
     SELECT id, type, "exactIdentifier", CASE WHEN lower(title) = lower(${text}) THEN 2 ELSE 1 END AS score
     FROM documents WHERE "exactIdentifier" OR strpos(lower(title || E'\\n' || body), lower(${text})) > 0)`
     : query.mode === 'fuzzy' ? fuzzyScore(text)
       : sql`parsed AS MATERIALIZED (SELECT *, websearch_to_tsquery('simple', ${text}) AS terms,
-          CASE WHEN length(title) + length(body) <= 30000 THEN ${vector(sql`title`, sql`body`)} END AS tokens FROM documents),
+          CASE WHEN length(title) + length(body) <= ${singleVectorLimit} THEN ${vector(sql`title`, sql`body`)} END AS tokens FROM documents),
         ranked AS MATERIALIZED (SELECT id, type, "exactIdentifier", CASE
           WHEN tokens IS NULL THEN ${longScore()}::float
           WHEN tokens @@ terms THEN ts_rank_cd(tokens, terms)::float END AS score FROM parsed)`;
