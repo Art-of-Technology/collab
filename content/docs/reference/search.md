@@ -40,7 +40,7 @@ When semantic ranking is not available, `hybrid` answers with keyword results, s
 
 1. Ask for at most 50 results with `--limit` (default 20).
 2. Read `pagination.nextOffset` in the reply and pass it as `--offset`. Do not add the limit yourself: a reply can be shorter than the limit.
-3. Stop when `pagination.hasMore` is `false`.
+3. Stop when `pagination.nextOffset` is `null` and `pagination.hasMore` is `false`.
 
 Each request reads the records as they are now, so results can shift between pages.
 
@@ -48,7 +48,7 @@ Each request reads the records as they are now, so results can shift between pag
 
 - `--max-tokens` caps the whole reply (default 8000, from 1024 to 64000). A budget too small for the first result gets `422 budget_too_small`: raise it.
 - A title is cut at 300 characters and an excerpt at 1200. Fetch the issue or Note for the full text.
-- A search over more than 50,000 records gets `422 scope_too_large`: narrow it by project, type or date.
+- The MCP search tool and CLI 0.17.5 or later accept search offsets above 50,000. For large scopes, hybrid may fall back to keyword search.
 
 ## What a result contains
 
