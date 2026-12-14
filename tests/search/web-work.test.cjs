@@ -16,6 +16,9 @@ before(async () => {
   await prisma.issue.update({ where: { id: 'hidden-foreign' }, data: { title: 'hiddenprobe private decision' } });
   await prisma.workspace.update({ where: { id: 'w' }, data: { slug: 'team' } });
   await prisma.user.update({ where: { id: 'reader' }, data: { name: 'company pool skyreader' } });
+  await prisma.post.createMany({ data: [1, 2, 3, 4].map(n => ({
+    message: 'skyreader update ' + n, workspaceId: 'w', authorId: 'reader', type: 'UPDATE',
+  })) });
   await prisma.post.create({ data: {
     message: 'company pool update', workspaceId: 'w', authorId: 'reader', type: 'UPDATE',
     tags: { create: { name: 'company pool', workspaceId: 'w' } },
@@ -97,6 +100,9 @@ test('without work matches All keeps category links and separate tabs usable', a
   const open = browser(t);
   const all = await open('skyreader');
   assert.ok(all.links.includes('/team/profile/reader'));
+  assert.match(all.text, /4 results on this page/); // three post previews and one person
+  assert.match(all.text, /See all 4 posts/);
+  assert.ok(all.links.includes('/team/search?q=skyreader&tab=posts'));
   assert.ok(!all.links.some(link => link.includes('/issues/')));
   assert.match((await open('company pool', 'team', 'reader', 'posts')).text, /company pool update/);
   assert.match((await open('company pool', 'team', 'reader', 'tags')).text, /#company pool/);

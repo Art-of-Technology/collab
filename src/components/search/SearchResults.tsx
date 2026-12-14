@@ -102,29 +102,35 @@ export default function SearchResults({
   }
   if (!data) return <p role="alert" className="p-6">Search results unavailable.</p>;
   const { query, tab, posts, users, tags, work, totalResults, currentUserId } = data;
+  const postsPreview = posts.slice(0, 3);
+  const usersPreview = users.slice(0, 4);
+  const tagsPreview = tags.slice(0, 12);
+  const visibleCount = tab === "all"
+    ? postsPreview.length + usersPreview.length + tagsPreview.length + (work?.results.length ?? 0)
+    : totalResults;
 
   return (
     <div className="max-w-4xl mx-auto px-4 py-6 overflow-x-hidden">
       <div className="mb-6">
         <h1 className="text-2xl font-bold">Search Results</h1>
         <p className="text-muted-foreground">
-          {totalResults} results on this page for &quot;{query}&quot;
+          {visibleCount} results on this page for &quot;{query}&quot;
         </p>
       </div>
       
       <Tabs value={tab} onValueChange={handleTabChange} className="mb-8">
         <TabsList className="bg-card/80 border border-border/40 mb-6">
           <TabsTrigger value="all" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">
-            All Results ({totalResults})
+            All Results{tab === "all" && ` (${visibleCount})`}
           </TabsTrigger>
           <TabsTrigger value="posts" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">
-            Posts ({posts.length})
+            Posts{(tab === "all" || tab === "posts") && ` (${posts.length})`}
           </TabsTrigger>
           <TabsTrigger value="people" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">
-            People ({users.length})
+            People{(tab === "all" || tab === "people") && ` (${users.length})`}
           </TabsTrigger>
           <TabsTrigger value="tags" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">
-            Tags ({tags.length})
+            Tags{(tab === "all" || tab === "tags") && ` (${tags.length})`}
           </TabsTrigger>
         </TabsList>
         
@@ -139,7 +145,7 @@ export default function SearchResults({
                   <MagnifyingGlassIcon className="h-5 w-5" />
                   Posts
                 </h2>
-                {posts.length > 3 && (
+                {posts.length > postsPreview.length && (
                   <Link 
                     href={`${searchUrl}&tab=posts`}
                     className="text-sm text-primary hover:underline"
@@ -148,7 +154,7 @@ export default function SearchResults({
                   </Link>
                 )}
               </div>
-              <PostList posts={posts.slice(0, 3)} currentUserId={currentUserId || ""} />
+              <PostList posts={postsPreview} currentUserId={currentUserId || ""} />
             </div>
           )}
           
@@ -160,7 +166,7 @@ export default function SearchResults({
                   <UserIcon className="h-5 w-5" />
                   People
                 </h2>
-                {users.length > 3 && (
+                {users.length > usersPreview.length && (
                   <Link 
                     href={`${searchUrl}&tab=people`}
                     className="text-sm text-primary hover:underline"
@@ -170,7 +176,7 @@ export default function SearchResults({
                 )}
               </div>
               <div className="grid md:grid-cols-2 gap-4">
-                {users.slice(0, 4).map((user: UserResult) => (
+                {usersPreview.map((user: UserResult) => (
                   <Card key={user.id} className="overflow-hidden hover:shadow-md transition-shadow border-border/40 bg-card/95">
                     <Link href={`${path}/profile/${user.id}`} className="block p-4">
                       <div className="flex items-center gap-3">
@@ -207,7 +213,7 @@ export default function SearchResults({
                   <TagIcon className="h-5 w-5" />
                   Tags
                 </h2>
-                {tags.length > 8 && (
+                {tags.length > tagsPreview.length && (
                   <Link 
                     href={`${searchUrl}&tab=tags`}
                     className="text-sm text-primary hover:underline"
@@ -217,7 +223,7 @@ export default function SearchResults({
                 )}
               </div>
               <div className="flex flex-wrap gap-3">
-                {tags.slice(0, 12).map((tag: TagResult) => (
+                {tagsPreview.map((tag: TagResult) => (
                   <Link 
                     key={tag.id} 
                     href={`${path}/timeline?tag=${encodeURIComponent(tag.name)}`}
