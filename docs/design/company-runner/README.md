@@ -69,6 +69,8 @@ The schema in `prisma/schema.prisma` and the migration add `AgentRunner.kind` (`
 
 Connect a company runner using `POST /api/workspaces/[workspaceId]/agent-runners` with `{ code, kind: "company" }`. `listRunners` also returns `company: [{ id, name, admittedAt, lastSeenAt, state, seats }]` and `mayManageCompany`. `seatRunners(db, seatIds)` returns `[{ runnerId, name, kind, tokenState, room }]` for each seat. See `tests/agents/runners.test.cjs` and `tests/agents/room.test.cjs`.
 
+The agents page (CLB-1554) uses one batch from `runnerRooms` and the same timestamp for `seatRunnerHolders` and `bestRoom`. This keeps the list of token holders and the capacity reading in sync.
+
 ### `agent-runs` to `issue-run-view` and to stech's runner
 
 Checkout keeps the free-text `runner` input from older runners and stores it in `AgentRun.runner`. It also accepts an optional `account` (text, at most 64 characters). A refused second run answers `409 seat_running`.
@@ -93,10 +95,14 @@ Compare the Collab first-use time with the independent Stech run record after th
 
 Decision 25 covers review of this feature. Pairing a real runner and applying the migration to a shared database need separate approval.
 
+**Release dependency.** CLB-1553 must ship with or after CLB-1555. A seat created under a retired name can reuse its ID. CLB-1555 criterion 5 removes every trial bound to that seat in the retirement transaction. The replacement needs fresh admission even when its ID is unchanged.
+
+When a poll carries no state, room figures or ended runs, it updates the runner heartbeat (`AgentRunner.lastSeenAt`) on the usual cadence. It leaves saved figures and no-room spells unchanged. CLB-1555 uses the last eligible contact, including a heartbeat without a figure, to time a later loss of capacity. It owns the eligibility and history calculations.
+
 1. A workspace Owner or Admin opens Runners. The workspace runners response includes `trialSeats` for managers, with the ID, name, role and project of each eligible seat. A workspace-wide seat has a null project.
 2. The manager selects one seat for a new company runner. The page posts `{ code, kind: "company", trial: { seatId } }`. Only omitting `trial` requests ordinary company admission. An invalid trial, a personal runner or an unavailable selection fails before the pairing code is consumed.
 3. The runner keeps its original seat ID. A refresh, a held token, a capacity report and a renewal all use that same selection. An archived project, an inactive owner, a retired seat or a deleted seat yields no replacement. The runner may report the program for its own run only.
-4. The first committed checkout sets `trialUsedAt`. A failed transaction leaves the trial available. A used runner has no capacity for another start. The active run can renew and finish. Batch completion cannot add another issue. A lost run, removal of the issue or a later renewal leaves the trial spent.
+4. The first committed checkout sets `trialUsedAt`. A failed transaction leaves the trial available. A used runner has no capacity for another start. Only its own running or waiting run on the selected seat can keep or renew the token, and only while the lease is valid. Batch completion cannot add another issue. A lost run, removal of the issue or a later renewal leaves the trial spent.
 5. The runner response includes `runner.trial` with `seatId` and `usedAt` for a trial. The workspace list shows zero or one available seat and the first-use time. Only managers receive the selected ID in that list. After the run ends, refresh returns no seats. Remove the runner at the end of the test to revoke previously issued tokens.
 
 Collab enforces these rules by itself. The operator-led pool test also needs Stech's independent limits for the selected company-paid account, program and single start. Confirm both controls before any sign-in.

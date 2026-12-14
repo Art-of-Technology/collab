@@ -413,7 +413,9 @@ export async function fetchSeats(credential: string, have: string[],
   if (company !== (ownerId === null)) throw refused();
   // A personal runner runs under a person's logins: when that person is no longer in the workspace it gets nothing.
   if (ownerId !== null && !await prisma.workspace.findFirst({ where: inWorkspace(workspaceId, ownerId), select: { id: true } })) throw refused();
-  const heartbeat = !runner.lastSeenAt || runner.lastSeenAt.getTime() < now.getTime() - 60_000;
+  if (!runner.lastSeenAt || runner.lastSeenAt.getTime() < now.getTime() - 60_000) {
+    await prisma.agentRunner.updateMany({ where: { id: runner.id, removedAt: null }, data: { lastSeenAt: now } });
+  }
 
   // The seats that are this runner's to run. A figure is stored under the same conditions, stated again on the seat's row.
   const { trialSeatId } = runner;
@@ -476,21 +478,9 @@ export async function fetchSeats(credential: string, have: string[],
       if (error.code !== 'owner_inactive') answer.push({ ...holding, problem: error.code });
     }
   }
-  // Include tokens minted on this poll. Admission alone creates no history. When a quiet
-  // runner later moves on, its last eligible heartbeat still determines the seat's wait.
-  const reporting = !!(report.state || report.rooms?.length || report.ended?.length);
-  const ids = seats.map(seat => seat.id);
-  const contacts = !reporting && heartbeat && ids.length ? await prisma.$queryRaw<{ id: string }[]>`
-    SELECT DISTINCT r."trialSeatId" AS id FROM "AgentRunner" r
-    WHERE r."workspaceId" = ${workspaceId} AND r."trialSeatId" = ANY(${ids})
-      AND (r."trialUsedAt" IS NOT NULL OR EXISTS (
-        SELECT 1 FROM "AppToken" t WHERE t."runnerId" = r.id AND t."workspaceId" = r."workspaceId"
-      ))` : [];
-  if (heartbeat && !contacts.length) await prisma.agentRunner.updateMany({ where: { id: runner.id }, data: { lastSeenAt: now } });
-
   // The runner and its person are asked again on their rows, as for a token: a runner removed or replaced, or a
   // person switched off, since this ask began stores nothing.
-  if (reporting || contacts.length) await prisma.$transaction(async tx => {
+  if (report.state || report.rooms?.length || report.ended?.length) await prisma.$transaction(async tx => {
     // The state is read on the row this holds: reports of one runner come one at a time, so "until now" is what the one before left.
     const [held] = await tx.$queryRaw<{ state: string | null; trialUsedAt: Date | null }[]>`
       SELECT "state", "trialUsedAt" FROM "AgentRunner" WHERE "id" = ${runner.id} AND "removedAt" IS NULL FOR UPDATE`;
@@ -499,15 +489,14 @@ export async function fetchSeats(credential: string, have: string[],
       await tx.$queryRaw`SELECT "id" FROM "WorkspaceMember" WHERE "userId" = ${ownerId} AND "workspaceId" = ${workspaceId} FOR SHARE`;
       if (!await tx.workspace.findFirst({ where: inWorkspace(workspaceId, ownerId), select: { id: true } })) throw refused();
     }
-    const refreshIds = reporting ? ids : contacts.map(row => row.id);
-    await lockSeats(tx, refreshIds);
+    const ids = seats.map(seat => seat.id);
+    await lockSeats(tx, ids);
     const at = new Date();
-    const current = await tx.agentSeat.findMany({ where: { id: { in: refreshIds }, ...mine }, select: roomFields });
+    const current = await tx.agentSeat.findMany({ where: { id: { in: ids }, ...mine }, select: roomFields });
     const allowed = new Set(current.map(seat => seat.id));
     const sources = await runnerRooms(tx, [...allowed], at);
     const before = new Map(current.map(seat => [seat.id, bestRoom(sources.get(seat.id)!, at).saysNoRoom]));
     const reported = new Set<string>();
-    if (contacts.length) await tx.agentRunner.update({ where: { id: runner.id }, data: { lastSeenAt: at } });
     if (report.state) await tx.agentRunner.update({ where: { id: runner.id }, data: { state: report.state } });
     for (const { seat: seatId, room, program } of report.rooms ?? []) {
       if (held.trialUsedAt || !allowed.has(seatId)) {
@@ -520,7 +509,7 @@ export async function fetchSeats(credential: string, have: string[],
     }
     await refreshRoom(tx, workspaceId, current, at, before, reported);
     // The program a run used (CLB-779), for a run of a seat this ask lists, under the same conditions. The first value stays.
-    const ours = { seatId: { in: seats.map(seat => seat.id) }, seat: mine, ...(trialSeatId && { runnerId: runner.id }) };
+    const ours = { seatId: { in: ids }, seat: mine, ...(trialSeatId && { runnerId: runner.id }) };
     for (const { run: id, program } of report.ended ?? []) {
       if (!(await tx.agentRun.updateMany({ where: { id, ...ours, program: null }, data: { program } })).count
         && !await tx.agentRun.count({ where: { id, ...ours } })) runsNotStored.push(id);
