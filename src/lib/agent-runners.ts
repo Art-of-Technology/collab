@@ -40,7 +40,7 @@ async function retiredTrials(db: DB, runnerIds: string[]) {
 
 // Read retirement, seat ownership and the current lease together. The clock can advance during the read.
 async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: { ownerId: string | null; userId: string }) {
-  const [current] = await db.$queryRaw<{ usedAt: Date | null; leaseUntil: Date | null; userId: string | null; ownerId: string | null }[]>`
+  const read = () => db.$queryRaw<{ usedAt: Date | null; leaseUntil: Date | null; userId: string | null; ownerId: string | null }[]>`
     SELECT r."trialUsedAt" AS "usedAt", s."userId", s."ownerId",
       (SELECT MAX(j."leaseUntil") FROM "AgentRun" j
         JOIN "Issue" i ON i.id = j."issueId" AND i."deletedAt" IS NULL
@@ -54,10 +54,19 @@ async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: { 
       AND (EXISTS (SELECT 1 FROM "Workspace" w WHERE w.id = s."workspaceId" AND w."ownerId" = s."ownerId")
         OR EXISTS (SELECT 1 FROM "WorkspaceMember" m WHERE m."workspaceId" = s."workspaceId" AND m."userId" = s."ownerId" AND m.status))
     WHERE r.id = ${runnerId} AND r."trialSeatId" = ${seatId} AND r."removedAt" IS NULL AND NOT ${retiredTrial()}`;
+  const started = new Date();
+  let [current] = await read();
+  let now = new Date();
+  // A renewal can commit before the old deadline while its earlier value is in flight.
+  // Confirm a deadline crossed by this read once. Never deliver against an expired result.
+  if (current?.leaseUntil && current.leaseUntil >= started && current.leaseUntil < now) {
+    [current] = await read();
+    now = new Date();
+  }
   if (!current) throw new HandoffError('runner_refused', 'This runner credential is not accepted', 401);
   const { usedAt, leaseUntil, userId, ownerId } = current;
   const eligible = !!userId && (!seat || (userId === seat.userId && ownerId === seat.ownerId));
-  return { usedAt, deliver: eligible && (!usedAt || (leaseUntil != null && leaseUntil >= new Date())) };
+  return { usedAt, deliver: eligible && (!usedAt || (leaseUntil != null && leaseUntil >= now)) };
 }
 
 const hash = (credential: string) => createHash('sha256').update(credential).digest('hex');
@@ -451,17 +460,19 @@ export async function fetchSeats(credential: string, have: string[],
   }
 
   const { trialSeatId } = runner;
-  if (trialSeatId && (await retiredTrials(prisma, [runner.id])).has(runner.id)) throw refused();
+  const deliver = !trialSeatId || (await trialDelivery(prisma, runner.id, trialSeatId)).deliver;
   const mine = eligibleSeats(workspaceId, ownerId, trialSeatId);
   const seats = await prisma.agentSeat.findMany({ where: mine, orderBy: { createdAt: 'asc' },
     select: { id: true, userId: true, ownerId: true, name: true, role: true, project: { select: { id: true, name: true, issuePrefix: true } } } });
   const notStored: string[] = [], runsNotStored: string[] = [];
-  const held = seats.length ? await prisma.appToken.findMany({ where: { runnerId: runner.id, userId: { in: seats.map(seat => seat.userId) }, isRevoked: false, tokenExpiresAt: { gt: now } },
+  // Keep the seat for a finished run's program report, but skip preparations for another delivery.
+  const requested = deliver ? seats : [];
+  const held = requested.length ? await prisma.appToken.findMany({ where: { runnerId: runner.id, userId: { in: requested.map(seat => seat.userId) }, isRevoked: false, tokenExpiresAt: { gt: now } },
     orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, tokenExpiresAt: true, createdAt: true } }) : [];
   const renewFrom = new Date(now.getTime() + RUNNER_RENEW_DAYS * 86_400_000);
   let answer = [];
   let issuedTrialTokenId: string | null = null;
-  for (const { userId, ownerId: seatOwner, ...details } of seats) {
+  for (const { userId, ownerId: seatOwner, ...details } of requested) {
     if (!seatOwner) continue;
     // A company runner can hold seats owned by different people. A personal runner already names its owner.
     const seat = company ? { ...details, ownerId: seatOwner } : details;
