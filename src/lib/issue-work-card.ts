@@ -94,8 +94,9 @@ const ISSUE_KEY = /\b[A-Z][A-Z0-9]{1,9}-[A-Z]{0,4}\d{1,7}\b/g;
 const KEY_LIKE = /\b[A-Z][A-Za-z0-9]*-[A-Za-z]*\d+\b/g;
 // An interface version, Name@N, as in Card@1.
 const INTERFACE = /^[A-Za-z][A-Za-z0-9]{0,63}@\d{1,6}$/;
-// Anything written like an interface, so one that is not a supported Name@N is noticed instead of left out.
-const INTERFACE_LIKE = /[\w.-]+@[\w.@-]+/g;
+// Anything written like an interface, so one that is not a supported Name@N is noticed instead of left out:
+// a word with an @ after it (Card@, Card@1.2) or an @ before a digit (@1). Module paths (@/lib/x, @types/x) are not.
+const INTERFACE_LIKE = /[\w.-]+@[\w.@-]*|@\d[\w.@-]*/g;
 const CONTEXT_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 // A path that leaves the repository: absolute, a parent step (even with punctuation after it), a URL or a backslash.
