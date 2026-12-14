@@ -85,6 +85,10 @@ try {
   const finishStart = milestoneMigration.indexOf('CREATE FUNCTION "track_issue_finish"');
   if (finishStart < 0 || !milestoneMigration.endsWith('COMMIT;\n')) throw new Error('Issue finish supplements need review.');
   const finishSupplements = milestoneMigration.slice(finishStart, -'COMMIT;\n'.length);
+  const search = rows.find(row => row.name === '20261214000100_workspace_search')?.sql ?? '';
+  const searchStart = search.indexOf('CREATE EXTENSION IF NOT EXISTS pg_trgm;');
+  if (searchStart < 0 || !search.endsWith('COMMIT;\n')) throw new Error('Workspace search supplements need review.');
+  const searchSupplements = search.slice(searchStart, -'COMMIT;\n'.length);
   // Reuse the exact unmodeled SQL contracts; fail closed if their format changes.
   const stateCheck = ready.match(/^  CONSTRAINT "ForgeExecutionAttempt_state_check" CHECK .+$/m)?.[0].trim();
   const activeIndex = ready.match(/^CREATE UNIQUE INDEX "ForgeExecutionAttempt_active_issue_key"[\s\S]*?;/m)?.[0];
@@ -118,6 +122,7 @@ ${trialRules}
 ${defaultStatusIndex}
 ${tokenHashSupplements}
 ${finishSupplements}
+${searchSupplements}
 COMMIT;
 `;
   // Keep credentials out of command arguments, logs and generated files.

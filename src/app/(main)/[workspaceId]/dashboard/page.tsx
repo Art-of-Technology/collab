@@ -57,11 +57,24 @@ async function loadOverview(workspaceSelector: string, search: OverviewSearch): 
     if (!issues.hasPermission && !notes.hasPermission) return { kind: issuesUnavailable || notesUnavailable ? "unavailable" : "denied" };
     const workspaceSlug = workspace.slug || workspace.id;
     if (!projectSelector) {
-      const scope = search.scope === "mine" ? "mine" : "all";
+      const scope: "mine" | "all" = search.scope === "mine" ? "mine" : "all";
       const q = search.q?.trim() ?? "";
       const page = Number(search.page ?? 1);
       const dormant = search.dormant === "1";
       const viewer = { actorId, workspaceId: workspace.id };
+      const selection = { ...viewer, scope, kind } as const;
+      async function loadMoreAction(offset: number, prefixHash: string) {
+        "use server";
+        if (!Number.isSafeInteger(offset) || offset <= 0 || offset % 20 !== 0 ||
+          typeof prefixHash !== "string" || !/^[a-f0-9]{64}$/.test(prefixHash)) {
+          return { kind: "denied" as const };
+        }
+        const current = await getAuthSession();
+        if (current?.user?.id !== selection.actorId) return { kind: "denied" as const };
+        const next = await loadNeedsYou({ ...selection, offset, prefixHash });
+        if (next.kind !== "ready") return next;
+        return { kind: next.kind, items: next.items, counts: next.counts, prefixHash: next.prefixHash };
+      }
       const startedAt = new Date();
       const unavailable = { kind: "unavailable" as const };
       const denied = { kind: "denied" as const };
@@ -70,7 +83,7 @@ async function loadOverview(workspaceSelector: string, search: OverviewSearch): 
           ? loadWorkspaceIssueOverview({ ...viewer, scope, projectSearch: q, projectPage: page, dormant })
           : denied,
         issuesUnavailable ? unavailable : issues.hasPermission ? loadWorkspaceRepositoryOverview(viewer) : denied,
-        loadNeedsYou({ ...viewer, scope, kind }).catch(() => unavailablePanel("Needs you")),
+        loadNeedsYou(selection).catch(() => unavailablePanel("Needs you")),
         loadAgentsNow(viewer).catch(() => unavailablePanel("Agents now")),
         loadShipped(viewer).catch(() => unavailablePanel("Shipped today")),
       ]);
@@ -78,7 +91,7 @@ async function loadOverview(workspaceSelector: string, search: OverviewSearch): 
         kind: "workspace",
         overview: {
           workspaceSlug, scope, kind, q, dormant, page, updatedAt: startedAt.toISOString(),
-          now: new Date().toISOString(), issues: issueOverview, repositories, needsYou, agentsNow, shipped,
+          now: new Date().toISOString(), issues: issueOverview, repositories, needsYou, loadMoreAction, agentsNow, shipped,
         },
       };
     }

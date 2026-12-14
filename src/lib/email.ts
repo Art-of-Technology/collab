@@ -1,12 +1,48 @@
 import 'server-only';
 
+// Resend's names for a refused request, as its reference lists them (https://resend.com/docs/api-reference/errors).
+// A refusal logs the status and one of these names, and nothing else of the answer. The message and every other field
+// may repeat what was sent: the key, the recipient, the subject or a body. What is logged comes from this list and not
+// from the answer, so nothing that was sent can be on the line. A name Resend adds later is left out, and the line is
+// the status alone, until it is added here.
+const REFUSAL_NAMES = [
+  'application_error',
+  'concurrent_idempotent_requests',
+  'daily_quota_exceeded',
+  'daily_search_quota_exceeded',
+  'dns_lookup_failed',
+  'email_above_quota',
+  'forge_not_enabled',
+  'forge_unavailable',
+  'invalid_attachment',
+  'invalid_idempotency_key',
+  'invalid_idempotent_request',
+  'invalid_parameter',
+  'invalid_permission',
+  'method_not_allowed',
+  'missing_api_key',
+  'missing_required_field',
+  'missing_required_parameter',
+  'monthly_quota_exceeded',
+  'not_found',
+  'rate_limit_exceeded',
+  'resource_in_use',
+  'resource_locked',
+  'restricted_api_key',
+  'return_path_unavailable',
+  'service_unavailable',
+  'suspended_api_key',
+  'validation_error',
+] as const;
+
 // Shared sender for invitations and other transactional email.
 export async function sendEmail({
   to,
   subject,
   html,
   text,
-  from = process.env.EMAIL_FROM?.trim() || 'Collab <collab@weezboo.com>',
+  // A default on purpose (CLB-1575): with EMAIL_FROM unset, email still goes out from a domain Resend has verified.
+  from = process.env.EMAIL_FROM?.trim() || 'Collab <collab@updates.weezboo.com>',
 }: {
   to: string;
   subject: string;
@@ -27,7 +63,11 @@ export async function sendEmail({
       signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) {
-      console.error('Resend email request failed', { status: response.status });
+      // Only a name from REFUSAL_NAMES is logged, never text from the answer. A name Resend does not document, a body
+      // that is not JSON or a body that cannot be read leaves the line as the status alone.
+      const refusal = await response.json().catch(() => null);
+      const name = REFUSAL_NAMES.find(each => each === refusal?.name);
+      console.error('Resend email request failed', name ? { status: response.status, name } : { status: response.status });
       return { success: false, error: 'The email service did not accept the message. Please retry from workspace invitations.' };
     }
     const result = await response.json();

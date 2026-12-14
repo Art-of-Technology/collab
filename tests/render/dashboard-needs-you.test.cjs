@@ -97,11 +97,18 @@ async function interact(items, exercise, respond = async () => Response.json({ a
   const calls = [];
   let refreshes = 0;
   let refreshedItems = items;
-  const render = rows => {
+  const pages = [];
+  const render = (rows, kind, loadMore) => {
     const counts = { question: 0, review: 0, failed: 0, due: 0 };
     for (const row of rows) counts[row.kind]++;
+    const selected = kind ? rows.filter(row => row.kind === kind) : rows;
     root.render(React.createElement(panel.default, {
-      workspaceSlug: 'work', now, kindHrefs: { all: '/work/dashboard' }, data: { kind: 'ready', counts, items: rows },
+      workspaceSlug: 'work', now, kind, kindHrefs: { all: '/work/dashboard' },
+      data: { kind: 'ready', counts, prefixHash: 'prefix-20', items: selected.slice(0, 20) },
+      loadMoreAction: loadMore ?? (async (offset, prefixHash) => {
+        pages.push([offset, prefixHash]);
+        return { kind: 'ready', counts, prefixHash: `prefix-${offset + 20}`, items: selected.slice(offset, offset + 20) };
+      }),
     }));
   };
   refresh = () => { refreshes++; render(refreshedItems); };
@@ -121,7 +128,7 @@ async function interact(items, exercise, respond = async () => Response.json({ a
   };
   try {
     await React.act(async () => render(items));
-    await exercise({ container, row, click, type, calls, refreshes: () => refreshes, refreshWith: rows => { refreshedItems = rows; } });
+    await exercise({ container, row, click, type, calls, render, pages, refreshes: () => refreshes, refreshWith: rows => { refreshedItems = rows; } });
   } finally {
     await React.act(async () => root.unmount());
     Object.assign(global, previous);
@@ -431,4 +438,56 @@ test('explain each escalation', () => {
   assert.match(rows[1].textContent, /Over cap.*3 automatic runs.*24 hours/i);
   assert.deepEqual(rows.map(row => row.querySelector('a').getAttribute('href')), ['/work/issues/REL-0', '/work/issues/REL-1']);
   assert.equal(document.querySelector('button'), null);
+});
+
+test('Show more reaches the newest ask in All and From seats with exact progress and no duplicates', async () => {
+  const asks = Array.from({ length: 41 }, (_, i) => makeItem('question', `ask-${i}`));
+  const items = [makeItem('review', 'review'), ...asks];
+  await interact(items, async ({ container, render, row, click, pages }) => {
+    for (const kind of [undefined, 'question']) {
+      await React.act(async () => render(items, kind));
+      const expected = kind ? asks : items;
+      for (const count of [20, 40, expected.length]) {
+        assert.deepEqual([...container.querySelectorAll('ul > li')].map(li => li.querySelector('p').textContent),
+          expected.slice(0, count).map(item => item.issue.title));
+        assert.match(container.textContent, new RegExp(`Showing ${count} of ${expected.length}`));
+        const more = [...container.querySelectorAll('button')].find(button => button.textContent === 'Show more');
+        if (count === expected.length) {
+          assert.equal(more, undefined);
+          await click('Answer', count - 1);
+          assert.ok(row(count - 1).querySelector('input'));
+        } else {
+          assert.ok(more);
+          more.focus();
+          await React.act(async () => more.click());
+          assert.deepEqual(pages.at(-1), [count, `prefix-${count}`]);
+          assert.ok(row(count).contains(document.activeElement));
+        }
+      }
+    }
+  });
+});
+
+test('Show more allows retry and refreshes a shifted list without appending stale rows', async () => {
+  const items = Array.from({ length: 21 }, (_, i) => makeItem('question', `ask-${i}`));
+  await interact(items, async ({ container, render, refreshes, refreshWith }) => {
+    refreshWith([makeItem('question', 'replacement'), ...items.slice(1)]);
+    let attempts = 0;
+    await React.act(async () => render(items, undefined, async () => {
+      if (!attempts++) throw Error('offline');
+      return { kind: 'ready', counts: { question: 21, review: 0, failed: 0, due: 0 }, items: [] };
+    }));
+    const more = [...container.querySelectorAll('button')].find(button => button.textContent === 'Show more');
+    assert.ok(more);
+    await React.act(async () => more.click());
+    assert.match(container.querySelector('[role="alert"]').textContent, /try again/i);
+    assert.equal(more.disabled, false);
+    await React.act(async () => more.click());
+    assert.equal(refreshes(), 1);
+    assert.equal(container.querySelectorAll('ul > li').length, 20);
+    await React.act(async () => more.click());
+    assert.match(container.textContent, /Showing 21 of 21/);
+    assert.match(container.textContent, /replacement/);
+    assert.doesNotMatch(container.textContent, /ask-0/);
+  });
 });
