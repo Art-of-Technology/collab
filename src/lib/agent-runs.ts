@@ -487,14 +487,17 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
         if (!seat?.byRunner || !seat.ownerId || seat.id !== trial.trialSeatId || seat.workspaceId !== trial.workspaceId) throw trialScope();
         // A seat token can outlive a change in eligibility. Keep the project and the owner's
         // authority stable through the insert, including for seats of the whole workspace.
-        const eligible = await tx.$queryRaw<{ id: string }[]>`
-          SELECT p.id FROM "Project" p JOIN "Workspace" w ON p."workspaceId" = w.id
+        const [workspace] = await tx.$queryRaw<{ ownerId: string }[]>`
+          SELECT w."ownerId" FROM "Project" p JOIN "Workspace" w ON p."workspaceId" = w.id
           WHERE p.id = ${issue.projectId} AND w.id = ${trial.workspaceId} AND p."isArchived" IS NOT TRUE
-            AND (w."ownerId" = ${seat.ownerId} OR EXISTS (
-              SELECT 1 FROM "WorkspaceMember" m WHERE m."workspaceId" = w.id
-                AND m."userId" = ${seat.ownerId} AND m.status FOR SHARE
-            )) FOR SHARE OF p, w`;
-        if (!eligible.length) throw trialScope();
+          FOR SHARE OF p, w`;
+        if (!workspace) throw trialScope();
+        if (workspace.ownerId !== seat.ownerId) {
+          const [member] = await tx.$queryRaw<{ id: string }[]>`
+            SELECT id FROM "WorkspaceMember" WHERE "workspaceId" = ${trial.workspaceId}
+              AND "userId" = ${seat.ownerId} AND status FOR SHARE`;
+          if (!member) throw trialScope();
+        }
         // System app authentication names the presented AppToken record. Lock it and the
         // seat account's membership after waiting for any concurrent revocation.
         const installation = context.installation?.id;

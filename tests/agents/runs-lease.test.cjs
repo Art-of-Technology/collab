@@ -602,6 +602,35 @@ test('runs: checkout, the lease, lost runs and who may clear them', async t => {
     } finally { await change(raw, true); }
   });
 
+  await t.test('a waiting trial starts once only if the outgoing owner becomes an active member', async () => {
+    const trial = await runnerToken('owner-transfer', 'company', null, shared.id);
+    const target = await issue(shared);
+    const member = { workspaceId: 'w', userId: owner };
+    const setOwner = (db, ownerId) => db.workspace.update({ where: { id: 'w' }, data: { ownerId } });
+    assert.equal(await raw.workspaceMember.count({ where: member }), 0);
+    await raw.agentSeat.update({ where: { id: shared.id }, data: { ownerId: owner } });
+    try {
+      await refused(during(tx => setOwner(tx, person), '"Workspace"%FOR SHARE', target, trial), 403, 'runner_trial_scope');
+      assert.equal((await raw.agentRunner.findUniqueOrThrow({ where: { id: trial.runner.id } })).trialUsedAt, null);
+      assert.equal(await raw.agentRun.count({ where: { issueId: target.id } }), 0);
+
+      await setOwner(raw, owner);
+      const [status, { run }] = await during(async tx => {
+        await setOwner(tx, person);
+        await tx.workspaceMember.create({ data: { ...member, role: 'OWNER', status: true } });
+      }, '"Workspace"%FOR SHARE', target, trial);
+      assert.equal(status, 200);
+      assert.equal(run.issueId, target.id);
+      assert.ok((await raw.agentRunner.findUniqueOrThrow({ where: { id: trial.runner.id } })).trialUsedAt);
+      await refused(checkout(trial.token, target), 409, 'runner_trial_used');
+      assert.equal(await raw.agentRun.count({ where: { runnerId: trial.runner.id } }), 1);
+    } finally {
+      await setOwner(raw, owner);
+      await raw.workspaceMember.deleteMany({ where: member });
+      await raw.agentSeat.update({ where: { id: shared.id }, data: { ownerId: person } });
+    }
+  });
+
   await t.test('a trial rechecks both the seat account and the presented token after a concurrent revocation', async () => {
     for (const revoke of [false, true]) {
       const trial = await runnerToken(revoke ? 'token-revoked' : 'seat-disabled', 'company', null, shared.id);
