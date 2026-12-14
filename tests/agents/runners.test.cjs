@@ -33,7 +33,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
   const tokens = load('src/lib/agent-tokens.ts', { crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/apps/crypto': crypto }, { Buffer, Date });
   const assignee = load('src/lib/issue-assignee.ts', { './agent-handoffs': handoffs });
   const seats = load('src/lib/agent-seats.ts', { '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens, '@/lib/issue-assignee': assignee }, { Date });
-  const loadRunners = clock => load('src/lib/agent-runners.ts', { '@/lib/agent-seats': seats, crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens }, { Date: clock });
+  const loadRunners = (clock, issuer = tokens) => load('src/lib/agent-runners.ts', { '@/lib/agent-seats': seats, crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': issuer }, { Date: clock });
   const runners = loadRunners(Date);
   const middleware = load('src/lib/apps/auth-middleware.ts', { crypto: require('node:crypto'), 'next/server': response,
     '@/lib/apps/crypto': crypto, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'), '@/lib/post-access': load('src/lib/post-access.ts'),
@@ -854,6 +854,77 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
       }
     });
   }
+
+  for (const phase of ['renewal', 'replacement', 'held reply', 'new reply']) {
+    await t.test(`a live extension during the ${phase} read survives the original deadline`, async t => {
+      const { credential, tokenId, start } = await trialAtCheckout(t);
+      const { run } = await start();
+      let now = run.leaseUntil.getTime() - 1, extended = false;
+      if (phase === 'renewal') {
+        await prisma.appToken.update({ where: { id: tokenId }, data: { tokenExpiresAt: new Date(now + 86_400_000) } });
+      }
+      const timed = loadRunners(class extends Date {
+        constructor(value = now) { super(value); }
+        static now() { return now; }
+      });
+      const extend = async () => {
+        if (extended) return;
+        extended = true;
+        await prisma.agentRun.update({ where: { id: run.id }, data: { leaseUntil: new Date(now + 60_000) } });
+        now += 1000;
+      };
+      const refresh = () => timed.fetchSeats(credential, phase === 'renewal' || phase === 'held reply' ? [tokenId] : []);
+      let result;
+      if (phase.endsWith('reply')) {
+        let reads = 0, prepared = false;
+        result = await afterRead(prisma, '$transaction', () => { prepared = true; },
+          () => afterRead(prisma, '$queryRaw', () => {
+            if (phase === 'held reply' ? ++reads === 2 : prepared) return extend();
+          }, refresh));
+      } else {
+        // The database has read the lease, but the transaction has yet to receive the result.
+        const transact = prisma.$transaction;
+        prisma.$transaction = (operation, ...options) => transact.call(prisma, async tx => {
+          const read = tx.$queryRaw;
+          tx.$queryRaw = async (...args) => {
+            const rows = await read.apply(tx, args);
+            if (rows[0]?.leaseUntil?.getTime() === run.leaseUntil.getTime()) await extend();
+            return rows;
+          };
+          try { return await operation(tx); } finally { tx.$queryRaw = read; }
+        }, ...options);
+        try { result = await refresh(); } finally { prisma.$transaction = transact; }
+      }
+      assert.ok(extended);
+      assert.deepEqual(Array.from(result.seats, seat => seat.id), [ada.id]);
+      const [seat] = result.seats;
+      assert.equal(seat.problem, undefined);
+      if (phase === 'held reply') assert.equal(seat.tokenId, tokenId);
+      else {
+        assert.ok(seat.tokenId);
+        assert.notEqual(seat.tokenId, tokenId);
+      }
+    });
+  }
+
+  await t.test('a finished trial still reports its program without preparing another seat', async t => {
+    const { credential, start } = await trialAtCheckout(t);
+    const { run } = await start();
+    await prisma.agentRun.update({ where: { id: run.id }, data: { state: 'finished', endedAt: new Date(), program: null } });
+    let attempts = 0;
+    const client = loadRunners(Date, { createAgentToken: input => {
+      attempts++;
+      return tokens.createAgentToken(input);
+    } });
+    for (const report of [{ ended: [{ run: run.id, program: 'test' }] }, {}]) {
+      const result = await client.fetchSeats(credential, [], report);
+      assert.ok(result.runner.trial.usedAt);
+      assert.equal(result.seats.length, 0);
+      assert.equal(result.refusedRuns, undefined);
+    }
+    assert.equal((await prisma.agentRun.findUniqueOrThrow({ where: { id: run.id } })).program, 'test');
+    assert.equal(attempts, 0);
+  });
 
   await t.test("archiving the run's project suspends a workspace-wide trial until the project is restored", async t => {
     const scope = projectId => prisma.agentSeat.update({ where: { id: ada.id }, data: { projectId } });
