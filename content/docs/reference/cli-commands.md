@@ -535,7 +535,7 @@ Writes.
 collab seat setup ID
 ```
 
-collab seat setup PROJECT [PROJECT ...] [--roles JSON] [--yes]. Preview all catalogue roles, existing seats and proposed creations for each project ID or prefix. --roles takes a JSON array of role IDs. The default is developer, reviewer, release and security. Planner is shared across the workspace. All projects must pass preview before setup applies. --yes creates missing seats for the runner and switches projects to seats. --dry-run previews even with --yes. --carry-over selects issue keys to carry to a developer seat. Only a person can apply and no token is printed.
+collab seat setup PROJECT [PROJECT ...] [--roles JSON] [--yes]. Preview all catalogue roles, existing seats and proposed creations for each project ID or prefix. --roles takes a JSON array of role IDs. The default is developer, reviewer, release, security, lead and planner. Planner is shared across the workspace. All projects must pass preview before setup applies. --yes creates missing seats for the runner and switches projects to seats. --dry-run previews even with --yes. --carry-over selects issue keys to carry to a developer seat. Only a person can apply and no token is printed.
 
 ID is the resource ID.
 
