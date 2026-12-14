@@ -23,9 +23,11 @@ function source(scope: SearchScope, type: SearchType) {
         OR (seat."projectId" IS NOT NULL AND seat."projectId" IS DISTINCT FROM ${project})))
     ${allowedProjects ? sql`AND ${project} = ANY(${allowedProjects}::text[])` : Prisma.empty}
     ${projectId ? sql`AND ${project} = ${projectId}` : Prisma.empty}`;
+  // Prisma stores UTC in timestamp columns. Avoid implicit timestamptz
+  // comparisons that interpret the column in the database session zone.
   const dates = sql`
-    ${after ? sql`AND ${time} >= ${new Date(after)}` : Prisma.empty}
-    ${before ? sql`AND ${time} <= ${new Date(before)}` : Prisma.empty}`;
+    ${after ? sql`AND ${time} >= ${new Date(after).toISOString()}::timestamp` : Prisma.empty}
+    ${before ? sql`AND ${time} <= ${new Date(before).toISOString()}::timestamp` : Prisma.empty}`;
   const identity = sql`d.id, ${type}::text AS type, ${project} AS "projectId", ${time} AS "updatedAt"`;
   if (type === 'note') return {
     identity, table: sql`"Note"`, joins: Prisma.empty,
@@ -216,8 +218,24 @@ export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = qu
     SELECT id, type, "exactIdentifier", CASE WHEN lower(title) = lower(${text}) THEN 2 ELSE 1 END AS score
     FROM documents WHERE "exactIdentifier" OR strpos(lower(title || E'\\n' || body), lower(${text})) > 0)`
     : query.mode === 'fuzzy' ? fuzzyScore(text)
-      : sql`parsed AS MATERIALIZED (SELECT *, websearch_to_tsquery('simple', ${text}) AS terms,
-          CASE WHEN length(title) + length(body) <= ${singleVectorLimit} THEN ${vector(sql`title`, sql`body`)} END AS tokens FROM documents),
+      : sql`search AS MATERIALIZED (SELECT websearch_to_tsquery('simple', ${text}) AS terms),
+        needles AS MATERIALIZED (
+          SELECT terms, strpos(tree, '|') > 0 AS alternatives,
+            CASE WHEN tree ~ '^[( ]*''[a-z0-9./@+-]+''([() ]*(&|[|]|<->)[() ]*''[a-z0-9./@+-]+'')*[) ]*$'
+              THEN ARRAY(SELECT '%' || m[1] || '%' FROM regexp_matches(tree, '''([a-z0-9./@+-]+)''', 'g') m)
+            END AS patterns
+          FROM (SELECT terms, querytree(terms) AS tree FROM search) positive
+        ),
+        parsed AS MATERIALIZED (SELECT documents.*, terms,
+          CASE WHEN length(title) + length(body) <= ${singleVectorLimit} THEN ${vector(sql`title`, sql`body`)} END AS tokens
+          FROM documents CROSS JOIN needles
+          -- The simple dictionary lowercases words without stemming. Reject
+          -- impossible rows before parsing full revision histories. For OR,
+          -- only one positive word is necessary. Unrecognized trees, including
+          -- negative-only searches, always fall through to the full recheck.
+          WHERE "exactIdentifier" OR patterns IS NULL OR CASE WHEN alternatives
+            THEN lower(title || ' ' || body) LIKE ANY(patterns)
+            ELSE lower(title || ' ' || body) LIKE ALL(patterns) END),
         ranked AS MATERIALIZED (SELECT id, type, "exactIdentifier", CASE
           WHEN tokens IS NULL ${saturated} THEN ${longScore()}::float
           WHEN tokens @@ terms THEN ts_rank_cd(tokens, terms)::float END AS score FROM parsed)`;

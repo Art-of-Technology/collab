@@ -20,7 +20,7 @@ after(async () => {
 test('lexical search executes against PostgreSQL: exact, full-text, fuzzy, isolation and bounded query inputs', async t => {
   execFileSync(join(bindir, 'initdb'), ['-D', join(directory, 'data'), '-A', 'trust', '--no-locale', '-E', 'UTF8'], { stdio: 'pipe' });
   execFileSync(join(bindir, 'pg_ctl'), ['-D', join(directory, 'data'), '-l', join(directory, 'server.log'),
-    '-o', `-k ${directory} -c listen_addresses='' -c fsync=off`, '-w', 'start'], { stdio: 'pipe' });
+    '-o', `-k ${directory} -c listen_addresses='' -c fsync=off -c timezone=Europe/London`, '-w', 'start'], { stdio: 'pipe' });
   started = true;
   const url = `postgresql://${encodeURIComponent(userInfo().username)}@localhost/postgres?host=${encodeURIComponent(directory)}`;
   prisma = new PrismaClient({ datasources: { db: { url } } });
@@ -360,6 +360,25 @@ test('indexed workspace search', async t => {
     db.psql(`UPDATE "Issue" SET description = repeat('echo ',1800) || 'tailmarker' WHERE id = 'i8'`);
     for (const [query, expected] of [['"echo tailmarker"', ['i8']], ['tailmarker -"echo tailmarker"', []]]) {
       assert.deepEqual(ids(await search({ mode: 'keyword', type: 'issue', query })), expected, query);
+    }
+  });
+  await t.test('workspace keyword and hybrid avoid timeouts with many oversized issues and activity revisions', async () => {
+    // Include long revision histories as well as a tail-only mixed-case hit.
+    db.psql(`UPDATE "Issue" SET description = repeat('ordinary report ', 2500) ||
+        CASE WHEN id = 'i163' THEN repeat('more ', 7900) || 'RareBeacon' ELSE '' END
+      WHERE id IN (SELECT 'i'||n FROM generate_series(1,163) n);
+      UPDATE "BoardItemActivity" SET "oldValue" = repeat('previous description ', 1800)
+      WHERE id IN (SELECT 'a'||lpad(n::text,5,'0') FROM generate_series(1,500) n);
+      ANALYZE;`);
+    for (const [mode, query, expected, limit] of [
+      ['keyword', 'rarebeacon', ['i163'], 5], ['hybrid', queryCases.phrase, expectedIds.phrase, 5],
+      ['keyword', queryCases.key, expectedIds.key, 1],
+    ]) {
+      const start = performance.now();
+      assert.deepEqual(ids(await search({ mode, query, limit })), expected);
+      const elapsed = performance.now() - start;
+      t.diagnostic(`Oversized workspace ${mode} (${query}) took ${elapsed.toFixed(1)} ms`);
+      assert.ok(elapsed < 4000, `${mode} took ${elapsed} ms`);
     }
   });
   await t.test('project seat restricts ranking and counts across all types, including shared and trashed Notes', async () => {
