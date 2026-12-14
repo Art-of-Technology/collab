@@ -354,9 +354,11 @@ How the 10 minutes are counted:
 | The runner is offline | Its last call. Offline already means 10 minutes of silence, so nothing more is waited for. |
 | No runner is connected | When the last runner was removed, or when the seat was made, whichever is later. |
 
-When a one-seat trial starts its run, its runner stops supplying room. Allow at least 10 minutes for unstarted work and 30 minutes for started work from that checkout, even if a different runner went offline earlier. If the seat regains room and later runs out again, the wait starts again.
+A **one-seat trial** stops supplying room when it starts its run. If that leaves the seat with no room, count from that checkout even if another runner went offline earlier. Allow at least 10 minutes for unstarted work and 30 minutes for started work. If another runner keeps the seat available, work stays put. Start a new wait if the seat later loses that capacity.
 
-Removing a used trial runner leaves that wait unchanged. Removing the last unused trial runner counts from removal if it had already fetched the seat, even without a room reading. A replacement seat cannot inherit time spent waiting by a retired seat. Other seats keep their own deadlines.
+For example, a trial starts at 09:00 and another runner keeps working until it pauses at 09:05. If the pause leaves the seat with no room, unstarted work can move from 09:15 and eligible started work from 09:35. The other conditions above still apply.
+
+Removing a used trial runner or pairing a new trial runner that has yet to fetch the seat leaves the wait unchanged. If removing an unused trial runner takes away the seat’s last available capacity, count from removal. This applies even if the runner fetched the seat without reporting a percentage. A replacement seat starts with its own history. Once a runner stops serving the seat, its updates for other seats cannot change these deadlines.
 
 An unstarted request Collab moved:
 
