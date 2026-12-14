@@ -148,11 +148,26 @@ test('returns only field names on invalid input', () => {
   assert.deepEqual(filled, { ok: true, card: expected });
   assert.ok(!JSON.stringify(filled).includes('PRIVATE'));
 
+  // A label that names a property every object has is still an unknown line.
+  for (const label of ['Constructor', 'toString', 'Has own property', '__proto__']) {
+    assert.deepEqual(read(card({ shares: `- ${label}: PRIVATE-VALUE` })), { ok: true, card: expected }, label);
+  }
+
+  // Every declared path is read and checked, in code or not.
+  assert.deepEqual(read(card({ context: '- Context: issues. May change: `src/a.ts` (new), src/b.ts, src/agent-{seats,tokens}.ts (the reader). Nothing else.' })).card.paths,
+    ['src/a.ts', 'src/b.ts', 'src/agent-{seats,tokens}.ts']);
+
   // A path that leaves the repository, a second context line or a second card is not read as a card.
-  for (const path of ['`../PRIVATE.ts`', '`/etc/PRIVATE`', '`src/../../PRIVATE.ts`', '`https://example.test/PRIVATE.ts`', '`src\\PRIVATE.ts`']) {
+  for (const path of ['`../PRIVATE.ts`', '`/etc/PRIVATE`', '`src/../../PRIVATE.ts`', '`https://example.test/PRIVATE.ts`', '`src\\PRIVATE.ts`',
+    '`src/a.ts`, ../PRIVATE.ts', '`src/a.ts`, src/..', 'src/a.ts, `src/...`']) {
     const escape = read(card({ context: `- Context: issues. May change: ${path}` }));
     onlyNames(escape, path);
     assert.deepEqual(escape.missing, ['context'], path);
+  }
+  for (const file of ['`tests/..`', '`tests/...`', '`../PRIVATE.test.cjs`', '`/tmp/PRIVATE.test.cjs`']) {
+    const escape = read(card({ tests: `- Tests, written first:\n  - ${file} › "PRIVATE name"` }));
+    onlyNames(escape, file);
+    assert.deepEqual(escape.missing, ['tests'], file);
   }
   const twice = read(card({ wave: '- Context: PRIVATE-MARKER. May change: `src/PRIVATE.ts`' }));
   onlyNames(twice, 'two context lines');

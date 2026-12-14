@@ -92,23 +92,26 @@ const ISSUE_KEY = /\b[A-Z][A-Z0-9]{1,9}-\d{1,7}\b/g;
 const INTERFACE = /(?<![\w@.])[A-Za-z][A-Za-z0-9]{0,63}@\d{1,6}(?![\w@])/g;
 const CONTEXT_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
-// A repository-relative path or pattern: no absolute path, no parent step, no URL, no backslash.
+// A path that leaves the repository: absolute, a parent step (even with punctuation after it), a URL or a backslash.
+const escapes = (token: string) => /\\|:\/\/|^\/|(?:^|\/)\.\.(?:\/|[.,;:]*$)/.test(token);
+
+// A repository-relative path or pattern, or null for anything else.
 function repositoryPath(token: string): string | null {
-  const path = token.replace(/^[`'"“”‘’]+|[`'"“”‘’]+$/g, '').replace(/[.,;:]+$/, '');
+  const raw = token.replace(/^[`'"“”‘’]+|[`'"“”‘’]+$/g, '');
+  if (escapes(raw)) return null;
+  const path = raw.replace(/[.,;:]+$/, '');
   if (!path || path.length > MAX_TEXT || !/[./]/.test(path)) return null;
   if (!/^[A-Za-z0-9._\-/*{},[\]()@+!]+$/.test(path)) return null;
   if (path.startsWith('/') || path.split('/').some(part => part === '..')) return null;
   return path;
 }
 
-// "May change": the code spans when there are any, otherwise the comma-separated items. Words that
-// are not paths are left out; one that looks like a path and leaves the repository spoils them all.
-function changedPaths(html: string): string[] | null {
-  const spans = [...html.matchAll(/<code\b[^>]*>([\s\S]*?)<\/code>/gi)].map(match => decode(match[1]));
-  const tokens = spans.length ? spans : splitItems(decode(html)).map(item => item.split(' ')[0]);
+// "May change": the first word of each comma-separated item, in code or not; the rest of an item is
+// a note. Words that are not paths are left out; one that leaves the repository spoils them all.
+function changedPaths(text: string): string[] | null {
   const paths: string[] = [];
-  for (const token of tokens) {
-    if (/[\\]|:\/\/|(^|\/)\.\.(\/|$)|^\//.test(token)) return null;
+  for (const token of splitItems(text).map(item => item.split(' ')[0])) {
+    if (escapes(token.replace(/^[`'"“”‘’]+|[`'"“”‘’]+$/g, ''))) return null;
     const path = repositoryPath(token);
     if (path && !paths.includes(path)) paths.push(path);
   }
@@ -135,7 +138,7 @@ function readContext(lines: Item[]) {
   if (!match || unfilled(value) || !CONTEXT_NAME.test(match[1]) || match[1].length > 64) return null;
   const change = match[2].trim();
   if (/^nothing\b/i.test(change)) return { context: match[1], mode: 'no-write' as const, paths: [] };
-  const paths = changedPaths(lines[0].html.split(/May change:/i).slice(1).join('May change:'));
+  const paths = changedPaths(change);
   return paths && paths.length ? { context: match[1], mode: 'write' as const, paths } : null;
 }
 
@@ -210,7 +213,7 @@ export function readWorkCard(description: unknown, trusted: WorkCardTrusted): Wo
   const lines: Lines = { context: [], needs: [], consumes: [], produces: [], tests: [], size: [] };
   for (const item of items) {
     const line = item.depth === 1 ? labelled(item.text) : null;
-    const key = line ? LABELS[line.label] : undefined;
+    const key = line && Object.hasOwn(LABELS, line.label) ? LABELS[line.label] : undefined;
     if (key) lines[key].push(item);
   }
   const context = readContext(lines.context);
