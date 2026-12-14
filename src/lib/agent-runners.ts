@@ -152,7 +152,8 @@ export async function admitRunner(input: { workspaceId: string; actorId: string;
   trial?: { seatId: string } }) {
   const { workspaceId, actorId, kind = 'person' } = input;
   const trialSeatId = input.trial?.seatId;
-  if (input.trial !== undefined && (kind !== 'company' || typeof trialSeatId !== 'string' || !/^\S{1,128}$/.test(trialSeatId))) {
+  if (input.trial !== undefined && (kind !== 'company' || typeof trialSeatId !== 'string' ||
+    !/^\S{1,128}$/.test(trialSeatId) || /[\u0000\uD800-\uDFFF]/u.test(trialSeatId))) {
     throw new HandoffError('invalid_request', 'A company trial needs one selected seat', 400);
   }
   const ownerId = kind === 'company' ? null : input.ownerId ?? actorId;
@@ -444,6 +445,7 @@ export async function fetchSeats(credential: string, have: string[],
     orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, tokenExpiresAt: true, createdAt: true } }) : [];
   const renewFrom = new Date(now.getTime() + RUNNER_RENEW_DAYS * 86_400_000);
   let answer = [];
+  let issuedTrialTokenId: string | null = null;
   const deliver = !trialSeatId || (await trialDelivery(prisma, runner.id, trialSeatId)).deliver;
   for (const { userId, ownerId: seatOwner, ...details } of deliver ? seats : []) {
     if (!seatOwner) continue;
@@ -463,9 +465,6 @@ export async function fetchSeats(credential: string, have: string[],
         seat: async (tx, account) => {
           // Held to the end: removing the runner waits for this token and revokes it, and a runner removed first gets none.
           if (!(await tx.$queryRaw<unknown[]>`SELECT 1 FROM "AgentRunner" WHERE "id" = ${runner.id} AND "removedAt" IS NULL FOR SHARE`).length) throw refused();
-          if (trialSeatId && (seat.id !== trialSeatId || !(await trialDelivery(tx, runner.id, trialSeatId)).deliver)) {
-            throw new HandoffError('runner_trial_used', 'This trial has finished', 409);
-          }
           // The person again, on the row that switching a member off holds: someone switched off first gets no token.
           await tx.$queryRaw`SELECT "id" FROM "WorkspaceMember" WHERE "userId" = ${seatOwner} AND "workspaceId" = ${workspaceId} FOR SHARE`;
           if (!await tx.workspace.findFirst({ where: inWorkspace(workspaceId, seatOwner), select: { id: true } })) {
@@ -486,8 +485,13 @@ export async function fetchSeats(credential: string, have: string[],
           const spare = kept?.id ?? live[0]?.id;
           const before = live.filter(token => token.id !== spare);
           if (before.length) await tx.appToken.updateMany({ where: { id: { in: before.map(token => token.id) } }, data: { isRevoked: true, revokedAt: new Date() } });
+          // A run may end while the seat, project or earlier tokens are locked. Roll back the renewal in that case.
+          if (trialSeatId && (seat.id !== trialSeatId || !(await trialDelivery(tx, runner.id, trialSeatId)).deliver)) {
+            throw new HandoffError('runner_trial_used', 'This trial has finished', 409);
+          }
         } });
       // `problem` names why no token was made this time (its member is switched off, or the seat changed); the next ask tries again.
+      if (trialSeatId && !minted.error) issuedTrialTokenId = minted.id;
       answer.push(minted.error ? { ...holding, problem: minted.error }
         : { ...seat, tokenId: minted.id, expiresAt: minted.expiresAt, token: minted.token });
     } catch (error) {
@@ -546,8 +550,14 @@ export async function fetchSeats(credential: string, have: string[],
     answer = answer.filter(row => eligible.has(row.id));
   }
   const trial = trialSeatId ? await trialDelivery(prisma, runner.id, trialSeatId) : null;
+  const delivered = trial && !trial.deliver ? [] : answer;
+  // A trial has one seat. If it disappeared after issuance, retire only this response's undelivered token.
+  if (issuedTrialTokenId && !delivered.length) {
+    await prisma.appToken.updateMany({ where: { id: issuedTrialTokenId, runnerId: runner.id, isRevoked: false },
+      data: { isRevoked: true, revokedAt: new Date() } });
+  }
   return { runner: { id: runner.id, name: runner.name, workspaceId, ownerId, ...(company && { kind: 'company' as const }),
     ...(trial && { trial: { seatId: trialSeatId, usedAt: trial.usedAt } }) },
-    seats: trial && !trial.deliver ? [] : answer, ...(notStored.length > 0 && { refused: notStored }),
+    seats: delivered, ...(notStored.length > 0 && { refused: notStored }),
     ...(runsNotStored.length > 0 && { refusedRuns: runsNotStored }) };
 }

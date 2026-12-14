@@ -56,7 +56,7 @@ test('one seat for a company trial', async t => {
     for (const trial of [null, {}, true, { seatId: chosen.id, runs: 2 }]) {
       assert.equal((await admit('owner', { ...body, trial }))[0], 400);
     }
-    for (const seatId of [null, 1, '', ' ', 'a b', chosen.id + '\n', 'x'.repeat(129)]) {
+    for (const seatId of [null, 1, '', ' ', 'a b', chosen.id + '\n', 'a\u0000b', '\uD800', '\uDFFF', 'x'.repeat(129)]) {
       const request = { ...body, trial: { seatId } };
       assert.equal((await admit('owner', request))[0], 400);
       await assert.rejects(runners.admitRunner({ workspaceId: 'w', actorId: 'owner', ...request }), { code: 'invalid_request', status: 400 });
@@ -146,13 +146,20 @@ test('one seat for a company trial', async t => {
     assert.equal(live.seats[0].id, chosen.id);
     assert.equal(live.runner.trial.usedAt.getTime(), used.getTime());
     assert.equal((await row('owner')).seats, 0);
-    const renewed = await caller(live.seats[0]);
+    // A waiting job with a live lease may still renew its selected seat.
+    await prisma.agentRun.update({ where: { id: run.id }, data: { state: 'waiting' } });
+    await prisma.appToken.update({ where: { id: live.seats[0].tokenId }, data: { tokenExpiresAt: new Date(Date.now() + 86_400_000) } });
+    const renewal = await fetch([live.seats[0].tokenId]);
+    assert.deepEqual(Array.from(renewal.seats, seat => seat.id), [chosen.id]);
+    assert.ok(renewal.seats[0].token);
+    assert.notEqual(renewal.seats[0].tokenId, live.seats[0].tokenId);
+    const renewed = await caller(renewal.seats[0]);
 
     const tokenCount = () => prisma.appToken.count({ where: { runnerId: runner.id } });
     const before = await tokenCount();
     for (const state of ['running', 'waiting']) {
       await prisma.agentRun.update({ where: { id: run.id }, data: { state, leaseUntil: new Date(0) } });
-      assert.equal((await fetch([live.seats[0].tokenId])).seats.length, 0, `expired ${state} lease returned a held seat`);
+      assert.equal((await fetch([renewal.seats[0].tokenId])).seats.length, 0, `expired ${state} lease returned a held seat`);
       assert.equal((await fetch()).seats.length, 0, `expired ${state} lease returned a fresh token`);
     }
     assert.equal(await tokenCount(), before);
@@ -164,7 +171,7 @@ test('one seat for a company trial', async t => {
       note: ['Done', 'Decisions', 'Evidence', 'Next'].map(h => '## ' + h + '\nVerified').join('\n') });
     const sibling = await prisma.agentRun.create({ data: { workspaceId: 'w', seatId: chosen.id, issueId: 'i', userId: chosen.userId,
       runner: 'test', generation: 'g', runnerId: null, state: 'finished', endedAt: new Date() } });
-    const ended = await fetch([live.seats[0].tokenId], {
+    const ended = await fetch([renewal.seats[0].tokenId], {
       rooms: [room(chosen), room(next)], ended: [run, sibling].map(r => ({ run: r.id, program: 'test' })),
     });
     assert.equal(ended.seats.length, 0);
