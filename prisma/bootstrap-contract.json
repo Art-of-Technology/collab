@@ -198,6 +198,10 @@
     {
       "name": "20261213000200_workspace_transfer",
       "sha256": "58e5840d727298761a7771003eb11c7623f19fd420f53c5abeb8f29bdd9fb604"
+    },
+    {
+      "name": "20261214000100_workspace_search",
+      "sha256": "9c7907837b12a8834414fe8a2ef7ea753ff88328184c6e4e0ad64ff6e625416c"
     }
   ],
   "unmodeledCatalog": {

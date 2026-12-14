@@ -68,23 +68,35 @@ test('populated migration survives lock failure and retry, preserving records an
   assert.deepEqual(await query(`SELECT description FROM "Issue" WHERE id = 'i1'`), [{ description: 'after migration' }]);
 });
 
-// Small tables can be cheaper to scan. Prove the matching path is available
-// and actually returns the target through the named index.
+// Check the default planner and the result independently.
 async function probe(source, suffix, predicate) {
   const { table, eligible = 'true', id } = source;
   const sql = `SELECT id FROM "${table}" WHERE ${eligible} AND (${predicate})`;
-  const plan = db.psql(`SET enable_seqscan = off; EXPLAIN (ANALYZE, COSTS OFF) ${sql}`).toString();
-  assert.ok(plan.includes(`wssearch_${table.toLowerCase()}_${suffix}`), plan);
-  assert.deepEqual(await query(sql), [{ id }], sql);
+  await db.prisma.$transaction(async tx => {
+    await tx.$executeRawUnsafe('SET LOCAL pg_trgm.word_similarity_threshold = 0.5');
+    assert.deepEqual(await tx.$queryRawUnsafe(sql), [{ id }], sql);
+    const plan = await tx.$queryRawUnsafe(`EXPLAIN (ANALYZE, COSTS OFF) ${sql}`);
+    const lines = plan.map(row => row['QUERY PLAN']).join('\n');
+    assert.ok(lines.includes(`wssearch_${table.toLowerCase()}_${suffix}`), lines);
+  });
 }
 
 test('full text, literal, typo and identifier probes use matching indexes on every eligible source', async () => {
   apply();
+  // Give the planner enough rows to prefer GIN even for short notes and runs.
+  db.psql(`
+    INSERT INTO "Note" (id,title,content,"authorId","workspaceId",scope,"updatedAt")
+      SELECT 'extra'||n, 'Memo '||n, '<p>Pending</p>', 'owner', 'w', 'WORKSPACE', now() FROM generate_series(1,10000) n;
+    INSERT INTO "AgentRun" (id,"workspaceId","issueId","userId",runner,generation,state,note,"endedAt")
+      SELECT 'extra'||n, 'w', 'i1', 'reader', 'local', 'extra'||n, 'finished', 'Complete', now() FROM generate_series(1,10000) n;
+    INSERT INTO "IssueComment" (id,"issueId","authorId",content,"updatedAt")
+      SELECT 'extra'||n, 'i1', 'owner', 'Discussion', now() FROM generate_series(1,10000) n;
+  `);
   for (const source of sources) {
     const { table, title, body, id, field } = source;
     const titleField = table === 'BoardItemActivity' ? 'action' : 'title';
     db.psql(`UPDATE "${table}" SET ${field} = 'company pool lanternprobe'
-      ${title ? `, ${titleField} = 'company pool'` : ''} WHERE id = '${id}'; ANALYZE "${table}";`);
+      ${title ? `, ${titleField} = 'company pool'` : ''} WHERE id = '${id}'; VACUUM ANALYZE "${table}";`);
     const vector = `setweight(to_tsvector('simple', ${title || "''"}), 'A') || setweight(to_tsvector('simple', ${body}), 'B')`;
     await probe(source, 'fts', `(${vector}) @@ websearch_to_tsquery('simple', 'lanternprobe')`);
     await probe(source, 'body', `lower(${body}) LIKE '%lanternprobe%'`);
