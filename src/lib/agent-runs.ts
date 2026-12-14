@@ -428,8 +428,9 @@ async function markLost(workspaceId: string) {
 
 const trialScope = () => new HandoffError('runner_trial_scope', 'This trial allows one run for the selected seat only', 403);
 
-// Runner reports take the runner before the seat. Lock only a scoped runner, in that same order.
-// Admission fixes the scope for life, so an ordinary runner cannot become a trial between reads.
+// Admission fixes the scope for life, so only trial runners need a lock here.
+// Token renewal locks the account before the runner. Runner reports lock the runner before the seat.
+// Take the project advisory lock before the issue to match mode switches that carry over claims.
 async function lockRunnerTrial(tx: Prisma.TransactionClient, context: Caller, projectId: string) {
   const runnerId = context.token?.runnerId;
   if (!runnerId) return;
@@ -493,13 +494,15 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
           FOR SHARE OF p, w`;
         if (!workspace) throw trialScope();
         if (workspace.ownerId !== seat.ownerId) {
+          // A transfer can create the outgoing owner's membership while we wait for the workspace lock.
+          // Read it in a separate statement so that commit is visible.
           const [member] = await tx.$queryRaw<{ id: string }[]>`
             SELECT id FROM "WorkspaceMember" WHERE "workspaceId" = ${trial.workspaceId}
               AND "userId" = ${seat.ownerId} AND status FOR SHARE`;
           if (!member) throw trialScope();
         }
-        // System app authentication names the presented AppToken record. Lock it and the
-        // seat account's membership after waiting for any concurrent revocation.
+        // The virtual installation identifies the presented AppToken. The app's system status,
+        // the token and the seat account's membership can all change while checkout waits.
         const installation = context.installation?.id;
         if (context.app.slug !== AGENT_APP_SLUG || !installation?.startsWith('system_')) throw trialScope();
         const [access] = await tx.$queryRaw<{ tokenExpiresAt: Date | null }[]>`
