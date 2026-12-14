@@ -15,7 +15,7 @@ export const searchQuerySchema = z.object({
   after: z.string().datetime({ offset: true }).optional(),
   before: z.string().datetime({ offset: true }).optional(),
   limit: integer(20, 1, 50),
-  offset: integer(0, 0, 50000),
+  offset: integer(0, 0, Number.MAX_SAFE_INTEGER - 50),
   maxTokens: integer(8000, 1024, 64000),
 }).strict().refine(value => !value.after || !value.before || new Date(value.after) <= new Date(value.before), {
   message: 'after must not be later than before', path: ['after'],
