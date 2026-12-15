@@ -65,7 +65,10 @@ export function matchLegacyStatus<Status extends Pick<ProjectHomeStatus, 'name' 
   return matches.length === 1 ? matches[0] : null;
 }
 
-/** The active status an issue saved before project statuses existed is counted in, by the label it was saved with. */
+/**
+ * Summary counts can group an unmatched legacy final label under `done` or the only final status.
+ * Progress uses {@link matchLegacyStatus} because that fallback could turn “completed” into “cancelled”.
+ */
 export function resolveLegacyStatus<Status extends Pick<ProjectHomeStatus, 'name' | 'displayName' | 'isFinal'>>(
   label: string, activeStatuses: Status[],
 ) {
@@ -373,7 +376,7 @@ export async function loadProjectHome(projectId: string, workspaceId: string, us
       take: PAGE_SIZE,
       orderBy: pageOrder,
     }))) {
-      // Resolve old labels for Project Home only. A linked status takes precedence.
+      // A linked status takes precedence even when its record is unavailable.
       const batch = stored.map(issue => issue.statusId === null
         ? { ...issue, projectStatus: resolveLegacyStatus(legacyStatusLabel(issue), activeStatuses) }
         : issue);
