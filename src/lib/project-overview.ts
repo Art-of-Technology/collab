@@ -586,6 +586,7 @@ export async function loadProjectHome(projectId: string, workspaceId: string, us
     const status = issue.projectStatus?.projectId === projectId ? issue.projectStatus : null;
     return {
       ...issueRef(issue),
+      type: issue.type,
       milestoneId: issue.milestoneId && milestoneIds.has(issue.milestoneId) ? issue.milestoneId : null,
       statusId: status?.id ?? null,
       status: status?.displayName ?? status?.name ?? (legacyStatusLabel(issue) || 'No status'),
