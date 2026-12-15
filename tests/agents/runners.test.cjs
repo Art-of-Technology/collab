@@ -35,9 +35,10 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
   const seats = load('src/lib/agent-seats.ts', { '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens, '@/lib/issue-assignee': assignee }, { Date });
   const loadRunners = (clock, issuer = tokens) => load('src/lib/agent-runners.ts', { '@/lib/agent-seats': seats, crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': issuer }, { Date: clock });
   const runners = loadRunners(Date);
-  const middleware = load('src/lib/apps/auth-middleware.ts', { crypto: require('node:crypto'), 'next/server': response,
+  const loadMiddleware = clock => load('src/lib/apps/auth-middleware.ts', { crypto: require('node:crypto'), 'next/server': response,
     '@/lib/apps/crypto': crypto, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'), '@/lib/post-access': load('src/lib/post-access.ts'),
-    '@/lib/auth-error-diagnostics': load('src/lib/auth-error-diagnostics.ts'), '@/lib/prisma': { prisma } }, globals);
+    '@/lib/auth-error-diagnostics': load('src/lib/auth-error-diagnostics.ts'), '@/lib/prisma': { prisma } }, { ...globals, Date: clock });
+  const middleware = loadMiddleware(Date);
   const http = load('src/lib/agent-handoff-http.ts', { zod, 'next/server': response, './agent-handoffs': handoffs }, globals);
   const deps = { zod, 'next/server': response, '@/lib/prisma': { prisma }, '@/lib/apps/auth-middleware': middleware, '@/lib/agent-seats': seats,
     '@/lib/agent-handoff-http': http, '@/lib/agent-runners': runners, '@/lib/auth-options': { authOptions: {} } };
@@ -963,6 +964,57 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     const live = await prisma.appToken.findMany({ where: { runnerId, isRevoked: false }, select: { id: true } });
     assert.deepEqual(live.map(row => row.id).sort(), [tokenId, retry].sort());
   });
+
+  const timedMiddleware = clock => loadMiddleware(class extends Date {
+    constructor(value = clock()) { super(value); }
+    static now() { return clock(); }
+  });
+
+  await t.test('the runner expiry deadline also applies after adoption', async t => {
+    const { tokenId, token } = await trialAtCheckout(t);
+    const deadline = Date.now() + 60_000;
+    await prisma.appToken.update({ where: { id: tokenId }, data: { tokenExpiresAt: new Date(deadline) } });
+    let now = deadline - 1;
+    const timed = timedMiddleware(() => now);
+    const authenticate = () => timed.authenticateAppRequest(new Request('https://collab.test/api', {
+      headers: { Authorization: `Bearer ${token}` },
+    }));
+    assert.equal((await authenticate()).success, true);
+    now = deadline;
+    assert.equal((await authenticate()).error?.statusCode, 401);
+    now++;
+    assert.equal((await authenticate()).error?.code, 'token_expired');
+  });
+
+  for (const delay of [0, 1]) {
+    await t.test(`a replacement reaching expiry during adoption keeps the held connection (deadline + ${delay} ms)`, async t => {
+      const { tokenId, token, start, refresh } = await trialAtCheckout(t);
+      await start();
+      await prisma.appToken.update({ where: { id: tokenId }, data: { tokenExpiresAt: new Date(Date.now() + 86_400_000) } });
+      const [status, renewal] = await refresh();
+      assert.equal(status, 200);
+      const [replacement] = renewal.seats;
+      assert.notEqual(replacement.tokenId, tokenId);
+      const deadline = Date.now() + 60_000;
+      await prisma.appToken.update({ where: { id: replacement.tokenId }, data: { tokenExpiresAt: new Date(deadline) } });
+
+      // Only the middleware clock advances, immediately after the account lock is acquired.
+      let now = deadline - 1;
+      const timed = timedMiddleware(() => now);
+      const transact = prisma.$transaction;
+      prisma.$transaction = (operation, ...options) => transact.call(prisma, tx =>
+        afterRead(tx, '$queryRaw', () => { now = deadline + delay; }, () => operation(tx)), ...options);
+      let result;
+      try {
+        result = await timed.authenticateAppRequest(new Request('https://collab.test/api', {
+          headers: { Authorization: `Bearer ${replacement.token}` },
+        }));
+      } finally { prisma.$transaction = transact; }
+      assert.equal(now, deadline + delay);
+      assert.equal(result.error?.statusCode, 401);
+      assert.equal(await me(token), 200);
+    });
+  }
 
   for (const failure of ['finish', 'report']) {
     await t.test(`first use of a replacement pruned by a retry cannot invalidate the held token after a late ${failure}`, async t => {

@@ -269,7 +269,8 @@ const adoptedTokens = new Set<string>();
  */
 async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userId: string | null; tokenExpiresAt: Date | null; createdAt: Date }) {
   const { id, runnerId, userId, accessToken, tokenExpiresAt } = token;
-  if (adoptedTokens.has(id)) return true;
+  const unexpired = () => !tokenExpiresAt || tokenExpiresAt > new Date();
+  if (adoptedTokens.has(id)) return unexpired();
   let adopted = false;
   const stillMatches = await prisma.$transaction(async tx => {
     // Only a replacement competes with a renewal. The initial token must leave
@@ -281,8 +282,7 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userI
       where: { id, runnerId, userId, accessToken, tokenExpiresAt, createdAt: token.createdAt, isRevoked: false },
       select: { id: true },
     });
-    if (!current) return false;
-    if (tokenExpiresAt && tokenExpiresAt < new Date()) return true;
+    if (!current || !unexpired()) return false;
     try {
       if (replacing) await tx.appToken.updateMany({
         where: older,
@@ -298,7 +298,7 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userI
     if (adoptedTokens.size >= 1000) adoptedTokens.delete(adoptedTokens.keys().next().value!);
     adoptedTokens.add(id);
   }
-  return stillMatches;
+  return stillMatches && unexpired();
 }
 
 async function findInstallationByAccessToken(token: string) {
@@ -432,7 +432,11 @@ async function matchAccessToken(token: string, fingerprint: string, verified?: V
           continue;
         }
 
-        if (appToken.runnerId && !await adoptRunnerToken({ ...appToken, runnerId: appToken.runnerId })) continue;
+        if (appToken.runnerId) {
+          // Already expired rows follow the existing token_expired response.
+          const expired = appToken.tokenExpiresAt && appToken.tokenExpiresAt < new Date();
+          if (!expired && !await adoptRunnerToken({ ...appToken, runnerId: appToken.runnerId })) continue;
+        }
 
         // Return virtual installation data for system app
         return {
