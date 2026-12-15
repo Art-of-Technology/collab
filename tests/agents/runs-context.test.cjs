@@ -26,7 +26,8 @@ test('run context: what a fresh session needs to work an issue, in one read', as
     }
     for (const [id, slug] of [['agent-app', 'collab-agent'], ['person-app', 'collab-cli']]) {
       await prisma.app.create({ data: { id, name: slug, slug, publisherId: 'system', status: 'PUBLISHED', visibility: 'PRIVATE', isSystemApp: true,
-        scopes: { create: scopes.map(scope => ({ scope })) } } });
+        // Notes are read with context:read (CLB-1567); the person's token below is minted without it.
+        scopes: { create: [...scopes, 'context:read'].map(scope => ({ scope })) } } });
     }
   });
   // The application's client, so Trash is hidden here as it is in production.
@@ -45,7 +46,17 @@ test('run context: what a fresh session needs to work an issue, in one read', as
   const middleware = load('src/lib/apps/auth-middleware.ts', { crypto: require('node:crypto'), 'next/server': response,
     '@/lib/apps/crypto': crypto, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'), '@/lib/post-access': load('src/lib/post-access.ts'),
     '@/lib/auth-error-diagnostics': load('src/lib/auth-error-diagnostics.ts'), '@/lib/prisma': { prisma } }, globals);
-  const runs = load('src/lib/agent-runs.ts', { zod, '@/lib/prisma': { prisma }, '@/lib/agent-seats': seats, '@/lib/permissions': {}, '@/lib/agent-tokens': tokens }, { Date });
+  // The one search service, with no semantic provider configured: related Notes are a keyword lookup (CLB-1567).
+  const searchDeps = { '@/lib/prisma': { prisma }, zod };
+  const searchQuery = load('src/lib/agent-search-query.ts', searchDeps, { Buffer });
+  const searchService = load('src/lib/agent-search.ts', { ...searchDeps, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'), '@/lib/html-sanitizer': load('src/lib/html-sanitizer.ts'),
+    './agent-search-query': searchQuery, './agent-search-lexical': load('src/lib/agent-search-lexical.ts', searchDeps),
+    './agent-search-vectors': load('src/lib/agent-search-vectors.ts', { '@qdrant/js-client-rest': {}, './embedding': {}, './qdrant-sync': {}, './agent-search-query': searchQuery },
+      { process: { env: {} }, setTimeout, clearTimeout }) }, { Buffer });
+  const related = load('src/lib/agent-search-related.ts', { './agent-search': searchService, './agent-search-query': searchQuery });
+  const runsWith = relatedModule => load('src/lib/agent-runs.ts', { zod, '@/lib/prisma': { prisma }, '@/lib/agent-seats': seats, '@/lib/permissions': {}, '@/lib/agent-tokens': tokens,
+    '@/lib/agent-search-related': relatedModule }, { Date, setTimeout, clearTimeout });
+  const runs = runsWith(related);
   const route = load('src/app/api/apps/auth/issues/[issueIdOrKey]/run-context/route.ts', { '@/lib/apps/auth-middleware': middleware,
     '@/lib/agent-handoff-http': load('src/lib/agent-handoff-http.ts', { zod, 'next/server': response, './agent-handoffs': handoffs }, globals), '@/lib/agent-runs': runs }, globals);
 
@@ -54,9 +65,12 @@ test('run context: what a fresh session needs to work an issue, in one read', as
     return { ...made.seat, token: made.token.token };
   };
   const devA = await seat('dev-a', A), devB = await seat('dev-b', B);
-  const personToken = 'collab_person_token';
+  const personToken = 'collab_person_token', readerToken = 'collab_reader_token';
   await raw.appToken.create({ data: { appId: 'person-app', workspaceId: 'w', userId: person, installationId: null,
     accessToken: Buffer.from(personToken).toString('base64'), scopes } });
+  // The same person with a token that may read Notes.
+  await raw.appToken.create({ data: { appId: 'person-app', workspaceId: 'w', userId: person, installationId: null,
+    accessToken: Buffer.from(readerToken).toString('base64'), scopes: [...scopes, 'context:read'] } });
 
   const read = async (token, issueIdOrKey) => {
     const reply = await route.GET(new Request('https://collab.test/api', { headers: { Authorization: `Bearer ${token}` } }), { params: Promise.resolve({ issueIdOrKey }) });
@@ -344,5 +358,104 @@ test('run context: what a fresh session needs to work an issue, in one read', as
     // Back to the repository's text: runs receive the shipped text again.
     await edit(3, null, 0);
     assert.equal(await platform(target), shipped);
+  });
+
+  // CLB-1567: up to five Notes related to the issue, read with the caller's current Note access and its seat's project.
+  const note = (id, projectId, title, content = '') => raw.note.create({ data: { id, title, content, authorId: owner, workspaceId: 'w', projectId,
+    scope: projectId ? 'PROJECT' : 'WORKSPACE' } });
+  const keyword = { mode: 'keyword', fallback: false, reason: null };
+  const relatedOf = async (token, target) => { const [status, reply] = await read(token, target.issueKey); assert.equal(status, 200, JSON.stringify(reply)); return reply; };
+  // Six Notes match the Orbit issue: two in its project A, three in B and one of the whole workspace. Those of B and
+  // the workspace say Orbit twice, so they score higher; the current project still comes first.
+  await note('cnoteorbita1', A, 'Orbit decision', 'Orbit rollout');
+  await note('cnoteorbita2', A, 'Orbit decision');
+  await note('cnoteorbitb1', B, 'Orbit decision', 'Orbit decision Orbit decision');
+  await note('cnoteorbitb2', B, 'Orbit decision', 'Orbit decision Orbit decision');
+  await note('cnoteorbitb3', B, 'Orbit decision', 'Orbit decision Orbit decision');
+  await note('cnoteorbitw1', null, 'Orbit decision', 'Orbit decision Orbit decision');
+  const orbit = await issue({ title: 'Orbit decision', description: '<p>Use the <strong>Orbit</strong> decision for this</p>', assigneeId: devA.userId });
+  const url = id => `/w/notes/${id}`;
+
+  await t.test('Given six relevant notes and duplicate hits, when starting a run, then return five distinct titles and links with current project preferred (1)', async () => {
+    const reply = await relatedOf(readerToken, orbit);
+    assert.equal(reply.relatedNotes.length, 5, JSON.stringify(reply.relatedNotes));
+    for (const row of reply.relatedNotes) assert.deepEqual(Object.keys(row).sort(), ['title', 'url']);
+    // The project's Notes, found by both lookups, are listed once and first.
+    assert.equal(new Set(reply.relatedNotes.map(row => row.url)).size, 5);
+    assert.deepEqual(reply.relatedNotes.slice(0, 2).map(row => row.url).sort(), [url('cnoteorbita1'), url('cnoteorbita2')]);
+    assert.deepEqual(reply.relatedNotes.map(row => row.title), Array(5).fill('Orbit decision'));
+    // The rest of the handoff is there as before.
+    assert.deepEqual([reply.issue.id, reply.instructions.length, reply.blockers], [orbit.id, 3, []]);
+  });
+
+  await t.test('Given no hits, when opening context, then return an empty list (2)', async () => {
+    const reply = await relatedOf(readerToken, await issue({ title: 'Unfindablequasar', description: null }));
+    assert.deepEqual([reply.relatedNotes, reply.relatedSearch], [[], keyword]);
+  });
+
+  await t.test('Given a restricted seat, when another project matches, then include only authorized projects (3)', async () => {
+    // A seat of project A sees only A's Notes; a seat of B reading the same issue sees only B's.
+    const mine = await relatedOf(devA.token, orbit);
+    assert.deepEqual(mine.relatedNotes.map(row => row.url).sort(), [url('cnoteorbita1'), url('cnoteorbita2')]);
+    const theirs = await relatedOf(devB.token, orbit);
+    assert.deepEqual(theirs.relatedNotes.map(row => row.url).sort(), [url('cnoteorbitb1'), url('cnoteorbitb2'), url('cnoteorbitb3')]);
+    // A token without context:read reads the handoff and no Note.
+    const unscoped = await relatedOf(personToken, orbit);
+    assert.deepEqual([unscoped.relatedNotes, unscoped.relatedSearch], [[], { mode: 'keyword', fallback: true, reason: 'insufficient_scope' }]);
+    assert.equal(unscoped.issue.id, orbit.id);
+  });
+
+  await t.test('Given revoked issue or note access, when retrieving context, then disclose no related material (4)', async () => {
+    // A Note made restricted is gone from the suggestions at the next read.
+    await raw.note.update({ where: { id: 'cnoteorbita2' }, data: { isRestricted: true } });
+    assert.deepEqual((await relatedOf(devA.token, orbit)).relatedNotes.map(row => row.url), [url('cnoteorbita1')]);
+    await raw.note.update({ where: { id: 'cnoteorbita2' }, data: { isRestricted: false } });
+    // An issue the caller may no longer read: not found, with nothing related.
+    const gone = await issue({ title: 'Orbit decision' });
+    await raw.issue.update({ where: { id: gone.id }, data: unreadable });
+    const [status, reply] = await read(devA.token, gone.issueKey);
+    assert.deepEqual([status, reply.relatedNotes, reply.relatedSearch], [404, undefined, undefined]);
+    // A seat retired since its token was minted may still read the issue, and is given no Note.
+    const retired = await seat('dev-retired', A);
+    assert.equal((await relatedOf(retired.token, orbit)).relatedNotes.length, 2);
+    await raw.agentSeat.update({ where: { id: retired.id }, data: { retiredAt: new Date() } });
+    const after = await relatedOf(retired.token, orbit);
+    assert.deepEqual([after.relatedNotes, after.relatedSearch], [[], { mode: 'keyword', fallback: true, reason: 'seat_retired' }]);
+  });
+
+  const caller = { user: { id: devA.userId }, workspace: { id: 'w', slug: 'w' }, token: { scopes: [...scopes, 'context:read'] } };
+  // A direct read's answer, as the route would send it.
+  const direct = async (module, target) => JSON.parse(JSON.stringify(await module.runContext(caller, target.issueKey)));
+  const handoff = reply => ({ ...reply, relatedNotes: undefined, relatedSearch: undefined });
+
+  await t.test('Given a timeout, when the lookup exceeds 250 ms, then preserve the handoff and explain missing suggestions (5)', async () => {
+    await run(orbit, 10, { note: 'Where the Orbit work stands' });
+    await comment(orbit, person, 5, 'Orbit is agreed');
+    const full = await direct(runs, orbit);
+    // A lookup that never answers is cut off at 250 ms: the handoff is the same, and says why it has no suggestions.
+    const started = Date.now();
+    const slow = await direct(runsWith({ relatedNoteCandidates: () => new Promise(() => {}) }), orbit);
+    const took = Date.now() - started;
+    assert.ok(took >= 240 && took < 2000, `run context with a stalled lookup took ${took} ms`);
+    assert.deepEqual([slow.relatedNotes, slow.relatedSearch], [[], { mode: 'keyword', fallback: true, reason: 'timeout' }]);
+    assert.deepEqual(handoff(slow), handoff(full));
+    assert.deepEqual([slow.lastExitNote, slow.commentsSince.map(row => row.content)], ['Where the Orbit work stands', ['Orbit is agreed']]);
+    // A lookup that fails is the same: the handoff, and the reason.
+    const failed = await direct(runsWith({ relatedNoteCandidates: async () => { throw new Error('search is down'); } }), orbit);
+    assert.deepEqual([failed.relatedNotes, failed.relatedSearch], [[], { mode: 'keyword', fallback: true, reason: 'unavailable' }]);
+    assert.deepEqual(handoff(failed), handoff(full));
+  });
+
+  await t.test('Given lexical suggestions, when viewing context, then label keyword mode and any fallback (6)', async () => {
+    const reply = await relatedOf(devA.token, orbit);
+    assert.ok(reply.relatedNotes.length > 0);
+    assert.deepEqual(reply.relatedSearch, keyword);
+    // The lookup asks for keyword Notes only, with the issue's words and the caller's own token.
+    const asked = [];
+    const spy = await direct(runsWith({ relatedNoteCandidates: async (...args) => { asked.push(JSON.parse(JSON.stringify(args))); return []; } }), orbit);
+    assert.deepEqual(spy.relatedSearch, keyword);
+    assert.ok(asked.length > 0);
+    for (const [who] of asked) assert.deepEqual(who, { kind: 'token', userId: devA.userId, workspaceId: 'w', scopes: caller.token.scopes });
+    assert.ok(asked.every(([, text]) => /\borbit\b/i.test(text) && /\bdecision\b/i.test(text) && !/strong|<p>/i.test(text)), JSON.stringify(asked));
   });
 });
