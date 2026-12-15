@@ -15,7 +15,7 @@ const PAIRING_MS = 15 * 60_000;
 const PAIRING_CAP = 50;
 /** A token a runner fetches lasts this many days. */
 export const RUNNER_TOKEN_DAYS = 30;
-/** With this many days or fewer left, a fetched token is renewed: the runner's next ask carries a new one as well. */
+/** Renew a held token with this many days or fewer left if the seat is still eligible for delivery. */
 export const RUNNER_RENEW_DAYS = 7;
 /** What a runner says about itself. Anything but `working` means its seats have no room. */
 export const RUNNER_STATES = ['working', 'paused', 'disk_full'] as const;
@@ -421,16 +421,16 @@ export async function revokeProjectRunnerTokens(tx: Prisma.TransactionClient, wo
 /**
  * A personal runner can fetch its owner's eligible seats. An ordinary company runner can serve several owners.
  * A trial must pass `trialDelivery` even when it skips minting. `have` lists the IDs of the tokens the runner
- * holds. A seat for which it holds a usable token with more than `RUNNER_RENEW_DAYS` left is answered without one. A
- * seat for which it holds none gets a new token: a first ask, a lost file and a lost answer all read the same. Inside
- * the renewal window the ask carries a new token as well, so the seat holds a working new token before the old one
- * ends and is never without one. Not when the seat's agent is switched off or removed, which revoking its last usable
- * token on the Agent tokens page also does: an ask never switches an agent back on, the seat is answered with the
- * problem `paused` beside whatever token the runner holds, and a person who manages agent tokens makes the seat
- * again. A token ends when the runner uses the one that replaces it (src/lib/apps/auth-middleware.ts), or when a
- * second newer one is made: answers can arrive late or out of order, and a renewal the runner never picks up must
- * leave the old token working to its own expiry, so a runner has at most two usable tokens for a seat. A stored token
- * is never decrypted to be sent again.
+ * holds. A first request, a lost file and a lost reply look alike when no usable token matches `have`. For an
+ * eligible seat, issue a new token in that case or within `RUNNER_RENEW_DAYS` of expiry. Never decrypt a stored
+ * token to send it again.
+ *
+ * Revoking the agent's last usable token on the Agent tokens page switches it off. If the agent is switched off
+ * or removed, issuance returns `paused` alongside any held token. Only a person who manages agent tokens can
+ * make the seat again. A refresh never switches the agent back on.
+ *
+ * A delayed or lost renewal must leave the held token usable until adoption or expiry. Keep at most two usable
+ * tokens per runner and seat. See `adoptRunnerToken` in src/lib/apps/auth-middleware.ts for first use.
  *
  * The ask may carry a `report` (CLB-774): the runner's own state, and per seat the room it has left and the program it
  * would run next. Recheck eligibility under lock before storing a figure with its arrival time. Checkout can

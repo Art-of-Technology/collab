@@ -263,10 +263,9 @@ const tokenHash = (token: string) => createHash('sha256').update(token).digest('
 const adoptedTokens = new Set<string>();
 
 /**
- * The first request made with a token a runner fetched ends the tokens that runner holds for the same seat from
- * before it (rule 4, src/lib/agent-runners.ts): the renewal a runner is given a week before the old token runs out
- * takes over when the runner starts using it, and a renewal it never uses leaves the old token working to its own
- * expiry. Once per token per process; it is the same write every time, so a lost one costs only a later request.
+ * A renewal can revoke a replacement between token lookup and first use. Recheck the replacement under
+ * the same seat account lock as `createAgentToken` before revoking older tokens for this runner and seat.
+ * Cache successful adoptions per process so a later request can retry a failed revocation.
  */
 async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userId: string | null; tokenExpiresAt: Date | null; createdAt: Date }) {
   const { id, runnerId, userId, accessToken, tokenExpiresAt } = token;
