@@ -269,36 +269,48 @@ const adoptedTokens = new Set<string>();
  */
 async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userId: string | null; tokenExpiresAt: Date | null; createdAt: Date }) {
   const { id, runnerId, userId, accessToken, tokenExpiresAt } = token;
-  const unexpired = () => !tokenExpiresAt || tokenExpiresAt > new Date();
-  if (adoptedTokens.has(id)) return unexpired();
-  let adopted = false;
-  const stillMatches = await prisma.$transaction(async tx => {
+  const expired = () => tokenExpiresAt && tokenExpiresAt <= new Date();
+  if (expired()) return 'expired';
+  if (adoptedTokens.has(id)) return 'current';
+
+  const expiredDuringWrite = new Error('Runner renewal expired during adoption');
+  const result = await prisma.$transaction(async tx => {
     // Only a replacement competes with a renewal. The initial token must leave
     // the seat account available until checkout takes its own locks in order.
     const older = { runnerId, userId, isRevoked: false, createdAt: { lt: token.createdAt } };
     const replacing = await tx.appToken.findFirst({ where: older, select: { id: true } });
-    if (replacing && !(await tx.$queryRaw<unknown[]>`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`).length) return false;
+    if (replacing && !(await tx.$queryRaw<unknown[]>`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`).length) return 'invalid';
     const current = await tx.appToken.findUnique({
       where: { id, runnerId, userId, accessToken, tokenExpiresAt, createdAt: token.createdAt, isRevoked: false },
       select: { id: true },
     });
-    if (!current || !unexpired()) return false;
-    try {
-      if (replacing) await tx.appToken.updateMany({
-        where: older,
-        data: { isRevoked: true, revokedAt: new Date() },
-      });
-      adopted = true;
-    } catch {
-      // Authentication is not refused because a token it replaces could not be ended.
+    if (!current) return 'invalid';
+    if (expired()) return 'expired';
+    if (replacing) {
+      try {
+        await tx.appToken.updateMany({
+          where: older,
+          data: { isRevoked: true, revokedAt: new Date() },
+        });
+      } catch {
+        // Keep a valid connection usable and retry retirement on its next request.
+        return 'retry';
+      }
+      // Roll back the retirement if the replacement expired while the write waited.
+      if (expired()) throw expiredDuringWrite;
     }
-    return true;
+    return 'adopted';
+  }).catch(error => {
+    if (error !== expiredDuringWrite) throw error;
+    return 'expired';
   });
-  if (adopted) {
+  if (result === 'invalid') return 'invalid';
+  if (result === 'expired' || expired()) return 'expired';
+  if (result === 'adopted') {
     if (adoptedTokens.size >= 1000) adoptedTokens.delete(adoptedTokens.keys().next().value!);
     adoptedTokens.add(id);
   }
-  return stillMatches && unexpired();
+  return 'current';
 }
 
 async function findInstallationByAccessToken(token: string) {
@@ -433,9 +445,11 @@ async function matchAccessToken(token: string, fingerprint: string, verified?: V
         }
 
         if (appToken.runnerId) {
-          // Already expired rows follow the existing token_expired response.
-          const expired = appToken.tokenExpiresAt && appToken.tokenExpiresAt < new Date();
-          if (!expired && !await adoptRunnerToken({ ...appToken, runnerId: appToken.runnerId })) continue;
+          const state = await adoptRunnerToken({ ...appToken, runnerId: appToken.runnerId });
+          if (state === 'invalid') continue;
+          // The shared expiry check reports token_expired only for a past deadline.
+          // At the exact deadline a runner must already be refused.
+          if (state === 'expired' && !(appToken.tokenExpiresAt && appToken.tokenExpiresAt < new Date())) continue;
         }
 
         // Return virtual installation data for system app

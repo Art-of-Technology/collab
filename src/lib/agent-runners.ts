@@ -54,12 +54,9 @@ async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: { 
       AND (EXISTS (SELECT 1 FROM "Workspace" w WHERE w.id = s."workspaceId" AND w."ownerId" = s."ownerId")
         OR EXISTS (SELECT 1 FROM "WorkspaceMember" m WHERE m."workspaceId" = s."workspaceId" AND m."userId" = s."ownerId" AND m.status))
     WHERE r.id = ${runnerId} AND r."trialSeatId" = ${seatId} AND r."removedAt" IS NULL AND NOT ${retiredTrial()}`;
-  const started = new Date();
   let [current] = await read();
   let now = new Date();
-  // A renewal can commit before the old deadline while its earlier value is in flight.
-  // Confirm a deadline crossed by this read once. Never deliver against an expired result.
-  if (current?.leaseUntil && current.leaseUntil >= started && current.leaseUntil < now) {
+  if (current?.leaseUntil && current.leaseUntil < now) {
     [current] = await read();
     now = new Date();
   }
