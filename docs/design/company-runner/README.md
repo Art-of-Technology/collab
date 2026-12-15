@@ -107,7 +107,9 @@ When a poll carries no state, room figures or ended runs, it updates the runner 
 
    After checkout, refresh returns no seats unless the original run is `running` or `waiting` and its lease is still valid when the check returns. If the deadline passes during that read, Collab checks once more for a renewal. A finished trial can still report its program without preparing another seat. Moving the issue to Trash or archiving its project suspends delivery even for a workspace-wide seat. Restoring the issue or project while the lease is valid lets the same run continue without resetting `usedAt`.
 
-   On overlapping renewals, Collab locks the earlier token before pruning a newer one. If the runner has adopted the newer answer, the replacement stays usable. If the reply omits the seat, Collab revokes only the token issued by that request. If reporting or the final check fails, Collab attempts the same cleanup and preserves the original error. See `tests/agents/runners.test.cjs`.
+   A runner can retry a renewal with the old token ID in `have` while it starts using the replacement. If Collab accepts the replacement first, the retry keeps it. If the retry revokes the replacement first, the request using it gets `401 invalid_token` and leaves the old token usable.
+
+   If a refresh issues a token but omits the seat from its reply, Collab revokes only the token issued by that request. If reporting or the final check fails, Collab attempts the same cleanup and preserves the original error. See `tests/agents/runners.test.cjs`.
 
    Refresh also returns no seats if the seat's own project is archived, its owner is inactive or the seat was deleted. A retirement recorded after admission hides the trial from the workspace list and makes refresh return `401 runner_refused`. A replacement needs fresh admission even if it reuses the name and ID. See `tests/agents/runner-trial.test.cjs`.
 4. The workspace list shows `trial.usedAt` to everyone who can see the runner and `trial.seatId` only to managers. The seat count is one for an unused trial with an eligible seat and zero otherwise.
