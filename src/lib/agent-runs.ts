@@ -968,9 +968,13 @@ const COMMON_WORDS = new Set(['about', 'after', 'also', 'before', 'from', 'have'
   'these', 'they', 'this', 'what', 'when', 'where', 'which', 'with', 'will', 'would', 'should', 'could', 'each', 'given']);
 export type RelatedSearch = { mode: 'keyword'; fallback: boolean; reason: string | null };
 
+/** Enough of a description for its first words; the rest is never read, so a long one costs nothing. */
+const RELATED_TEXT = 4000;
+
 function relatedQuery(title: string, description: string | null) {
-  // Tags are dropped so markup is never a search word; the text itself is only searched, never shown.
-  const words = `${title} ${(description ?? '').replace(/<[^>]*>/g, ' ')}`.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? [];
+  // Tags are dropped so markup is never a search word; the text itself is only searched, never shown. A tag holds no
+  // `<`, so unclosed markup is read once.
+  const words = `${title} ${(description ?? '').slice(0, RELATED_TEXT).replace(/<[^<>]*>/g, ' ')}`.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? [];
   return [...new Set(words.filter(word => !COMMON_WORDS.has(word)))].slice(0, RELATED_TERMS).join(' or ');
 }
 

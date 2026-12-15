@@ -444,6 +444,13 @@ test('run context: what a fresh session needs to work an issue, in one read', as
     const failed = await direct(runsWith({ relatedNoteCandidates: async () => { throw new Error('search is down'); } }), orbit);
     assert.deepEqual([failed.relatedNotes, failed.relatedSearch], [[], { mode: 'keyword', fallback: true, reason: 'unavailable' }]);
     assert.deepEqual(handoff(failed), handoff(full));
+    // Deriving the words is inside the budget too: a description of unclosed markup does not hold the read up.
+    const unclosed = await issue({ title: 'Orbit decision', description: '<'.repeat(200_000) });
+    const asked = [];
+    const begun = Date.now();
+    await direct(runsWith({ relatedNoteCandidates: async (...args) => { asked.push(args[1]); return []; } }), unclosed);
+    assert.ok(Date.now() - begun < 2000, `run context with unclosed markup took ${Date.now() - begun} ms`);
+    assert.ok(asked.length > 0 && asked.every(text => /\borbit\b/.test(text)), JSON.stringify(asked));
   });
 
   await t.test('Given lexical suggestions, when viewing context, then label keyword mode and any fallback (6)', async () => {
