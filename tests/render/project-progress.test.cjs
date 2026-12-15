@@ -4,7 +4,7 @@ const React = require('react');
 
 const folder = 'src/app/(main)/[workspaceId]/projects/[projectSlug]';
 const card = (id, title, group, fields) => ({
-  id, issueKey: id, title, group, status: group, wave: null, pulls: [], releaseChecks: null,
+  id: 'id-' + id, issueKey: id, title, group, status: group, wave: null, pulls: [], releaseChecks: null,
   blocks: [], dependsOn: [], ...fields,
 });
 const epic = { ...card('DEMO-1', 'Launch', 'blocked'), type: 'EPIC' };
@@ -23,13 +23,14 @@ const click = button => React.act(async () => button.click());
 const selected = () => document.querySelector('[aria-label="Selected issue"]');
 const list = () => document.querySelector('[aria-label="Work list"]');
 
-async function mount(t) {
-  const dom = new JSDOM('<main></main>', { url: 'https://example.test/space/projects/studio?tab=work' });
+async function mount(t, rows = cards, initial = '') {
+  const dom = new JSDOM('<main></main>', { url: 'https://example.test/space/projects/studio?tab=work' + initial });
   global.window = dom.window;
   global.document = dom.window.document;
   global.IS_REACT_ACT_ENVIRONMENT = true;
   const { createRoot } = require('react-dom/client');
   const root = createRoot(document.querySelector('main'));
+  const replace = window.history.replaceState.bind(window.history);
   t.after(async () => {
     await React.act(async () => root.unmount());
     dom.window.close();
@@ -40,7 +41,7 @@ async function mount(t) {
   const deps = {
     'next/navigation': { useSearchParams: () => {
       const [query, change] = React.useState(window.location.search);
-      window.history.replaceState = (_, __, url) => change(url);
+      window.history.replaceState = (_, __, url) => { replace(null, '', url); change(window.location.search); };
       return new URLSearchParams(query);
     } },
     'react/jsx-runtime': require('react/jsx-runtime'), react: React,
@@ -49,7 +50,7 @@ async function mount(t) {
     '@/hooks/useIssueModalUrlState': { useIssueModalUrlState: () => ({ setSelectedIssueId() {} }) },
     '@/lib/utils': { cn: (...values) => values.filter(Boolean).join(' ') },
     '@tanstack/react-query': { useQuery: ({ queryKey }) => ({
-      data: queryKey.at(-1) === empty.id ? { epic: empty, cards: [] } : { epic, cards }, refetch() {},
+      data: queryKey.at(-1) === empty.id ? { epic: empty, cards: [] } : { epic, cards: rows }, refetch() {},
     }) },
   };
   deps['./ProjectProgress'] = load(folder + '/ProjectProgress.tsx', deps, { window, document });
@@ -58,13 +59,33 @@ async function mount(t) {
     base: '/space/projects/' + id, milestoneId: null, noMilestone: false, hasForge: false,
     summary: { project: { id }, overview: { work, milestones: [] }, statusDistribution: [] },
   })));
-  await render('studio', [empty, { ...empty, id: 'loading', issueKey: 'DEMO-7', title: 'Another epic' }, ...cards, epic]);
-  await click(byText('Progress'));
+  await render('studio', [empty, { ...empty, id: 'loading', issueKey: 'DEMO-7', title: 'Another epic' }, ...rows, epic]);
+  if (!initial) await click(byText('Progress'));
   return render;
 }
 
+test('keeps the initial epic in a shared Progress URL even if the project changes', async t => {
+  const render = await mount(t, cards, '&view=progress');
+  assert.equal(new URLSearchParams(window.location.search).get('epic'), epic.issueKey);
+  await render('studio', [empty]);
+  assert.match(document.body.textContent, /epic is unavailable/i);
+  assert.doesNotMatch(document.body.textContent, /no direct children|Smoke test/i);
+});
+
+test('links by stable issue ID and excludes cancellations from open blockers', async t => {
+  const closed = card('DEMO-3', 'Same key in another project', 'cancelled', { id: 'other-project-id' });
+  const rows = [{ ...current, dependsOn: [closed], pulls: [{ ...current.pulls[0], unverified: 1 }] }];
+  await mount(t, rows);
+  assert.equal(document.querySelector('a').getAttribute('href'), '/space/issues/' + epic.id);
+  assert.ok(selected().querySelector('a[href="/space/issues/other-project-id"]'));
+  assert.doesNotMatch(document.body.textContent, /Waiting on DEMO-3/);
+  assert.match(selected().textContent, /0 of 1 prerequisites done/);
+  assert.match(selected().textContent, /1 unverified/i);
+});
+
 test('keeps epic totals stable while filtering and following dependencies', async t => {
   await mount(t);
+  assert.equal(new URLSearchParams(window.location.search).get('epic'), epic.issueKey);
   assert.match(document.body.textContent, /1 of 4 issues marked done/i);
   await click(byText('Current & next', list()));
   assert.match(list().textContent, /2 of 4 shown/);
@@ -93,7 +114,7 @@ test('separates issue state, merged pulls and verified release checks', async t 
   assert.match(document.body.textContent, /Smoke test/);
   assert.match(document.body.textContent, /1 cancelled/i);
   assert.match(selected().textContent, /1 of 2 checks/);
-  assert.equal(selected().querySelector('a').getAttribute('href'), '/space/issues/DEMO-3');
+  assert.equal(selected().querySelector('a').getAttribute('href'), '/space/issues/' + current.id);
   assert.equal(selected().querySelector('a[href$="/pull/42"]').hostname, 'github.com');
   assert.match(document.body.textContent, /1 of 4 issues marked done/i);
 });

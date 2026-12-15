@@ -131,12 +131,18 @@ export function ProjectWork({ base, summary, hasForge, forgeBoard, milestoneId, 
   waitingIssueIds?: string[];
 }) {
   const search = useSearchParams();
-  const view = search.get('view') === 'progress' ? 'progress' : search.get('view') === 'board' ? 'board' : 'milestone';
+  const [grouping, setGrouping] = useState<'milestone' | 'board'>('milestone');
+  const view = search.get('view') === 'progress' ? 'progress' : grouping;
   function setView(next: 'milestone' | 'board' | 'progress', epic?: string) {
     if (view === next && !epic) return;
+    if (next !== 'progress') {
+      setGrouping(next);
+      if (view !== 'progress') return;
+    }
     const params = new URLSearchParams(search.toString());
-    if (next === 'milestone') params.delete('view');
-    else params.set('view', next);
+    params.set('tab', 'work');
+    if (next === 'progress') params.set('view', next);
+    else params.delete('view');
     if (epic) params.set('epic', epic);
     else params.delete('epic');
     window.history.replaceState(null, '', '?' + params);

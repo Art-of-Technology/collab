@@ -19,18 +19,29 @@ test.before(async () => {
   await p.projectStatus.createMany({ data: [
     { id: 'finished', projectId: 'studio', name: 'done', displayName: 'Shipped', isFinal: true },
     { id: 'cancel', projectId: 'studio', name: 'cancelled', displayName: 'Dropped', isFinal: true },
+    { id: 'open', projectId: 'studio', name: 'deprecated', displayName: 'Deprecated', isFinal: false },
+    { id: 'delivered', projectId: 'other', name: 'done', displayName: 'Delivered', isFinal: true },
+    { id: 'staged', projectId: 'other', name: 'complete', displayName: 'Staged', isFinal: false },
     { id: 'private', projectId: 'outside', name: 'done', displayName: 'Private status', isFinal: true },
   ] });
   const issue = (id, fields = {}) => ({ id, issueKey: id, title: id, projectId: 'studio', workspaceId: 'viewer', ...fields });
   await p.issue.createMany({ data: [
     issue('epic', { type: 'EPIC' }), issue('another', { type: 'EPIC', projectId: 'other' }),
-    issue('checks', { type: 'EPIC' }),
+    issue('checks', { type: 'EPIC', description: '### Release checks\n- [x] First trial\n\n## Notes\n- [x] Example' }),
+    issue('ordinary', { parentId: 'checks', description: '## Work card\n- Wave: 2 of 5\n\n## What\nTrack **new** items.\n\n## Done when\n1. Ships.' }),
+    issue('example', { parentId: 'checks', description: '## Release checks\n\n```md\n- [x] Example only\n```\n\n<div hidden><ul><li><input type="checkbox" checked>Hidden</li></ul></div>' }),
+    issue('direct', { parentId: 'checks', description: '## Work card\n- Kind: release\n- [ ] Wait\n- [x] Verify' }),
     issue('rendered', { parentId: 'checks', description: comment.commentHtml('## Work card\n- Kind: release\n- Wave: 0\n\n## Release checks\n- [x] Smoke test\n- [ ] Sign off') }),
     issue('plan', { parentId: 'checks', description: '## Work card\n- Kind: release\n\n## What\nCheck after deploy:\n1. Verified in production\n2. Done' }),
     issue('both', { parentId: 'epic', statusId: 'finished' }), issue('relation', { statusId: 'cancel' }),
     issue('legacy', { parentId: 'epic', status: 'canceled' }),
+    issue('renamed', { parentId: 'epic', status: 'Dropped' }),
+    issue('old', { parentId: 'epic', status: 'Deprecated' }),
     issue('release', { parentId: 'epic', description: '## Work card\n- Kind: release\n- Wave: 3 of DEMO-1\n\n## Release checks\n- [x] Smoke test\n- [ ] Sign off' }),
-    issue('nested', { parentId: 'both' }), issue('external', { projectId: 'other' }),
+    issue('nested', { parentId: 'both' }),
+    issue('external', { projectId: 'other', status: 'Delivered' }),
+    issue('staging', { projectId: 'other', status: 'complete' }),
+    issue('milestone', { type: 'MILESTONE', parentId: 'epic' }),
     issue('hidden-status', { parentId: 'epic', statusId: 'private' }),
     issue('hidden-deleted', { parentId: 'epic', deletedAt: new Date() }),
     issue('hidden-request', { parentId: 'epic', agentRequestRole: 'reviewer' }),
@@ -41,13 +52,20 @@ test.before(async () => {
   await p.issueRelation.createMany({ data: [
     ['both', 'PARENT', 'epic'], ['relation', 'PARENT', 'epic'], ['hidden-space', 'PARENT', 'epic'],
     ['both', 'BLOCKS', 'release'], ['release', 'BLOCKED_BY', 'both'], ['release', 'BLOCKED_BY', 'external'],
+    ['milestone', 'BLOCKS', 'release'], ['staging', 'BLOCKED_BY', 'release'],
     ['hidden-space', 'BLOCKS', 'release'], ['release', 'BLOCKS', 'hidden-status'], ['hidden-request', 'BLOCKS', 'both'],
     ['hidden-deleted', 'BLOCKED_BY', 'release'],
   ].map(([sourceIssueId, relationType, targetIssueId]) => ({ sourceIssueId, relationType, targetIssueId })) });
   for (const id of ['studio', 'other']) {
     await p.repository.create({ data: { id, projectId: id, githubRepoId: id, owner: 'demo', name: id, fullName: 'demo/' + id, webhookSecret: 'fixture' } });
     await p.pullRequest.create({ data: { repositoryId: id, githubPrId: id === 'studio' ? 7 : 999, issueId: 'both',
-      title: 'Change', state: 'MERGED', checks: { create: { name: 'Build', status: 'SUCCESS' } } } });
+      title: 'Change', state: 'MERGED', checks: { create: [
+        { name: 'Build', status: 'SUCCESS', conclusion: 'success' },
+        { name: 'Tests', status: 'SUCCESS', conclusion: 'failure' },
+        { name: 'Skipped', status: 'SUCCESS', conclusion: 'skipped' },
+        { name: 'Unknown', status: 'SUCCESS' },
+        { name: 'Running', status: 'PENDING' },
+      ] } } });
   }
 });
 test.after(() => db?.stop());
@@ -59,8 +77,9 @@ function read(epicId = 'epic', actor = 'viewer', projectId = 'studio') {
     '@/lib/session': { getCurrentUser: async () => actor ? { id: actor } : null },
     '@/lib/post-access': load('src/lib/post-access.ts'),
     '@/lib/issue-finder': load('src/lib/issue-finder.ts', { '@/lib/prisma': { prisma } }),
+    'isomorphic-dompurify': { default: require('isomorphic-dompurify') },
+    '@/lib/comment-html': comment, marked: require('marked'),
     '@/lib/html-sanitizer': load('src/lib/html-sanitizer.ts'),
-    '@/lib/comment-html': comment,
   };
   deps['@/lib/github/access'] = load('src/lib/github/access.ts', deps);
   const { GET } = load('src/app/api/projects/[projectId]/progress/route.ts', deps, { console, URL });
@@ -80,23 +99,33 @@ test('limits every count, link and dependency to what the viewer can read', asyn
   assert.doesNotMatch(JSON.stringify(result), /hidden-|Private status|999|demo\/other/);
   const both = result.cards.find(row => row.id === 'both');
   assert.deepEqual(both.blocks.map(item => item.id), ['release']);
-  assert.deepEqual(both.pulls, [{ number: 7, url: 'https://github.com/demo/studio/pull/7', state: 'MERGED', checks: 1, passed: 1 }]);
+  assert.deepEqual(both.pulls, [{ number: 7, url: 'https://github.com/demo/studio/pull/7', state: 'MERGED', checks: 5, passed: 1, unverified: 1 }]);
   const release = result.cards.find(row => row.id === 'release');
-  assert.deepEqual(release.dependsOn.map(item => item.id).sort(), ['both', 'external']);
+  assert.deepEqual(release.dependsOn.map(item => item.id).sort(), ['both', 'external', 'milestone']);
+  assert.equal(release.dependsOn.find(item => item.id === 'external').group, 'done');
+  assert.equal(release.blocks.find(item => item.id === 'staging').group, 'todo');
 });
 
 test('counts direct children once and distinguishes cancellations', async () => {
   const { cards } = await (await read()).json();
-  assert.deepEqual(cards.map(row => row.id).sort(), ['both', 'legacy', 'relation', 'release']);
+  assert.deepEqual(cards.map(row => row.id).sort(), ['both', 'legacy', 'old', 'relation', 'release', 'renamed']);
   assert.deepEqual(cards.filter(row => row.group === 'done').map(row => row.id), ['both']);
-  assert.deepEqual(cards.filter(row => row.group === 'cancelled').map(row => row.id).sort(), ['legacy', 'relation']);
+  assert.deepEqual(cards.filter(row => row.group === 'cancelled').map(row => row.id).sort(), ['legacy', 'relation', 'renamed']);
+  assert.equal(cards.find(row => row.id === 'old').group, 'todo');
   const release = cards.find(row => row.id === 'release');
   assert.equal(release.wave, 3);
   assert.deepEqual(release.releaseChecks, [{ text: 'Smoke test', checked: true }, { text: 'Sign off', checked: false }]);
 });
 
 test('reads rendered release checkboxes without treating planned steps as proof', async () => {
-  const { cards } = await (await read('checks')).json();
+  const { cards, epic } = await (await read('checks')).json();
+  const ordinary = cards.find(row => row.id === 'ordinary');
+  assert.equal(ordinary.wave, 2);
+  assert.equal(ordinary.brief, 'Track new items.');
+  assert.equal(ordinary.releaseChecks, null);
+  assert.deepEqual(epic.releaseChecks, [{ text: 'First trial', checked: true }]);
+  assert.deepEqual(cards.find(row => row.id === 'example').releaseChecks, []);
+  assert.deepEqual(cards.find(row => row.id === 'direct').releaseChecks, [{ text: 'Wait', checked: false }, { text: 'Verify', checked: true }]);
   const rendered = cards.find(row => row.id === 'rendered');
   assert.equal(rendered.wave, 0);
   assert.deepEqual(rendered.releaseChecks, [{ text: 'Smoke test', checked: true }, { text: 'Sign off', checked: false }]);

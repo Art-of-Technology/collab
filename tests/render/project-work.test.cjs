@@ -142,6 +142,10 @@ test('Work regroups refreshed issues in place and carries the filter between the
     assert.match(document.body.textContent, /Unplanned/);
     assert.doesNotMatch(document.body.textContent, /Move me|Empty|Unknown/);
     assert.equal(document.querySelector('a').textContent, 'Show all issues');
+    await React.act(async () => window.history.replaceState(null, '', '?tab=work'));
+    await render(moving);
+    assert.equal(groups()[0].getAttribute('aria-label'), 'Backlog');
+    await render(moving, { waitingIssueIds: ['stay', 'loose'] });
     await click([...document.querySelectorAll('button')].find(button => button.textContent === 'By milestone'));
     assert.equal(groups().length, 2);
     assert.match(groups()[0].textContent, /0 of 1/);

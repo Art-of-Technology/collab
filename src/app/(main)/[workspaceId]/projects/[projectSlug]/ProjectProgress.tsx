@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { EpicProgress } from '@/app/api/projects/[projectId]/progress/route';
 import type { ProjectSummary } from '@/hooks/queries/useProjects';
@@ -32,8 +32,11 @@ function Status({ issue }: { issue: Related }) {
 export function ProjectProgress({ projectId, epics, base, selected, select }: {
   projectId: string; epics: Work; base: string; selected: string | null; select: (epic: string) => void;
 }) {
-  const epic = selected ? epics.find(item => item.issueKey === selected || item.id === selected)
+  const epic = selected !== null ? epics.find(item => item.issueKey === selected || item.id === selected)
     : epics.find(item => !item.done) ?? epics[0];
+  useEffect(() => {
+    if (selected === null && epic) select(epic.issueKey ?? epic.id);
+  }, [selected, epic, select]);
   const query = useQuery<EpicProgress>({
     queryKey: ['projectSummary', projectId, 'progress', epic?.id],
     enabled: Boolean(epic), gcTime: 0, retry: false,
@@ -79,7 +82,7 @@ function Totals({ cards, selected, choose }: { cards: Card[]; selected?: string;
     <div className="min-w-0 space-y-3">
       <p className="text-collab-400"><strong className="text-[26px] font-semibold tracking-tight text-collab-50">
         {cards.filter(card => card.group === 'done').length} of {cards.length}</strong> issues marked done</p>
-      <div className="flex gap-1" aria-label="Issue progress">
+      <div className="flex gap-[min(0.25rem,0.65%)]" aria-label="Issue progress">
         {counts.map(({ group, items }) => cards.length > 60
           ? <span key={group} style={{ flex: items.length }} className={cn('h-4 rounded-sm bg-current', ink[group])} />
           : items.map(item => <button key={item.id} type="button" title={(item.issueKey ?? item.title) + ' · ' + item.status}
@@ -96,18 +99,19 @@ function Totals({ cards, selected, choose }: { cards: Card[]; selected?: string;
           <span className={cn('ml-3', link)}>Why the difference?</span>
         </summary>
         <p className="mt-2">Each direct child counts once, including release work. Cancelled work stays separate.
-          A card can have several linked pull requests or none. Merging code does not close an issue or confirm a release.</p>
+          A card can have several linked pull requests or none. Merging code does not close an issue or confirm a release.
+          Check counts reflect the last results recorded in Collab. Open GitHub for the latest results.</p>
       </details>
     </div>
   );
 }
 
-function Hold({ cards, epic, choose }: { cards: Card[]; epic: Related; choose: (id: string) => void }) {
-  const waiting = cards.filter(card => card.group === 'blocked' || (open(card) && card.dependsOn.some(item => item.group !== 'done')));
+function Hold({ cards, epic, choose, issueUrl }: EpicProgress & Pick<Navigate, 'choose' | 'issueUrl'>) {
+  const waiting = cards.filter(card => card.group === 'blocked' || (open(card) && card.dependsOn.some(open)));
   const blocked = waiting.filter(card => card.group === 'blocked');
   const focus = blocked[0] ?? waiting[0];
-  const blocker = focus?.dependsOn.find(item => item.group !== 'done');
-  const releases = cards.filter(card => card.releaseChecks);
+  const blocker = focus?.dependsOn.find(open);
+  const releases = [epic, ...cards].filter(card => card.releaseChecks);
   const checks = releases.flatMap(card => card.releaseChecks ?? []);
   const verified = checks.length > 0 && releases.every(card => card.releaseChecks?.length) && checks.every(check => check.checked !== null);
   return (
@@ -131,17 +135,18 @@ function Hold({ cards, epic, choose }: { cards: Card[]; epic: Related; choose: (
         {waiting.map(card =>
           <div key={card.id} className="flex flex-wrap gap-x-2">
             <button type="button" className={cn(link, 'text-left')} onClick={() => choose(card.id)}>{card.issueKey} · {card.title}</button>
-            <span className="text-collab-400">{card.dependsOn.filter(dep => dep.group !== 'done').map(dep => 'Waiting on ' + (dep.issueKey ?? dep.title)).join(' · ') || card.status}</span>
+            <span className="text-collab-400">{card.dependsOn.filter(open).map(dep => 'Waiting on ' + (dep.issueKey ?? dep.title)).join(' · ') || card.status}</span>
           </div>)}
         {!releases.length && <p className="text-collab-400">No release checklist is recorded for these issues.</p>}
         {releases.map(card => <div key={card.id}>
-          <button type="button" className={cn(link, 'text-left')} onClick={() => choose(card.id)}>{card.issueKey} · {card.title}</button>
+          {card.id === epic.id ? <a href={issueUrl(epic)} className={link}>{epic.issueKey} · {epic.title} ↗</a>
+            : <button type="button" className={cn(link, 'text-left')} onClick={() => choose(card.id)}>{card.issueKey} · {card.title}</button>}
           {!!card.releaseChecks?.length && <ul className="mt-2 space-y-1.5">{card.releaseChecks.map((check, i) =>
             <li key={i} className="flex items-start gap-3">
               <span className={cn('shrink-0', check.checked ? 'text-teal-300' : 'text-collab-400')}>{check.checked === null ? 'Unverified' : check.checked ? 'Done' : 'Pending'}</span>{check.text}
             </li>)}</ul>}
         </div>)}
-        {!!releases.length && <p className="text-collab-400">Checks reflect the release card. Deployment needs separate evidence.</p>}
+        {!!releases.length && <p className="text-collab-400">Checks reflect the recorded checklists. Deployment needs separate evidence.</p>}
       </div>
     </details>
   );
@@ -199,7 +204,7 @@ function Split({ data: { cards, epic }, issueBase }: { data: EpicProgress; issue
   const selectedPanel = useRef<HTMLElement>(null);
   const selectedRow = useRef<HTMLButtonElement>(null);
   const searchField = useRef<HTMLInputElement>(null);
-  const issueUrl = (item: Related) => issueBase + encodeURIComponent(item.issueKey ?? item.id);
+  const issueUrl = (item: Related) => issueBase + encodeURIComponent(item.id);
   const local = new Set(cards.map(item => item.id));
   const term = search.trim().toLowerCase();
   const visible = cards.filter(card => {
@@ -229,8 +234,8 @@ function Split({ data: { cards, epic }, issueBase }: { data: EpicProgress; issue
         </div>
         {!!cards.length && <Totals cards={cards} selected={card?.id} choose={choose} />}
       </div>
+      <Hold cards={cards} epic={epic} choose={choose} issueUrl={issueUrl} />
       {!cards.length ? <p role="status" className="text-collab-400">No direct children to show for this epic.</p> : <>
-        <Hold cards={cards} epic={epic} choose={choose} />
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,27rem),1fr))] items-start gap-4">
           <section aria-label="Work list" className={cn(panel, 'overflow-hidden')}>
             <div className="flex flex-wrap items-center justify-between gap-1 px-4 pt-4">
@@ -285,7 +290,8 @@ function Split({ data: { cards, epic }, issueBase }: { data: EpicProgress; issue
                   {card.pulls.map(pr => <div key={pr.number} className="flex flex-wrap items-center gap-2">
                     <a className={action} href={pr.url}>PR #{pr.number} · {pr.state.charAt(0) + pr.state.slice(1).toLowerCase()} ↗</a>
                     <a className="text-xs text-collab-400 hover:underline" href={pr.url + '/checks'}>
-                      {pr.checks ? pr.passed + ' of ' + pr.checks + ' checks passed' : 'Checks unverified'} ↗</a>
+                      {pr.checks && pr.unverified !== pr.checks ? pr.passed + ' of ' + pr.checks + ' checks passed' +
+                        (pr.unverified ? ' · ' + pr.unverified + ' unverified' : '') : 'Checks unverified'} ↗</a>
                   </div>)}
                 </div>
               </div>
