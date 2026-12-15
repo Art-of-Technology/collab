@@ -13,18 +13,27 @@ test.before(async () => {
     await p.user.create({ data: { id, email: id + '@example.test' } });
     await p.workspace.create({ data: { id, name: id, slug: id, ownerId: id } });
   }
-  for (const id of ['studio', 'other', 'outside']) {
+  for (const id of ['studio', 'other', 'sole', 'outside']) {
     await p.project.create({ data: { id, name: id, slug: id, issuePrefix: id, workspaceId: id === 'outside' ? id : 'viewer' } });
   }
+  await p.workspace.create({ data: { id: 'second', name: 'Second', slug: 'second', ownerId: 'viewer' } });
+  await p.project.create({ data: { id: 'second', name: 'Second', slug: 'second', issuePrefix: 'SECOND', workspaceId: 'second' } });
   await p.projectStatus.createMany({ data: [
     { id: 'finished', projectId: 'studio', name: 'done', displayName: 'Shipped', isFinal: true },
     { id: 'cancel', projectId: 'studio', name: 'cancelled', displayName: 'Dropped', isFinal: true },
     { id: 'open', projectId: 'studio', name: 'deprecated', displayName: 'Deprecated', isFinal: false },
     { id: 'delivered', projectId: 'other', name: 'done', displayName: 'Delivered', isFinal: true },
     { id: 'staged', projectId: 'other', name: 'complete', displayName: 'Staged', isFinal: false },
+    { id: 'withdrawn', projectId: 'sole', name: 'cancelled', displayName: 'Called off', isFinal: true },
+    { id: 'unassigned', projectId: 'sole', name: 'blocked', displayName: 'Blocked' },
+    { id: 'review', projectId: 'sole', name: 'code_review', displayName: 'Review' },
+    { id: 'paused', projectId: 'sole', name: 'paused', displayName: 'Paused', category: 'blocked' },
+    { id: 'complete', projectId: 'sole', name: 'approved', displayName: 'Approved', category: 'done' },
     { id: 'private', projectId: 'outside', name: 'done', displayName: 'Private status', isFinal: true },
   ] });
   const issue = (id, fields = {}) => ({ id, issueKey: id, title: id, projectId: 'studio', workspaceId: 'viewer', ...fields });
+  const bug = '## Summary\nBuild &mdash; verify **the form**.\n\n## Steps to reproduce\n1. Open it.';
+  const scope = '## Work card\n- Kind: release\n- Wave: &#50;\n- [ ] Prepare\n\n## Check after deploy\n1. Compare &amp; confirm\n2. [x] Smoke test\n\n## Done when\n1. Announce\n\n- [ ] Sign off\n\n## Release checks\n- [x] Deploy\n\n### Notes\n- [x] Example\n\n## Examples\n- [x] Sample';
   await p.issue.createMany({ data: [
     issue('epic', { type: 'EPIC' }), issue('another', { type: 'EPIC', projectId: 'other' }),
     issue('checks', { type: 'EPIC', description: '### Release checks\n- [x] First trial\n\n## Notes\n- [x] Example' }),
@@ -33,6 +42,32 @@ test.before(async () => {
     issue('direct', { parentId: 'checks', description: '## Work card\n- Kind: release\n- [ ] Wait\n- [x] Verify' }),
     issue('rendered', { parentId: 'checks', description: comment.commentHtml('## Work card\n- Kind: release\n- Wave: 0\n\n## Release checks\n- [x] Smoke test\n- [ ] Sign off') }),
     issue('plan', { parentId: 'checks', description: '## Work card\n- Kind: release\n\n## What\nCheck after deploy:\n1. Verified in production\n2. Done' }),
+    issue('inline-plan', { parentId: 'checks', description: '## Work card\n- Kind: release\n\n## What\nDeploy `form`.\nCheck after deploy:\n1. Check the form' }),
+    issue('goal', { type: 'EPIC', description: '## Goal\n- Keep &mdash; going\n- Later' }),
+    issue('bug', { parentId: 'goal', type: 'BUG', description: bug }),
+    issue('bug-html', { parentId: 'goal', type: 'BUG', description: comment.commentHtml(bug) }),
+    issue('bug-task', { parentId: 'goal', type: 'BUG', description: bug + '\n\n- [ ] Extra' }),
+    issue('goal-html', { parentId: 'goal', description: '<h2>Goal</h2><ul><li hidden>Secret</li><li>Keep &mdash; going</li></ul>' }),
+    issue('scope', { parentId: 'checks', description: scope }),
+    issue('scope-html', { parentId: 'checks', description: comment.commentHtml(scope) }),
+    issue('samples', { parentId: 'checks', description: `<h2>Work card</h2><ul><li>Kind: release</li></ul>
+      <h2>Release checks</h2><ul>
+      <li data-type="taskItem" data-checked="true">Attribute only</li>
+      <li data-type="taskItem" data-checked="true"><input type="checkbox" hidden checked>Hidden input</li>
+      <li><code><input type="checkbox" checked>Code</code></li>
+      <li style="display:none"><input type="checkbox" checked>Hidden row</li>
+      <li><input type="checkbox" checked>Real</li></ul>
+      <blockquote><ul><li><input type="checkbox" checked>Quote</li></ul></blockquote>
+      <h3>What</h3><p><code>Check after deploy:</code></p><ul><li><input type="checkbox" checked>Sample</li></ul>
+      <h3>Notes</h3><p>Check after deploy:</p><ul><li><input type="checkbox" checked>Notes</li></ul>` }),
+    issue('status-epic', { type: 'EPIC', projectId: 'sole', statusValue: 'completed' }),
+    issue('completed', { parentId: 'status-epic', projectId: 'sole', status: 'completed' }),
+    issue('called-off', { parentId: 'status-epic', projectId: 'sole', status: 'Called off' }),
+    issue('uncategorized', { parentId: 'status-epic', projectId: 'sole', statusId: 'unassigned' }),
+    issue('review', { parentId: 'status-epic', projectId: 'sole', status: 'Review' }),
+    issue('paused', { parentId: 'status-epic', projectId: 'sole', statusId: 'paused' }),
+    issue('approved', { parentId: 'status-epic', projectId: 'sole', statusId: 'complete' }),
+    issue('withdrawal', { projectId: 'other', status: 'canceled' }),
     issue('both', { parentId: 'epic', statusId: 'finished' }), issue('relation', { statusId: 'cancel' }),
     issue('legacy', { parentId: 'epic', status: 'canceled' }),
     issue('renamed', { parentId: 'epic', status: 'Dropped' }),
@@ -48,6 +83,8 @@ test.before(async () => {
     issue('hidden-milestone', { parentId: 'epic', type: 'MILESTONE' }),
     issue('hidden-project', { parentId: 'epic', projectId: 'other' }),
     issue('hidden-space', { parentId: 'epic', projectId: 'outside', workspaceId: 'outside' }),
+    issue('hidden-readable', { projectId: 'second', workspaceId: 'second' }),
+    issue('hidden-mismatch', { type: 'EPIC', workspaceId: 'second' }),
   ] });
   await p.issueRelation.createMany({ data: [
     ['both', 'PARENT', 'epic'], ['relation', 'PARENT', 'epic'], ['hidden-space', 'PARENT', 'epic'],
@@ -55,6 +92,12 @@ test.before(async () => {
     ['milestone', 'BLOCKS', 'release'], ['staging', 'BLOCKED_BY', 'release'],
     ['hidden-space', 'BLOCKS', 'release'], ['release', 'BLOCKS', 'hidden-status'], ['hidden-request', 'BLOCKS', 'both'],
     ['hidden-deleted', 'BLOCKED_BY', 'release'],
+    ['staging', 'BLOCKS', 'epic'], ['epic', 'BLOCKED_BY', 'staging'], ['epic', 'BLOCKED_BY', 'milestone'],
+    ['completed', 'BLOCKS', 'epic'], ['withdrawal', 'BLOCKS', 'epic'], ['uncategorized', 'BLOCKS', 'epic'],
+    ['epic', 'BLOCKS', 'external'], ['external', 'BLOCKED_BY', 'epic'], ['called-off', 'BLOCKED_BY', 'epic'],
+    ['hidden-space', 'BLOCKS', 'epic'], ['epic', 'BLOCKED_BY', 'hidden-request'], ['epic', 'BLOCKS', 'hidden-deleted'],
+    ['hidden-status', 'BLOCKED_BY', 'epic'],
+    ['epic', 'BLOCKED_BY', 'hidden-readable'], ['hidden-mismatch', 'BLOCKS', 'epic'],
   ].map(([sourceIssueId, relationType, targetIssueId]) => ({ sourceIssueId, relationType, targetIssueId })) });
   for (const id of ['studio', 'other']) {
     await p.repository.create({ data: { id, projectId: id, githubRepoId: id, owner: 'demo', name: id, fullName: 'demo/' + id, webhookSecret: 'fixture' } });
@@ -67,6 +110,7 @@ test.before(async () => {
         { name: 'Running', status: 'PENDING' },
       ] } } });
   }
+  await p.pullRequest.create({ data: { repositoryId: 'studio', githubPrId: 8, issueId: 'epic', title: 'Epic only', state: 'MERGED' } });
 });
 test.after(() => db?.stop());
 
@@ -79,7 +123,6 @@ function read(epicId = 'epic', actor = 'viewer', projectId = 'studio') {
     '@/lib/issue-finder': load('src/lib/issue-finder.ts', { '@/lib/prisma': { prisma } }),
     'isomorphic-dompurify': { default: require('isomorphic-dompurify') },
     '@/lib/comment-html': comment, marked: require('marked'),
-    '@/lib/html-sanitizer': load('src/lib/html-sanitizer.ts'),
   };
   deps['@/lib/github/access'] = load('src/lib/github/access.ts', deps);
   const { GET } = load('src/app/api/projects/[projectId]/progress/route.ts', deps, { console, URL });
@@ -90,6 +133,7 @@ test('limits every count, link and dependency to what the viewer can read', asyn
   assert.equal((await read('epic', null)).status, 401);
   assert.equal((await read('epic', 'outside')).status, 404);
   assert.equal((await read('another')).status, 404);
+  assert.equal((await read('hidden-mismatch')).status, 404);
   assert.equal((await read('both')).status, 404);
   assert.equal((await read('')).status, 400);
   const response = await read();
@@ -117,6 +161,42 @@ test('counts direct children once and distinguishes cancellations', async () => 
   assert.deepEqual(release.releaseChecks, [{ text: 'Smoke test', checked: true }, { text: 'Sign off', checked: false }]);
 });
 
+test('projects readable epic relations once per direction with project-specific statuses', async () => {
+  const { epic, cards } = await (await read()).json();
+  const groups = rows => Object.fromEntries(rows.map(row => [row.id, row.group]));
+  assert.equal(epic.dependsOn.length, 5);
+  assert.deepEqual(groups(epic.dependsOn), {
+    staging: 'todo', milestone: 'todo', completed: 'done', withdrawal: 'cancelled', uncategorized: 'todo',
+  });
+  assert.equal(epic.dependsOn.find(row => row.id === 'completed').status, 'completed');
+  assert.doesNotMatch(epic.dependsOn.find(row => row.id === 'withdrawal').status, /Delivered/);
+  assert.equal(epic.blocks.length, 2);
+  assert.deepEqual(groups(epic.blocks), { external: 'done', 'called-off': 'cancelled' });
+  assert.equal(epic.pulls, undefined);
+  assert.equal(cards.length, 6);
+  assert.equal(cards.flatMap(row => row.pulls).length, 1);
+});
+
+test('uses configured categories and keeps legacy completion separate from a sole cancelled final status', async () => {
+  const { epic, cards } = await (await read('status-epic', 'viewer', 'sole')).json();
+  assert.equal(epic.group, 'done');
+  assert.equal(epic.status, 'completed');
+  assert.deepEqual(Object.fromEntries(cards.map(row => [row.id, row.group])), {
+    completed: 'done', 'called-off': 'cancelled', uncategorized: 'todo', review: 'todo', paused: 'blocked', approved: 'done',
+  });
+  assert.equal(cards.find(row => row.id === 'completed').status, 'completed');
+  assert.equal(cards.find(row => row.id === 'called-off').status, 'Called off');
+});
+
+test('shows the first visible Goal item and Bug Summary consistently in Markdown and editor HTML', async () => {
+  const { epic, cards } = await (await read('goal')).json();
+  assert.equal(epic.brief, 'Keep — going');
+  assert.equal(cards.find(row => row.id === 'goal-html').brief, 'Keep — going');
+  for (const id of ['bug', 'bug-html', 'bug-task']) {
+    assert.equal(cards.find(row => row.id === id).brief, 'Build — verify the form.');
+  }
+});
+
 test('reads rendered release checkboxes without treating planned steps as proof', async () => {
   const { cards, epic } = await (await read('checks')).json();
   const ordinary = cards.find(row => row.id === 'ordinary');
@@ -130,4 +210,17 @@ test('reads rendered release checkboxes without treating planned steps as proof'
   assert.equal(rendered.wave, 0);
   assert.deepEqual(rendered.releaseChecks, [{ text: 'Smoke test', checked: true }, { text: 'Sign off', checked: false }]);
   assert.deepEqual(cards.find(row => row.id === 'plan').releaseChecks.map(item => item.checked), [null, null]);
+  const inline = cards.find(row => row.id === 'inline-plan');
+  assert.equal(inline.brief, 'Deploy form.');
+  assert.deepEqual(inline.releaseChecks, [{ text: 'Check the form', checked: null }]);
+  assert.deepEqual(cards.find(row => row.id === 'samples').releaseChecks, [{ text: 'Real', checked: true }]);
+  for (const id of ['scope', 'scope-html']) {
+    const row = cards.find(card => card.id === id);
+    assert.equal(row.wave, 2);
+    assert.deepEqual(row.releaseChecks, [
+      { text: 'Prepare', checked: false }, { text: 'Compare & confirm', checked: null },
+      { text: 'Smoke test', checked: true }, { text: 'Announce', checked: null },
+      { text: 'Sign off', checked: false }, { text: 'Deploy', checked: true },
+    ]);
+  }
 });

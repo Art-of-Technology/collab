@@ -54,8 +54,7 @@ const milestoneTie = (a: OverviewIssue, b: OverviewIssue) =>
 const dateOrder = (a: Date | null, b: Date | null) =>
   (a?.getTime() ?? Infinity) - (b?.getTime() ?? Infinity);
 
-/** The active status an issue saved before project statuses existed is counted in, by the label it was saved with. */
-export function resolveLegacyStatus<Status extends Pick<ProjectHomeStatus, 'name' | 'displayName' | 'isFinal'>>(
+export function matchLegacyStatus<Status extends Pick<ProjectHomeStatus, 'name' | 'displayName'>>(
   label: string, activeStatuses: Status[],
 ) {
   if (!label) return null;
@@ -63,8 +62,15 @@ export function resolveLegacyStatus<Status extends Pick<ProjectHomeStatus, 'name
   if (exact.length === 1) return exact[0];
   const key = normalizeStatus(label);
   const matches = activeStatuses.filter(status => [status.name, status.displayName].some(name => normalizeStatus(name) === key));
-  if (matches.length === 1) return matches[0];
-  if (!isLegacyFinal(label)) return null;
+  return matches.length === 1 ? matches[0] : null;
+}
+
+/** The active status an issue saved before project statuses existed is counted in, by the label it was saved with. */
+export function resolveLegacyStatus<Status extends Pick<ProjectHomeStatus, 'name' | 'displayName' | 'isFinal'>>(
+  label: string, activeStatuses: Status[],
+) {
+  const matched = matchLegacyStatus(label, activeStatuses);
+  if (matched || !isLegacyFinal(label)) return matched;
   const finalStatuses = activeStatuses.filter(status => status.isFinal);
   return finalStatuses.find(status => status.name === 'done') ?? (finalStatuses.length === 1 ? finalStatuses[0] : null);
 }

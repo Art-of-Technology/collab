@@ -23,7 +23,7 @@ const click = button => React.act(async () => button.click());
 const selected = () => document.querySelector('[aria-label="Selected issue"]');
 const list = () => document.querySelector('[aria-label="Work list"]');
 
-async function mount(t, rows = cards, initial = '') {
+async function mount(t, rows = cards, initial = '', parent = epic) {
   const dom = new JSDOM('<main></main>', { url: 'https://example.test/space/projects/studio?tab=work' + initial });
   global.window = dom.window;
   global.document = dom.window.document;
@@ -50,7 +50,8 @@ async function mount(t, rows = cards, initial = '') {
     '@/hooks/useIssueModalUrlState': { useIssueModalUrlState: () => ({ setSelectedIssueId() {} }) },
     '@/lib/utils': { cn: (...values) => values.filter(Boolean).join(' ') },
     '@tanstack/react-query': { useQuery: ({ queryKey }) => ({
-      data: queryKey.at(-1) === empty.id ? { epic: empty, cards: [] } : { epic, cards: rows }, refetch() {},
+      data: queryKey.at(-1) === empty.id ? { epic: empty, cards: [] } : { epic: parent, cards: rows },
+      dataUpdatedAt: Date.UTC(2026, 0, 1), refetch() {},
     }) },
   };
   deps['./ProjectProgress'] = load(folder + '/ProjectProgress.tsx', deps, { window, document });
@@ -59,7 +60,7 @@ async function mount(t, rows = cards, initial = '') {
     base: '/space/projects/' + id, milestoneId: null, noMilestone: false, hasForge: false,
     summary: { project: { id }, overview: { work, milestones: [] }, statusDistribution: [] },
   })));
-  await render('studio', [empty, { ...empty, id: 'loading', issueKey: 'DEMO-7', title: 'Another epic' }, ...rows, epic]);
+  await render('studio', [empty, { ...empty, id: 'loading', issueKey: 'DEMO-7', title: 'Another epic' }, ...rows, parent]);
   if (!initial) await click(byText('Progress'));
   return render;
 }
@@ -69,7 +70,7 @@ test('keeps the initial epic in a shared Progress URL even if the project change
   assert.equal(new URLSearchParams(window.location.search).get('epic'), epic.issueKey);
   await render('studio', [empty]);
   assert.match(document.body.textContent, /epic is unavailable/i);
-  assert.doesNotMatch(document.body.textContent, /no direct children|Smoke test/i);
+  assert.doesNotMatch(document.body.textContent, /no direct children|Smoke test|Fetched/i);
 });
 
 test('links by stable issue ID and excludes cancellations from open blockers', async t => {
@@ -81,6 +82,58 @@ test('links by stable issue ID and excludes cancellations from open blockers', a
   assert.doesNotMatch(document.body.textContent, /Waiting on DEMO-3/);
   assert.match(selected().textContent, /0 of 1 prerequisites done/);
   assert.match(selected().textContent, /1 unverified/i);
+});
+
+test('keeps direct epic blockers above the filtered list without counting the epic or its PRs', async t => {
+  const blocker = card('EXT-1', 'Approve wording', 'in_progress', { id: 'external-id' });
+  const parent = { ...epic, group: 'todo', status: 'Ready', dependsOn: [done, cards[3], blocker], blocks: [current], pulls: current.pulls };
+  await mount(t, [done], '', parent);
+  await click(byText('Current & next', list()));
+  const hold = [...document.querySelectorAll('details')].find(item => item.querySelector('summary').textContent.includes('Epic on hold'));
+  assert.match(hold.querySelector('summary').textContent, /DEMO-1 needs EXT-1/);
+  assert.ok(hold.querySelector('a[href="/space/issues/external-id"]'));
+  assert.match(hold.querySelector('a[href="/space/issues/id-DEMO-3"]').textContent, /blocks DEMO-3/);
+  assert.doesNotMatch(hold.textContent, /DEMO-2|DEMO-5/);
+  assert.match(document.body.textContent, /1 of 1 issues marked done/);
+  assert.doesNotMatch(document.body.textContent, /pull requests merged/);
+  assert.match(list().textContent, /0 of 1 shown/);
+});
+
+test('shows the epic hold without children and leaves cancelled prerequisites closed', async t => {
+  const parent = { ...epic, group: 'todo', status: 'Ready', dependsOn: [cards[3], current] };
+  await mount(t, [], '', parent);
+  assert.match(document.querySelector('summary').textContent, /DEMO-1 needs DEMO-3/);
+  assert.doesNotMatch(document.body.textContent, /DEMO-5|issues marked done/);
+  assert.match(document.body.textContent, /No direct children/);
+  assert.equal(list(), null);
+});
+
+test('keeps closed epics and cancelled prerequisites out of the hold', async t => {
+  const parent = { ...epic, group: 'cancelled', status: 'Withdrawn', dependsOn: [current], blocks: [release] };
+  await mount(t, [{ ...current, dependsOn: [cards[3]] }], '', parent);
+  assert.match(document.body.textContent, /No open blockers recorded/);
+  assert.doesNotMatch(document.body.textContent, /DEMO-1 needs|DEMO-1 blocks|Waiting on DEMO-5/);
+});
+
+test('keeps the recorded check count and source when all results are unknown', async t => {
+  const pr = current.pulls[0];
+  await mount(t, [{ ...current, pulls: [
+    { ...pr, passed: 0, unverified: 2 },
+    { ...pr, number: 43, url: 'https://github.com/demo/example/pull/43', checks: 0, passed: 0, unverified: 0 },
+  ] }]);
+  const unknown = selected().querySelector('a[href$="/42/checks"]').textContent;
+  assert.match(unknown, /2 checks unverified/i);
+  assert.doesNotMatch(unknown, /passed|failed/i);
+  assert.match(selected().querySelector('a[href$="/43/checks"]').textContent, /no checks recorded/i);
+  assert.match(document.body.textContent, /Fetched \d/);
+  assert.ok(byText('Refresh'));
+});
+
+test('keeps numbered instructions unverified next to checked release work', async t => {
+  await mount(t, [{ ...release, releaseChecks: [{ text: 'Smoke test', checked: true }, { text: 'Announce', checked: null }] }]);
+  assert.match(document.body.textContent, /Release checks unverified/);
+  assert.match(document.body.textContent, /Unverified\s*Announce/);
+  assert.doesNotMatch(document.body.textContent, /release checks marked done/);
 });
 
 test('keeps epic totals stable while filtering and following dependencies', async t => {
@@ -138,7 +191,7 @@ test('returns keyboard focus to the work list and handles empty results', async 
     select.dispatchEvent(new window.Event('change', { bubbles: true }));
   });
   assert.match(document.body.textContent, /Loading progress/);
-  assert.doesNotMatch(document.body.textContent, /Smoke test|DEMO-3/);
+  assert.doesNotMatch(document.body.textContent, /Smoke test|DEMO-3|Fetched/);
   await render('another-project', []);
   assert.match(document.body.textContent, /no epics/i);
   assert.doesNotMatch(document.body.textContent, /Launch|DEMO-1|Handover/);

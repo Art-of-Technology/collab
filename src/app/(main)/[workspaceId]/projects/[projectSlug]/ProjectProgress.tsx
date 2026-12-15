@@ -49,6 +49,7 @@ export function ProjectProgress({ projectId, epics, base, selected, select }: {
     },
   });
   if (!epics.length) return <p role="status" className="py-5 text-collab-400">No epics in this project yet.</p>;
+  const data = epic && query.data?.epic.id === epic.id ? query.data : undefined;
   return (
     <div className="mt-4 [&_button:focus-visible]:!outline [&_button:focus-visible]:!outline-2 [&_button:focus-visible]:!outline-teal-200">
       <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
@@ -61,7 +62,7 @@ export function ProjectProgress({ projectId, epics, base, selected, select }: {
           </select>
         </label>
         <div className="flex items-center gap-3 text-collab-400">
-          {!query.isError && Boolean(query.dataUpdatedAt) && <span>Updated {new Date(query.dataUpdatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>}
+          {data && !query.isError && Boolean(query.dataUpdatedAt) && <span>Fetched {new Date(query.dataUpdatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>}
           <button type="button" className={action} disabled={!epic || query.isFetching} onClick={() => query.refetch()}>
             {query.isFetching ? 'Refreshing…' : 'Refresh'}
           </button>
@@ -69,8 +70,8 @@ export function ProjectProgress({ projectId, epics, base, selected, select }: {
       </div>
       {!epic ? <p role="status" className="py-5 text-collab-400">This epic is unavailable. Choose another epic.</p>
         : query.isError ? <p role="alert" className="py-5 text-rose-300">Could not load progress. Refresh to try again.</p>
-        : !query.data || query.data.epic.id !== epic.id ? <p role="status" className="py-5 text-collab-400">Loading progress…</p>
-          : <Split key={epic.id} data={query.data} issueBase={base.slice(0, base.lastIndexOf('/projects/')) + '/issues/'} />}
+        : !data ? <p role="status" className="py-5 text-collab-400">Loading progress…</p>
+          : <Split key={epic.id} data={data} issueBase={base.slice(0, base.lastIndexOf('/projects/')) + '/issues/'} />}
     </div>
   );
 }
@@ -107,9 +108,11 @@ function Totals({ cards, selected, choose }: { cards: Card[]; selected?: string;
 }
 
 function Hold({ cards, epic, choose, issueUrl }: EpicProgress & Pick<Navigate, 'choose' | 'issueUrl'>) {
+  const epicBlockers = open(epic) ? epic.dependsOn.filter(open) : [];
+  const epicHeld = epic.group === 'blocked' || epicBlockers.length > 0;
   const waiting = cards.filter(card => card.group === 'blocked' || (open(card) && card.dependsOn.some(open)));
   const blocked = waiting.filter(card => card.group === 'blocked');
-  const focus = blocked[0] ?? waiting[0];
+  const focus = epicBlockers.length ? epic : blocked[0] ?? waiting[0];
   const blocker = focus?.dependsOn.find(open);
   const releases = [epic, ...cards].filter(card => card.releaseChecks);
   const checks = releases.flatMap(card => card.releaseChecks ?? []);
@@ -118,8 +121,8 @@ function Hold({ cards, epic, choose, issueUrl }: EpicProgress & Pick<Navigate, '
     <details className={cn(panel, 'group mb-5')}>
       <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 p-4">
         <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <strong className={cn('font-medium', (blocked.length || epic.group === 'blocked') && 'text-amber-300')}>
-            {epic.group === 'blocked' ? 'Epic on hold' : blocked.length ? blocked.length + ' blocked' :
+          <strong className={cn('font-medium', (blocked.length || epicHeld) && 'text-amber-300')}>
+            {epicHeld ? 'Epic on hold' : blocked.length ? blocked.length + ' blocked' :
               waiting.length ? 'Waiting on prerequisites' : 'No open blockers recorded'}
           </strong>
           {focus && <span className="text-[13px] text-collab-400">{focus.issueKey ?? focus.title}
@@ -132,6 +135,10 @@ function Hold({ cards, epic, choose, issueUrl }: EpicProgress & Pick<Navigate, '
         </span>
       </summary>
       <div className={cn('space-y-3 border-t p-4 text-[13px]', line)}>
+        {epicBlockers.map(item => <a key={item.id} className={cn(link, 'block')} href={issueUrl(item)}>
+          {epic.issueKey ?? epic.title} needs {item.issueKey ?? item.title} · {item.status} ↗</a>)}
+        {open(epic) && epic.blocks.filter(open).map(item => <a key={item.id} className={cn(link, 'block')} href={issueUrl(item)}>
+          {epic.issueKey ?? epic.title} blocks {item.issueKey ?? item.title} · {item.status} ↗</a>)}
         {waiting.map(card =>
           <div key={card.id} className="flex flex-wrap gap-x-2">
             <button type="button" className={cn(link, 'text-left')} onClick={() => choose(card.id)}>{card.issueKey} · {card.title}</button>
@@ -290,8 +297,9 @@ function Split({ data: { cards, epic }, issueBase }: { data: EpicProgress; issue
                   {card.pulls.map(pr => <div key={pr.number} className="flex flex-wrap items-center gap-2">
                     <a className={action} href={pr.url}>PR #{pr.number} · {pr.state.charAt(0) + pr.state.slice(1).toLowerCase()} ↗</a>
                     <a className="text-xs text-collab-400 hover:underline" href={pr.url + '/checks'}>
-                      {pr.checks && pr.unverified !== pr.checks ? pr.passed + ' of ' + pr.checks + ' checks passed' +
-                        (pr.unverified ? ' · ' + pr.unverified + ' unverified' : '') : 'Checks unverified'} ↗</a>
+                      {!pr.checks ? 'No checks recorded'
+                        : pr.unverified === pr.checks ? pr.checks + (pr.checks === 1 ? ' check unverified' : ' checks unverified')
+                          : pr.passed + ' of ' + pr.checks + ' checks passed' + (pr.unverified ? ' · ' + pr.unverified + ' unverified' : '')} ↗</a>
                   </div>)}
                 </div>
               </div>
