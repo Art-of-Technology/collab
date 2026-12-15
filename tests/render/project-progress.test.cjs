@@ -22,6 +22,11 @@ const byText = (label, scope = document) => [...scope.querySelectorAll('button')
 const click = button => React.act(async () => button.click());
 const selected = () => document.querySelector('[aria-label="Selected issue"]');
 const list = () => document.querySelector('[aria-label="Work list"]');
+const searchFor = value => React.act(async () => {
+  const search = list().querySelector('input[type=search]');
+  Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(search, value);
+  search.dispatchEvent(new window.Event('input', { bubbles: true }));
+});
 
 async function mount(t, rows = cards, initial = '', parent = epic) {
   const dom = new JSDOM('<main></main>', { url: 'https://example.test/space/projects/studio?tab=work' + initial });
@@ -167,16 +172,43 @@ test('keeps epic totals stable while filtering and following dependencies', asyn
   assert.doesNotMatch(list().textContent, /Withdrawn/);
   assert.match(document.body.textContent, /1 of 4 issues marked done/i);
   await click(byText('All', list()));
-  const search = document.querySelector('input[type=search]');
-  await React.act(async () => {
-    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(search, '#42');
-    search.dispatchEvent(new window.Event('input', { bubbles: true }));
-  });
+  await searchFor('#42');
   assert.match(list().textContent, /1 of 4 shown/);
   assert.match(selected().textContent, /Review the form/);
   await click([...selected().querySelectorAll('button')].find(b => b.textContent.includes('DEMO-2')));
   assert.match(selected().querySelector('h2,h3').textContent, /Build the form/);
   assert.match(document.body.textContent, /1 of 4 issues marked done/i);
+});
+
+test('scrolls only on explicit selection, after the filtered list and selected issue update', async t => {
+  const rows = [...cards, ...Array.from({ length: 10 }, (_, i) => card('EXTRA-' + i, 'Task ' + i, 'todo'))];
+  const render = await mount(t, rows);
+  assert.notEqual(document.activeElement, selected());
+  const scrolls = [];
+  selected().scrollIntoView = () => scrolls.push({
+    title: selected().querySelector('h3').textContent,
+    rows: list().querySelectorAll('li').length,
+    focused: document.activeElement === selected(),
+  });
+  await click(byText('Current & next', list()));
+  const search = list().querySelector('input[type=search]');
+  search.focus();
+  await searchFor('#42');
+  assert.equal(document.activeElement, search);
+  assert.equal(list().querySelectorAll('li').length, 1);
+  assert.deepEqual(scrolls, []);
+  await click(document.querySelector('[aria-label="Show DEMO-2"]'));
+  const expanded = { title: 'Build the form', rows: 14, focused: true };
+  assert.deepEqual(scrolls, [expanded]);
+  await click(byText('Back to work list', selected()));
+  const row = list().querySelector('li button[aria-pressed="true"]');
+  assert.equal(document.activeElement, row);
+  assert.match(row.textContent, /Build the form/);
+  await render('studio', [...rows, epic]);
+  assert.equal(document.activeElement, row);
+  assert.deepEqual(scrolls, [expanded]);
+  await click(row);
+  assert.deepEqual(scrolls, [expanded, expanded]);
 });
 
 test('separates issue state, merged pulls and verified release checks', async t => {

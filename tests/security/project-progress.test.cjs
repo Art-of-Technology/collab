@@ -48,12 +48,29 @@ test.before(async () => {
     issue('headings', { parentId: 'checks', description: headings }),
     issue('headings-html', { parentId: 'checks', description: comment.commentHtml(headings) }),
     issue('examples', { type: 'EPIC', description: '## Examples:\n### Work card\n- Kind: release\n- Wave: 9\n\n### Release checks\n- [x] Deploy\n\n#### Goal\nSample goal\n\n## Goal:\nReal goal\n\n## Done when\n1. Ordinary task' }),
+    issue('sample-plan', { parentId: 'examples', description: '## Example: staging\n### Work card\n- Kind: release\n- Wave: 8\n\n### Release checks\n- [x] Trial\n\n## Done when\n1. Ordinary task' }),
     issue('boxes', { parentId: 'examples', description: `<h3>Example</h3><h4>Release checks</h4><p><input type="checkbox" checked>Sample</p>
+      <h3>Examples — staging</h3><h4>Release checks</h4><p><input type="checkbox" checked>Trial</p>
       <h2>Release   checks:</h2><ul><li><span><input type="checkbox" checked></span>Deploy <input type="checkbox">Smoke test</li></ul>
+      <p class="invisible"><input type="checkbox" checked>Hidden row</p>
+      <label><input class="opacity-0" type="checkbox" checked>Hidden control</label>
+      <div class="sr-only"><input type="checkbox" checked>Hidden result</div>
       <p><input type="checkbox">Verify <code>logs</code></p><label><input type="checkbox" checked>Notify support</label>
       <details><summary>Sample</summary><ul><li><input type="checkbox" checked>Hidden</li></ul><h2>Notes</h2></details>
       <details open><summary>Checklist</summary><ol><li>Confirm rollout<ul><li><input type="checkbox">Sign off</li></ul></li></ol></details>
       <h2>Notes</h2><label><input type="checkbox" checked>Unrelated</label>` }),
+    issue('numbered', { type: 'EPIC', description: `<h2>Release checks</h2>
+      <ol><li><p>Verify on a phone</p><p><input type="checkbox" checked>Verify on a desktop</p></li>
+      <li><p><input type="checkbox">Verify on a tablet</p><p>3. Review support requests</p></li></ol>
+      <p>4. Save the report</p>
+      <ul><li><label><input type="checkbox" checked></label><div><p>5. Share the report</p></div></li></ul>
+      <h2>Notes</h2><p>1. Ignore this note</p>` }),
+    issue('planned', { parentId: 'numbered', description: `<h2>Work card</h2><ul><li>Kind: release</li></ul>
+      <h2>Done when</h2><ol><li><p>Verify production</p><p><input type="checkbox" checked>Deploy</p></li></ol>
+      <p>2) Check <code>logs</code></p><p>Build 2.1 is available.</p><p>3.14 seconds</p><p><code>3. Sample</code></p>
+      <h2>Check after deploy</h2><p>1. Inspect metrics</p><p>2. Notify support</p>
+      <ol><li><p>Review alerts</p><p><label><input type="checkbox" checked>Smoke test</label></p>
+      <ul><li><input type="checkbox">Sign off</li></ul></li></ol>` }),
     issue('goal', { type: 'EPIC', description: '## Goal\n- Keep &mdash; going\n- Later' }),
     issue('bug', { parentId: 'goal', type: 'BUG', description: bug }),
     issue('bug-html', { parentId: 'goal', type: 'BUG', description: comment.commentHtml(bug) }),
@@ -233,15 +250,33 @@ test('matches Collab template headings without dropping planned steps beside a c
   }
 });
 
-test('skips nested examples and closed details but records each visible checkbox and numbered step once', async () => {
+test('skips labeled examples, hidden utilities and closed details while keeping visible checks', async () => {
   const { epic, cards } = await (await read('examples')).json();
   assert.equal(epic.wave, null);
   assert.equal(epic.releaseChecks, null);
   assert.equal(epic.brief, 'Real goal');
-  assert.deepEqual(cards[0].releaseChecks, [
+  const example = cards.find(row => row.id === 'sample-plan');
+  assert.equal(example.releaseChecks, null);
+  assert.equal(example.wave, null);
+  assert.deepEqual(cards.find(row => row.id === 'boxes').releaseChecks, [
     { text: 'Deploy', checked: true }, { text: 'Smoke test', checked: false },
     { text: 'Verify logs', checked: false }, { text: 'Notify support', checked: true },
     { text: 'Confirm rollout', checked: null }, { text: 'Sign off', checked: false },
+  ]);
+});
+
+test('keeps numbered steps unverified alongside separate checkbox paragraphs in every release section', async () => {
+  const { epic, cards } = await (await read('numbered')).json();
+  assert.deepEqual(epic.releaseChecks, [
+    { text: 'Verify on a phone', checked: null }, { text: 'Verify on a desktop', checked: true },
+    { text: 'Verify on a tablet', checked: false }, { text: 'Review support requests', checked: null },
+    { text: 'Save the report', checked: null }, { text: '5. Share the report', checked: true },
+  ]);
+  assert.deepEqual(cards.find(row => row.id === 'planned').releaseChecks, [
+    { text: 'Verify production', checked: null }, { text: 'Deploy', checked: true },
+    { text: 'Check logs', checked: null }, { text: 'Inspect metrics', checked: null },
+    { text: 'Notify support', checked: null }, { text: 'Review alerts', checked: null },
+    { text: 'Smoke test', checked: true }, { text: 'Sign off', checked: false },
   ]);
 });
 

@@ -50,13 +50,34 @@ function checkText(box: HTMLInputElement) {
   return range.toString().trim();
 }
 
+function numberedStep(node: Element, text: string, label: string) {
+  if (node.tagName === 'P') {
+    if (node.closest('li') && !node.matches('ol > li > p')) return;
+    const marker = label.match(/^\d+[.)]\s+/);
+    const first = node.matches('ol > li > p:first-child') && !node.previousSibling?.textContent?.trim();
+    if ((marker || first) && !node.querySelector(checkbox)) return text.slice(marker?.[0].length ?? 0);
+    return;
+  }
+  if (node.parentElement?.tagName !== 'OL') return;
+  const block = node.querySelector('p,' + checkbox);
+  if (!block) return text;
+  const boundary = block.closest('p,label');
+  if (!boundary) return;
+  const lead = node.ownerDocument.createRange();
+  lead.selectNodeContents(node);
+  lead.setEndBefore(boundary);
+  return lead.toString().trim();
+}
+
 // A rendered task box records a result. Ordinary numbered instructions only describe the plan.
 function workCard(description: string | null) {
   if (!description) return { wave: null, releaseChecks: null, brief: '' };
   const html = description.includes('<') ? commentHtml(description, null, true)
     : marked.parse(description, { async: false, gfm: true, breaks: true });
   const body = DOMPurify.sanitize(html, { RETURN_DOM_FRAGMENT: true });
-  for (const sample of body.querySelectorAll('pre, code input, blockquote, q, details:not([open]), [aria-hidden="true" i], .hidden')) sample.remove();
+  for (const sample of body.querySelectorAll(
+    'pre, code input, blockquote, q, details:not([open]), [aria-hidden="true" i], .hidden, .invisible, .opacity-0, .sr-only'
+  )) sample.remove();
   for (const br of body.querySelectorAll('br')) br.replaceWith('\n');
   let section = '';
   let exampleDepth = 0;
@@ -66,7 +87,7 @@ function workCard(description: string | null) {
   let brief = '';
   const items: { section: string; text: string; checked: boolean | null }[] = [];
   for (const node of body.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,' + checkbox)) {
-    if (node.closest('code') || (node.tagName === 'P' && node.closest('li'))) continue;
+    if (node.closest('code')) continue;
     const depth = node.tagName.startsWith('H') ? Number(node.tagName[1]) : 0;
     if (exampleDepth && (!depth || depth > exampleDepth)) continue;
     if (node.tagName === 'INPUT') {
@@ -85,25 +106,24 @@ function workCard(description: string | null) {
     }
     if (depth) {
       section = heading(label);
-      exampleDepth = /^examples?$/.test(section) ? depth : 0;
+      exampleDepth = /^examples?\b/.test(section) ? depth : 0;
       if (section === 'release checks') explicit = true;
       continue;
     }
     if (!text) continue;
+    const step = numberedStep(node, text, label);
+    if (step) items.push({ section, text: step.slice(0, 240), checked: null });
+    if (!item && node.closest('li')) continue;
     if (!item && ['work card', 'what'].includes(section) && heading(label.slice(label.lastIndexOf('\n') + 1)) === 'check after deploy') {
       if (!brief && section === 'what') brief = text.slice(0, text.lastIndexOf('\n') + 1).trim().slice(0, 280);
       section = 'check after deploy';
       continue;
     }
     if (!brief && ['', 'goal', 'what', 'user story', 'summary'].includes(section)) brief = text.slice(0, 280);
-    if (!item) continue;
-    if (section === 'work card') {
+    if (item && section === 'work card') {
       const value = text.match(/^Wave:\s*(\d{1,4})\b/i);
       if (value) wave = Number(value[1]);
       if (/^Kind:\s*release$/i.test(label)) release = true;
-    }
-    if (node.parentElement?.tagName === 'OL' && !node.querySelector(checkbox)) {
-      items.push({ section, text: text.slice(0, 240), checked: null });
     }
   }
   const releaseChecks = release || explicit ? items.filter(({ section, checked }) =>

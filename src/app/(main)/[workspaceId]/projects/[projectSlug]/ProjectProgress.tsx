@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { EpicProgress } from '@/app/api/projects/[projectId]/progress/route';
 import type { ProjectSummary } from '@/hooks/queries/useProjects';
@@ -207,7 +207,7 @@ function Dependencies({ card, local, choose, issueUrl }: { card: Card } & Naviga
 function Split({ data: { cards, epic }, issueBase }: { data: EpicProgress; issueBase: string }) {
   const [filter, setFilter] = useState('All');
   const [search, setSearch] = useState('');
-  const [id, setId] = useState('');
+  const [selection, setSelection] = useState<{ id: string }>();
   const selectedPanel = useRef<HTMLElement>(null);
   const selectedRow = useRef<HTMLButtonElement>(null);
   const searchField = useRef<HTMLInputElement>(null);
@@ -221,13 +221,16 @@ function Split({ data: { cards, epic }, issueBase }: { data: EpicProgress; issue
       .some(text => text?.toLowerCase().includes(term));
   }).sort((a, b) => order[a.group] - order[b.group] || (a.wave ?? Infinity) - (b.wave ?? Infinity));
 
-  const card = visible.find(item => item.id === id) ?? visible[0];
-  const choose = (key: string) => {
-    if (!visible.some(item => item.id === key)) { setSearch(''); setFilter('All'); }
-    setId(key);
+  const card = visible.find(item => item.id === selection?.id) ?? visible[0];
+  const choose = (id: string) => {
+    if (!visible.some(item => item.id === id)) { setSearch(''); setFilter('All'); }
+    setSelection({ id });
+  };
+  useLayoutEffect(() => {
+    if (!selection) return;
     selectedPanel.current?.focus({ preventScroll: true });
     selectedPanel.current?.scrollIntoView?.({ block: 'nearest' });
-  };
+  }, [selection]);
   return (
     <div className="[overflow-wrap:anywhere]">
       <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,25rem),1fr))] items-center gap-5 py-6">
