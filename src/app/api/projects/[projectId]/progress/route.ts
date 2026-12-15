@@ -22,7 +22,7 @@ function describe(issue: Issue) {
   const legacy = issue.statusId ? '' : legacyStatusLabel(issue);
   const linked = issue.projectStatus?.projectId === issue.projectId ? issue.projectStatus : null;
   const status = issue.statusId ? linked : matchLegacyStatus(legacy, issue.project.statuses);
-  const cancelled = /^cancell?ed$/i.test(status?.name ?? '') || /^cancell?ed$/i.test(legacy);
+  const cancelled = [status?.name, status?.displayName, legacy].some(label => /^cancell?ed$/i.test(label?.trim() ?? ''));
   const category = status ? status.category ?? (status.isFinal ? 'done' : 'todo')
     : isDone({ ...issue, projectStatus: null }) ? 'done' : legacy.toLowerCase().replace(/[\s-]+/g, '_');
   const group = cancelled ? 'cancelled'
@@ -33,36 +33,65 @@ function describe(issue: Issue) {
   } as const;
 }
 
+const heading = (text: string) => text.toLowerCase().replace(/\s+/g, ' ').replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+const checkbox = 'input[type="checkbox"]';
+
+function checkText(box: HTMLInputElement) {
+  const label = box.closest('label') ?? box.labels?.[0];
+  const row = label?.textContent?.trim() ? label : box.closest('li,p');
+  if (!row) return box.nextSibling?.textContent?.trim() ?? '';
+  const boxes = [...row.querySelectorAll(checkbox)];
+  if (boxes.length < 2) return row.textContent?.trim() ?? '';
+  const range = box.ownerDocument.createRange();
+  range.selectNodeContents(row);
+  range.setStartAfter(box);
+  const next = boxes[boxes.indexOf(box) + 1];
+  if (next) range.setEndBefore(next);
+  return range.toString().trim();
+}
+
 // A rendered task box records a result. Ordinary numbered instructions only describe the plan.
 function workCard(description: string | null) {
   if (!description) return { wave: null, releaseChecks: null, brief: '' };
   const html = description.includes('<') ? commentHtml(description, null, true)
     : marked.parse(description, { async: false, gfm: true, breaks: true });
   const body = DOMPurify.sanitize(html, { RETURN_DOM_FRAGMENT: true });
-  for (const sample of body.querySelectorAll('pre, blockquote, q, [aria-hidden="true"], .hidden')) sample.remove();
+  for (const sample of body.querySelectorAll('pre, code input, blockquote, q, details:not([open]), [aria-hidden="true" i], .hidden')) sample.remove();
   for (const br of body.querySelectorAll('br')) br.replaceWith('\n');
   let section = '';
+  let exampleDepth = 0;
   let wave: number | null = null;
   let release = false;
   let explicit = false;
   let brief = '';
   const items: { section: string; text: string; checked: boolean | null }[] = [];
-  for (const node of body.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li')) {
+  for (const node of body.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,' + checkbox)) {
     if (node.closest('code') || (node.tagName === 'P' && node.closest('li'))) continue;
+    const depth = node.tagName.startsWith('H') ? Number(node.tagName[1]) : 0;
+    if (exampleDepth && (!depth || depth > exampleDepth)) continue;
+    if (node.tagName === 'INPUT') {
+      const box = node as HTMLInputElement;
+      items.push({ section, text: checkText(box).slice(0, 240), checked: box.checked });
+      continue;
+    }
     const item = node.tagName === 'LI';
     if (item) for (const nested of node.querySelectorAll('ol,ul')) nested.remove();
     const text = node.textContent?.trim() ?? '';
-    for (const code of node.querySelectorAll('code')) code.replaceWith('…');
-    const label = node.textContent?.trim() ?? '';
-    if (!item && node.tagName !== 'P') {
-      section = label.toLowerCase();
+    let label = text;
+    if (node.querySelector('code')) {
+      const plain = node.cloneNode(true) as Element;
+      for (const code of plain.querySelectorAll('code')) code.replaceWith('…');
+      label = plain.textContent?.trim() ?? '';
+    }
+    if (depth) {
+      section = heading(label);
+      exampleDepth = /^examples?$/.test(section) ? depth : 0;
       if (section === 'release checks') explicit = true;
       continue;
     }
     if (!text) continue;
-    const afterDeploy = /(^|\n)check after deploy:$/i;
-    if (!item && ['work card', 'what'].includes(section) && afterDeploy.test(label)) {
-      if (!brief && section === 'what') brief = text.replace(afterDeploy, '').trim().slice(0, 280);
+    if (!item && ['work card', 'what'].includes(section) && heading(label.slice(label.lastIndexOf('\n') + 1)) === 'check after deploy') {
+      if (!brief && section === 'what') brief = text.slice(0, text.lastIndexOf('\n') + 1).trim().slice(0, 280);
       section = 'check after deploy';
       continue;
     }
@@ -73,9 +102,8 @@ function workCard(description: string | null) {
       if (value) wave = Number(value[1]);
       if (/^Kind:\s*release$/i.test(label)) release = true;
     }
-    const box = node.querySelector<HTMLInputElement>('input[type="checkbox"]');
-    if (box || node.parentElement?.tagName === 'OL') {
-      items.push({ section, text: text.slice(0, 240), checked: box?.checked ?? null });
+    if (node.parentElement?.tagName === 'OL' && !node.querySelector(checkbox)) {
+      items.push({ section, text: text.slice(0, 240), checked: null });
     }
   }
   const releaseChecks = release || explicit ? items.filter(({ section, checked }) =>

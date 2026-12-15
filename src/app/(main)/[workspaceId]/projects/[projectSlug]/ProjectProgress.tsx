@@ -108,11 +108,11 @@ function Totals({ cards, selected, choose }: { cards: Card[]; selected?: string;
 }
 
 function Hold({ cards, epic, choose, issueUrl }: EpicProgress & Pick<Navigate, 'choose' | 'issueUrl'>) {
-  const epicBlockers = open(epic) ? epic.dependsOn.filter(open) : [];
-  const epicHeld = epic.group === 'blocked' || epicBlockers.length > 0;
+  const epicWaiting = open(epic) && epic.dependsOn.some(open);
+  const epicHeld = epic.group === 'blocked' || epicWaiting;
   const waiting = cards.filter(card => card.group === 'blocked' || (open(card) && card.dependsOn.some(open)));
   const blocked = waiting.filter(card => card.group === 'blocked');
-  const focus = epicBlockers.length ? epic : blocked[0] ?? waiting[0];
+  const focus = epicWaiting ? epic : blocked[0] ?? waiting[0];
   const blocker = focus?.dependsOn.find(open);
   const releases = [epic, ...cards].filter(card => card.releaseChecks);
   const checks = releases.flatMap(card => card.releaseChecks ?? []);
@@ -135,10 +135,10 @@ function Hold({ cards, epic, choose, issueUrl }: EpicProgress & Pick<Navigate, '
         </span>
       </summary>
       <div className={cn('space-y-3 border-t p-4 text-[13px]', line)}>
-        {epicBlockers.map(item => <a key={item.id} className={cn(link, 'block')} href={issueUrl(item)}>
-          {epic.issueKey ?? epic.title} needs {item.issueKey ?? item.title} · {item.status} ↗</a>)}
-        {open(epic) && epic.blocks.filter(open).map(item => <a key={item.id} className={cn(link, 'block')} href={issueUrl(item)}>
-          {epic.issueKey ?? epic.title} blocks {item.issueKey ?? item.title} · {item.status} ↗</a>)}
+        {epic.dependsOn.map(item => <a key={item.id} className={cn(link, 'block')} href={issueUrl(item)}>
+          {open(epic) && open(item) ? (epic.issueKey ?? epic.title) + ' needs' : 'Epic prerequisite ·'} {item.issueKey ?? item.title} · {item.status} ↗</a>)}
+        {epic.blocks.map(item => <a key={item.id} className={cn(link, 'block')} href={issueUrl(item)}>
+          {open(epic) && open(item) ? (epic.issueKey ?? epic.title) + ' blocks' : 'Downstream work ·'} {item.issueKey ?? item.title} · {item.status} ↗</a>)}
         {waiting.map(card =>
           <div key={card.id} className="flex flex-wrap gap-x-2">
             <button type="button" className={cn(link, 'text-left')} onClick={() => choose(card.id)}>{card.issueKey} · {card.title}</button>

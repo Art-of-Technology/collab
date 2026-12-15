@@ -21,6 +21,7 @@ test.before(async () => {
   await p.projectStatus.createMany({ data: [
     { id: 'finished', projectId: 'studio', name: 'done', displayName: 'Shipped', isFinal: true },
     { id: 'cancel', projectId: 'studio', name: 'cancelled', displayName: 'Dropped', isFinal: true },
+    { id: 'abandoned', projectId: 'studio', name: 'withdrawn', displayName: '  CaNcElEd  ', isFinal: true },
     { id: 'open', projectId: 'studio', name: 'deprecated', displayName: 'Deprecated', isFinal: false },
     { id: 'delivered', projectId: 'other', name: 'done', displayName: 'Delivered', isFinal: true },
     { id: 'staged', projectId: 'other', name: 'complete', displayName: 'Staged', isFinal: false },
@@ -33,6 +34,7 @@ test.before(async () => {
   ] });
   const issue = (id, fields = {}) => ({ id, issueKey: id, title: id, projectId: 'studio', workspaceId: 'viewer', ...fields });
   const bug = '## Summary\nBuild &mdash; verify **the form**.\n\n## Steps to reproduce\n1. Open it.';
+  const headings = '## (Work   card):\n- Kind: release\n- Wave: 4\n- [x] Deploy\n\n## What:\nShip it.\nCheck  after  deploy :\n1. Inspect logs\n\n## Done   when:\n1. Verify production\n\n## Check after deploy:\n1. Notify support';
   const scope = '## Work card\n- Kind: release\n- Wave: &#50;\n- [ ] Prepare\n\n## Check after deploy\n1. Compare &amp; confirm\n2. [x] Smoke test\n\n## Done when\n1. Announce\n\n- [ ] Sign off\n\n## Release checks\n- [x] Deploy\n\n### Notes\n- [x] Example\n\n## Examples\n- [x] Sample';
   await p.issue.createMany({ data: [
     issue('epic', { type: 'EPIC' }), issue('another', { type: 'EPIC', projectId: 'other' }),
@@ -43,6 +45,15 @@ test.before(async () => {
     issue('rendered', { parentId: 'checks', description: comment.commentHtml('## Work card\n- Kind: release\n- Wave: 0\n\n## Release checks\n- [x] Smoke test\n- [ ] Sign off') }),
     issue('plan', { parentId: 'checks', description: '## Work card\n- Kind: release\n\n## What\nCheck after deploy:\n1. Verified in production\n2. Done' }),
     issue('inline-plan', { parentId: 'checks', description: '## Work card\n- Kind: release\n\n## What\nDeploy `form`.\nCheck after deploy:\n1. Check the form' }),
+    issue('headings', { parentId: 'checks', description: headings }),
+    issue('headings-html', { parentId: 'checks', description: comment.commentHtml(headings) }),
+    issue('examples', { type: 'EPIC', description: '## Examples:\n### Work card\n- Kind: release\n- Wave: 9\n\n### Release checks\n- [x] Deploy\n\n#### Goal\nSample goal\n\n## Goal:\nReal goal\n\n## Done when\n1. Ordinary task' }),
+    issue('boxes', { parentId: 'examples', description: `<h3>Example</h3><h4>Release checks</h4><p><input type="checkbox" checked>Sample</p>
+      <h2>Release   checks:</h2><ul><li><span><input type="checkbox" checked></span>Deploy <input type="checkbox">Smoke test</li></ul>
+      <p><input type="checkbox">Verify <code>logs</code></p><label><input type="checkbox" checked>Notify support</label>
+      <details><summary>Sample</summary><ul><li><input type="checkbox" checked>Hidden</li></ul><h2>Notes</h2></details>
+      <details open><summary>Checklist</summary><ol><li>Confirm rollout<ul><li><input type="checkbox">Sign off</li></ul></li></ol></details>
+      <h2>Notes</h2><label><input type="checkbox" checked>Unrelated</label>` }),
     issue('goal', { type: 'EPIC', description: '## Goal\n- Keep &mdash; going\n- Later' }),
     issue('bug', { parentId: 'goal', type: 'BUG', description: bug }),
     issue('bug-html', { parentId: 'goal', type: 'BUG', description: comment.commentHtml(bug) }),
@@ -61,6 +72,9 @@ test.before(async () => {
       <h3>What</h3><p><code>Check after deploy:</code></p><ul><li><input type="checkbox" checked>Sample</li></ul>
       <h3>Notes</h3><p>Check after deploy:</p><ul><li><input type="checkbox" checked>Notes</li></ul>` }),
     issue('status-epic', { type: 'EPIC', projectId: 'sole', statusValue: 'completed' }),
+    issue('cancel-epic', { type: 'EPIC', statusId: 'abandoned' }),
+    issue('linked-cancel', { parentId: 'cancel-epic', statusId: 'abandoned' }),
+    issue('legacy-cancel', { parentId: 'cancel-epic', status: 'withdrawn' }),
     issue('completed', { parentId: 'status-epic', projectId: 'sole', status: 'completed' }),
     issue('called-off', { parentId: 'status-epic', projectId: 'sole', status: 'Called off' }),
     issue('uncategorized', { parentId: 'status-epic', projectId: 'sole', statusId: 'unassigned' }),
@@ -88,6 +102,7 @@ test.before(async () => {
   ] });
   await p.issueRelation.createMany({ data: [
     ['both', 'PARENT', 'epic'], ['relation', 'PARENT', 'epic'], ['hidden-space', 'PARENT', 'epic'],
+    ['linked-cancel', 'BLOCKS', 'cancel-epic'], ['legacy-cancel', 'BLOCKED_BY', 'cancel-epic'],
     ['both', 'BLOCKS', 'release'], ['release', 'BLOCKED_BY', 'both'], ['release', 'BLOCKED_BY', 'external'],
     ['milestone', 'BLOCKS', 'release'], ['staging', 'BLOCKED_BY', 'release'],
     ['hidden-space', 'BLOCKS', 'release'], ['release', 'BLOCKS', 'hidden-status'], ['hidden-request', 'BLOCKS', 'both'],
@@ -188,6 +203,14 @@ test('uses configured categories and keeps legacy completion separate from a sol
   assert.equal(cards.find(row => row.id === 'called-off').status, 'Called off');
 });
 
+test('a cancellation display name closes linked and legacy work without marking it done', async () => {
+  const { epic, cards } = await (await read('cancel-epic')).json();
+  assert.equal(epic.group, 'cancelled');
+  assert.deepEqual(cards.map(row => row.group), ['cancelled', 'cancelled']);
+  assert.equal(epic.dependsOn[0].group, 'cancelled');
+  assert.equal(epic.blocks[0].group, 'cancelled');
+});
+
 test('shows the first visible Goal item and Bug Summary consistently in Markdown and editor HTML', async () => {
   const { epic, cards } = await (await read('goal')).json();
   assert.equal(epic.brief, 'Keep — going');
@@ -195,6 +218,31 @@ test('shows the first visible Goal item and Bug Summary consistently in Markdown
   for (const id of ['bug', 'bug-html', 'bug-task']) {
     assert.equal(cards.find(row => row.id === id).brief, 'Build — verify the form.');
   }
+});
+
+test('matches Collab template headings without dropping planned steps beside a checked deployment', async () => {
+  const { cards } = await (await read('checks')).json();
+  for (const id of ['headings', 'headings-html']) {
+    const row = cards.find(card => card.id === id);
+    assert.equal(row.brief, 'Ship it.');
+    assert.equal(row.wave, 4);
+    assert.deepEqual(row.releaseChecks, [
+      { text: 'Deploy', checked: true }, { text: 'Inspect logs', checked: null },
+      { text: 'Verify production', checked: null }, { text: 'Notify support', checked: null },
+    ]);
+  }
+});
+
+test('skips nested examples and closed details but records each visible checkbox and numbered step once', async () => {
+  const { epic, cards } = await (await read('examples')).json();
+  assert.equal(epic.wave, null);
+  assert.equal(epic.releaseChecks, null);
+  assert.equal(epic.brief, 'Real goal');
+  assert.deepEqual(cards[0].releaseChecks, [
+    { text: 'Deploy', checked: true }, { text: 'Smoke test', checked: false },
+    { text: 'Verify logs', checked: false }, { text: 'Notify support', checked: true },
+    { text: 'Confirm rollout', checked: null }, { text: 'Sign off', checked: false },
+  ]);
 });
 
 test('reads rendered release checkboxes without treating planned steps as proof', async () => {

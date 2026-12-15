@@ -93,7 +93,10 @@ test('keeps direct epic blockers above the filtered list without counting the ep
   assert.match(hold.querySelector('summary').textContent, /DEMO-1 needs EXT-1/);
   assert.ok(hold.querySelector('a[href="/space/issues/external-id"]'));
   assert.match(hold.querySelector('a[href="/space/issues/id-DEMO-3"]').textContent, /blocks DEMO-3/);
-  assert.doesNotMatch(hold.textContent, /DEMO-2|DEMO-5/);
+  assert.doesNotMatch(hold.querySelector('summary').textContent, /DEMO-2|DEMO-5/);
+  assert.match(hold.querySelector('a[href="/space/issues/id-DEMO-2"]').textContent, /DEMO-2 · done/);
+  assert.match(hold.querySelector('a[href="/space/issues/id-DEMO-5"]').textContent, /DEMO-5 · cancelled/);
+  assert.doesNotMatch(hold.textContent, /needs DEMO-[25]/);
   assert.match(document.body.textContent, /1 of 1 issues marked done/);
   assert.doesNotMatch(document.body.textContent, /pull requests merged/);
   assert.match(list().textContent, /0 of 1 shown/);
@@ -103,8 +106,22 @@ test('shows the epic hold without children and leaves cancelled prerequisites cl
   const parent = { ...epic, group: 'todo', status: 'Ready', dependsOn: [cards[3], current] };
   await mount(t, [], '', parent);
   assert.match(document.querySelector('summary').textContent, /DEMO-1 needs DEMO-3/);
-  assert.doesNotMatch(document.body.textContent, /DEMO-5|issues marked done/);
+  assert.doesNotMatch(document.querySelector('summary').textContent, /DEMO-5/);
+  assert.doesNotMatch(document.body.textContent, /issues marked done/);
   assert.match(document.body.textContent, /No direct children/);
+  assert.equal(list(), null);
+});
+
+test('links a completed milestone and closed downstream work without opening a hold or adding children', async t => {
+  const milestone = card('PLAN-7', 'Launch milestone', 'done', { id: 'milestone-id', type: 'MILESTONE' });
+  const parent = { ...epic, group: 'todo', status: 'Ready', dependsOn: [milestone], blocks: [done, cards[3]] };
+  await mount(t, [], '', parent);
+  const hold = document.querySelector('details');
+  assert.match(hold.querySelector('summary').textContent, /No open blockers recorded/);
+  assert.doesNotMatch(hold.textContent, /DEMO-1 needs|DEMO-1 blocks/);
+  assert.match(hold.querySelector('a[href="/space/issues/milestone-id"]').textContent, /PLAN-7 · done/);
+  assert.match(hold.querySelector('a[href="/space/issues/id-DEMO-2"]').textContent, /DEMO-2 · done/);
+  assert.match(hold.querySelector('a[href="/space/issues/id-DEMO-5"]').textContent, /DEMO-5 · cancelled/);
   assert.equal(list(), null);
 });
 
@@ -113,6 +130,8 @@ test('keeps closed epics and cancelled prerequisites out of the hold', async t =
   await mount(t, [{ ...current, dependsOn: [cards[3]] }], '', parent);
   assert.match(document.body.textContent, /No open blockers recorded/);
   assert.doesNotMatch(document.body.textContent, /DEMO-1 needs|DEMO-1 blocks|Waiting on DEMO-5/);
+  assert.ok(document.querySelector('details a[href="/space/issues/id-DEMO-3"]'));
+  assert.ok(document.querySelector('details a[href="/space/issues/id-DEMO-4"]'));
 });
 
 test('keeps the recorded check count and source when all results are unknown', async t => {
