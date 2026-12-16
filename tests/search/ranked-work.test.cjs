@@ -376,3 +376,24 @@ test('Related Note lookups waiting for a busy pool time out near their deadline,
   // With the expired ones settled, a fresh lookup is admitted and answered.
   assert.ok((await notes.relatedNoteCandidates(session, related.query, { deadline: Date.now() + 1000 })).length > 0);
 });
+
+test('A related Note whose expiry has passed stays hidden from a reader who did not write it, whatever the database session time zone', async t => {
+  // Prisma stores UTC in timestamp columns; a session west of UTC must not see an expired Note as current.
+  const client = new PrismaClient({ datasourceUrl: db.url + '&options=' + encodeURIComponent('-c TimeZone=America/Los_Angeles') });
+  t.after(() => client.$disconnect());
+  assert.deepEqual(await client.$queryRaw`SELECT current_setting('TimeZone') AS zone`, [{ zone: 'America/Los_Angeles' }]);
+  const { service, query } = withProvider(client, () => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  const hour = 60 * 60 * 1000;
+  await db.prisma.note.createMany({ data: [
+    { id: 'lapsed', title: 'Gangway lapsed', content: 'gangway', authorId: 'owner', workspaceId: 'w', projectId: 'p1', scope: 'PROJECT', expiresAt: new Date(Date.now() - 2 * hour) },
+    { id: 'current', title: 'Gangway current', content: 'gangway', authorId: 'owner', workspaceId: 'w', projectId: 'p1', scope: 'PROJECT', expiresAt: new Date(Date.now() + 2 * hour) },
+  ] });
+  t.after(() => db.prisma.note.deleteMany({ where: { id: { in: ['lapsed', 'current'] } } }));
+  const found = await notes.relatedNoteCandidates(session, 'gangway', { preferredProjectId: 'p1', limit: 5 });
+  assert.deepEqual(found.map(n => n.id), ['current']);
+  // The author still sees their own expired Note, as before.
+  const own = await notes.relatedNoteCandidates({ kind: 'session', userId: 'owner', workspaceId: 'w' }, 'gangway', { preferredProjectId: 'p1', limit: 5 });
+  assert.deepEqual(own.map(n => n.id).sort(), ['current', 'lapsed']);
+});

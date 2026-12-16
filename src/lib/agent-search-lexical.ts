@@ -41,7 +41,7 @@ function source(scope: SearchScope, kind: LexicalSource) {
     where: sql`${common}
       AND (d."projectId" IS NULL OR EXISTS (SELECT 1 FROM "Project" p WHERE p.id = d."projectId" AND p."workspaceId" = ${workspaceId}))
       AND NOT EXISTS (SELECT 1 FROM "ContextFolder" f WHERE f.id = d."folderId" AND f."deletedAt" IS NOT NULL)
-      AND (d."authorId" = ${userId} OR ((d."expiresAt" IS NULL OR d."expiresAt" >= CURRENT_TIMESTAMP)
+      AND (d."authorId" = ${userId} OR ((d."expiresAt" IS NULL OR d."expiresAt" >= ${new Date().toISOString()}::timestamp)
         AND (NOT d."isRestricted" OR EXISTS (SELECT 1 FROM "NoteShare" s WHERE s."noteId" = d.id AND s."userId" = ${userId}))))`,
     title: sql`d.title`, body: sql`regexp_replace(d.content, '<[^>]*>', ' ', 'g')`,
     prefixTitle: sql`left(d.title, 8192)`, prefixBody: sql`regexp_replace(left(d.content, 8192), '<[^>]*>', ' ', 'g')`,
