@@ -1,6 +1,6 @@
 import type { AppAuthContext } from '@/lib/apps/auth-middleware';
 import { prisma } from '@/lib/prisma';
-import { resolveSearchScope, searchCallerFromAppContext, type SearchCaller, type SearchScope } from './agent-search-scope';
+import { noteSearchBatch, resolveSearchScope, searchCallerFromAppContext, type SearchCaller, type SearchScope } from './agent-search-scope';
 import { stripHtmlToPlainText } from '@/lib/html-sanitizer';
 import { documentKey, fuseSearchResults, rankedMethods, responseBytes, SearchError, type RankedDocument, type SearchMethod, type SearchQuery, type SearchType } from './agent-search-query';
 import { searchLexical, rankedNoteLinksQuery, vectorScope, type RankedNoteLink } from './agent-search-lexical';
@@ -53,34 +53,30 @@ export async function searchNoteLinks(caller: SearchCaller, query: SearchQuery,
 ): Promise<Array<RankedNoteLink & { url: string }>> {
   const notes = { ...query, type: 'note' as const, mode: 'keyword' as const };
   const timeout = () => new SearchError('timeout', 'Related Note lookup timed out', 503);
-  function remaining() {
-    if (deadline === undefined) return undefined;
-    const ms = deadline - Date.now();
-    if (ms <= 0) throw timeout(); // PostgreSQL treats zero as unlimited.
-    return ms;
-  }
-  // One connection, with a fresh snapshot for the access recheck. Charge pool wait and scope
-  // resolution to the same deadline as ranking. Local settings disappear on commit or rollback.
-  const { rows, allowed } = await prisma.$transaction(async tx => {
-    async function limitStatement() {
-      const ms = remaining();
-      if (ms !== undefined) await tx.$queryRaw`SELECT set_config('statement_timeout', ${String(ms)}, true)`;
-    }
-    await tx.$executeRaw`SET LOCAL jit = off`;
-    const scope = await resolveSearchScope(tx, caller, notes, deadline === undefined ? undefined : limitStatement);
-    const statement = rankedNoteLinksQuery(notes, scope, preferredProjectId);
-    await limitStatement();
-    const rows = await tx.$queryRaw<RankedNoteLink[]>(statement);
-    const allowed = await scope.recheck(rows.map(({ id }) => ({ type: 'note', id })));
-    return { rows, allowed };
-  }, { isolationLevel: 'ReadCommitted', maxWait: remaining() }).catch((error: unknown) => {
+  const budget = deadline === undefined ? undefined : deadline - Date.now();
+  if (budget !== undefined && budget <= 0) throw timeout(); // PostgreSQL treats zero as unlimited.
+  const { scope, reads, confirm } = noteSearchBatch(prisma, caller, notes);
+  // A busy app takes tens of milliseconds to send each next statement, so the access reads and the ranking go to the
+  // database as one batch: one transaction on one connection, and the app is asked once (CLB-1716). The ranking checks
+  // access itself, at its own snapshot, so nothing is read again after it. Before each statement the database sets
+  // what is left of the deadline: by its own clock since the batch began, and by the app's deadline should the batch
+  // have waited for a connection. Local settings disappear on commit or rollback.
+  const limit = () => budget === undefined ? prisma.$queryRaw`SELECT set_config('jit', 'off', true)`
+    : prisma.$queryRaw`SELECT set_config('jit', 'off', true), set_config('statement_timeout', greatest(1, least(
+      ${budget}::int - (extract(epoch FROM clock_timestamp() - transaction_timestamp()) * 1000)::int,
+      ${deadline}::bigint - (extract(epoch FROM clock_timestamp()) * 1000)::bigint))::text, true)`;
+  const results = await prisma.$transaction([
+    ...reads.flatMap(read => [limit(), read]), limit(), prisma.$queryRaw<RankedNoteLink[]>(rankedNoteLinksQuery(notes, scope, preferredProjectId)),
+  ], { isolationLevel: 'ReadCommitted' }).catch((error: unknown) => {
     const db = error as { code?: string; meta?: { code?: string } };
     if (deadline !== undefined && (db.meta?.code === '57014' || Date.now() >= deadline)) throw timeout();
     throw error;
   });
-  remaining();
+  confirm(results.filter((_, i) => i % 2 === 1).slice(0, reads.length));
+  if (deadline !== undefined && Date.now() >= deadline) throw timeout();
+  const rows = results[results.length - 1] as RankedNoteLink[];
   const path = `/${encodeURIComponent(workspaceSlug || caller.workspaceId)}`;
-  return rows.filter(row => allowed.has(`note:${row.id}`)).map(row => ({
+  return rows.map(row => ({
     ...row, title: row.title.slice(0, 300), url: `${path}/notes/${encodeURIComponent(row.id)}`,
   }));
 }

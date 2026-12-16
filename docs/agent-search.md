@@ -84,7 +84,10 @@ service for a verified session or a token caller; the route's
 `searchProjectContent` is its token form. `relatedNoteCandidates` in
 `src/lib/agent-search-related.ts` returns keyword Note candidates
 `{id, projectId, title, url, score}` through the same service and access checks,
-for run context (CLB-1567).
+for run context (CLB-1567). It sends the workspace and seat reads and the ranking to
+the database as one batch in one transaction, so a busy app is asked once rather than
+between statements; the ranking statement applies the same access predicates at its
+own snapshot, and each statement gets what is left of the caller's deadline (CLB-1716).
 
 Encrypted Notes, credential/environment/API-key Note types and personal/shared
 scope Notes are excluded from this collection endpoint. Project-only Notes use

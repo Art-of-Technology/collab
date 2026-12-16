@@ -324,3 +324,22 @@ test('Related words match whole words that begin or end with a non-ASCII letter 
   const found = [await find('kaydı or windward'), await find('ölçüm or windward'), await find('bilge or windward')];
   assert.deepEqual(found, [['turkish-title'], ['turkish-body'], ['snake']]);
 });
+
+// CLB-1716: production's app runs at its one-core limit, so each turn of the app between two statements costs
+// 30 to 90 ms. A lookup that needs the app between its reads cannot finish in the budget there.
+test('A related Note lookup finishes within 250 ms while the app takes 30 ms to answer each turn', async () => {
+  const { service, query } = provider(() => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  const lookup = () => notes.relatedNoteCandidates(session, related.query, { preferredProjectId: 'p1', limit: 5, deadline: Date.now() + 250 });
+  assert.equal((await lookup()).length, 5);
+  // Every timer turn holds the app for 30 ms, so every answer from the database waits for one.
+  const busy = setInterval(() => { const until = Date.now() + 30; while (Date.now() < until); }, 0);
+  try {
+    const outcomes = [];
+    for (let i = 0; i < 5; i++) outcomes.push(await lookup().then(found => found.length, error => error.code));
+    assert.ok(outcomes.filter(found => found === 5).length >= 4, `outcomes: ${outcomes.join(', ')}`);
+  } finally {
+    clearInterval(busy);
+  }
+});

@@ -64,17 +64,26 @@ const dateRange = (filters: SearchScopeFilters) => ({
   ...(filters.after && { gte: new Date(filters.after) }), ...(filters.before && { lte: new Date(filters.before) }),
 });
 
-/** The caller's rights as they are now: active workspace access, and the project of a current seat. */
-async function currentAccess(db: DB, caller: SearchCaller, beforeRead?: () => Promise<void>) {
-  const readWorkspace = () => db.workspace.findFirst({ where: { id: caller.workspaceId, ...issueAccessWhere(caller.userId).workspace }, select: { id: true } });
-  const readSeat = () => db.agentSeat.findUnique({ where: { userId: caller.userId }, select: { workspaceId: true, projectId: true, retiredAt: true } });
-  // A timed Note lookup uses one connection. Refresh its statement timeout only after the previous read finishes.
-  const [workspace, seat] = beforeRead
-    ? [await beforeRead().then(readWorkspace), await beforeRead().then(readSeat)]
-    : await Promise.all([readWorkspace(), readSeat()]);
+/** The reads that say the caller's rights as they are now, unsent, so a batch can carry them (CLB-1716). */
+function accessReads(db: DB, caller: SearchCaller) {
+  return [
+    db.workspace.findFirst({ where: { id: caller.workspaceId, ...issueAccessWhere(caller.userId).workspace }, select: { id: true } }),
+    db.agentSeat.findUnique({ where: { userId: caller.userId }, select: { workspaceId: true, projectId: true, retiredAt: true } }),
+  ] as const;
+}
+type Seat = { workspaceId: string; projectId: string | null; retiredAt: Date | null };
+
+/** Active workspace access, and the project of a current seat, from what `accessReads` found. */
+function accessOf(caller: SearchCaller, workspace: { id: string } | null, seat: Seat | null) {
   if (!workspace || (seat && seat.workspaceId !== caller.workspaceId)) throw new SearchError('workspace_access_denied', 'Active workspace access required', 403);
   if (seat?.retiredAt) throw new SearchError('seat_retired', 'This seat is retired', 403);
   return { allowedProjects: seat?.projectId ? [seat.projectId] : null };
+}
+
+/** The caller's rights as they are now. */
+async function currentAccess(db: DB, caller: SearchCaller) {
+  const [workspace, seat] = await Promise.all(accessReads(db, caller));
+  return accessOf(caller, workspace, seat);
 }
 
 /** Replies in the workspace whose parent comment is on another issue. Prisma cannot compare columns across a relation. */
@@ -127,12 +136,8 @@ function activityWhereFor(caller: SearchCaller, filters: SearchScopeFilters, par
     OR: [...byProject].map(([projectId, ids]) => ({ itemId: { in: ids }, OR: [{ projectId }, { projectId: null }] })) };
 }
 
-/**
- * Resolve the caller's scope for one request. Refuses with 403 an unknown caller or type, a missing token scope, and
- * a caller without active workspace access or with a retired seat; a project outside the scope is 404.
- */
-export async function resolveSearchScope(db: DB, caller: SearchCaller, request: SearchScopeRequest,
-  beforeNoteRead?: () => Promise<void>): Promise<SearchScope> {
+/** The types and filters a request may search. Refuses an unknown caller or type and a missing token scope. */
+function requestOf(caller: SearchCaller, request: SearchScopeRequest) {
   if (caller?.kind !== 'token' && caller?.kind !== 'session') throw new SearchError('unknown_scope', 'Unknown search caller', 403);
   const requested = request.type === 'all' ? [...searchTypes] : [request.type];
   for (const type of requested) {
@@ -146,26 +151,59 @@ export async function resolveSearchScope(db: DB, caller: SearchCaller, request: 
   if (request.type === 'note' && issueFilter) throw new SearchError('invalid_filter', 'status and assigneeId apply to issues and their activity');
   // Status and assignee filter issues and their activity, so a search of all types leaves Notes out.
   const types = requested.filter(type => type !== 'note' || !issueFilter);
-  const access = await currentAccess(db, caller, beforeNoteRead);
-  const projectAllowed = (allowed: string[] | null) => !filters.projectId || !allowed || allowed.includes(filters.projectId);
-  if (filters.projectId && beforeNoteRead) await beforeNoteRead();
-  if (filters.projectId && (!projectAllowed(access.allowedProjects)
-    || !await db.project.findFirst({ where: { id: filters.projectId, workspaceId: caller.workspaceId }, select: { id: true } }))) {
+  return { types, filters };
+}
+
+const projectAllowed = (filters: SearchScopeFilters, allowed: string[] | null) => !filters.projectId || !allowed || allowed.includes(filters.projectId);
+const projectRead = (db: DB, caller: SearchCaller, projectId: string) =>
+  db.project.findFirst({ where: { id: projectId, workspaceId: caller.workspaceId }, select: { id: true } });
+function checkProject(filters: SearchScopeFilters, allowedProjects: string[] | null, project: { id: string } | null) {
+  if (filters.projectId && (!projectAllowed(filters, allowedProjects) || !project)) {
     throw new SearchError('project_not_found', 'Project not found or access denied', 404);
   }
+}
+
+/**
+ * Resolve the caller's scope for one request. Refuses with 403 an unknown caller or type, a missing token scope, and
+ * a caller without active workspace access or with a retired seat; a project outside the scope is 404.
+ */
+export async function resolveSearchScope(db: DB, caller: SearchCaller, request: SearchScopeRequest): Promise<SearchScope> {
+  const { types, filters } = requestOf(caller, request);
+  const access = await currentAccess(db, caller);
+  checkProject(filters, access.allowedProjects, filters.projectId && projectAllowed(filters, access.allowedProjects)
+    ? await projectRead(db, caller, filters.projectId) : null);
   const crossed = types.includes('activity') ? await crossedReplies(db, caller.workspaceId) : [];
+  return scopeOf(db, caller, types, filters, access.allowedProjects, crossed);
+}
+
+/**
+ * A Note search whose access reads travel in one batch with its ranking, so the app is asked once (CLB-1716). The
+ * scope needs no read to build: the ranking statement checks workspace access, the seat and its project, and Note
+ * access itself, at its own snapshot. `reads` are unsent; `confirm` takes their results in order and refuses as
+ * `resolveSearchScope` does.
+ */
+export function noteSearchBatch(db: typeof prisma, caller: SearchCaller, request: SearchScopeRequest & { type: 'note' }) {
+  const { types, filters } = requestOf(caller, request);
+  const reads = [...accessReads(db, caller), ...(filters.projectId ? [projectRead(db, caller, filters.projectId)] : [])];
+  function confirm([workspace, seat, project]: unknown[]) {
+    const access = accessOf(caller, workspace as { id: string } | null, seat as Seat | null);
+    checkProject(filters, access.allowedProjects, project as { id: string } | null ?? null);
+  }
+  return { scope: scopeOf(db, caller, types, filters, null, []), reads, confirm };
+}
+
+function scopeOf(db: DB, caller: SearchCaller, types: SearchType[], filters: SearchScopeFilters, allowedProjects: string[] | null, crossed: string[]): SearchScope {
   const scopes = Object.values(SCOPE_OF).filter((scope, i, list) => list.indexOf(scope) === i && (caller.kind === 'session' || hasScope(scope, [...caller.scopes])));
 
   async function recheck(sources: readonly SearchSource[]) {
-    const now = await currentAccess(db, caller, beforeNoteRead);
+    const now = await currentAccess(db, caller);
     const allowed = new Set<string>();
-    if (!projectAllowed(now.allowedProjects)) return allowed;
+    if (!projectAllowed(filters, now.allowedProjects)) return allowed;
     const where = predicates(caller, types, filters, now.allowedProjects);
     const idsOf = (...kinds: SearchSourceKind[]) => [...new Set(sources.filter(s => kinds.includes(s.type) && types.includes(PUBLIC_TYPE[s.type])).map(s => s.id))];
     const admit = (kinds: SearchSourceKind[], id: string) => {
       for (const source of sources) if (source.id === id && kinds.includes(source.type)) allowed.add(`${source.type}:${id}`);
     };
-    if (beforeNoteRead && idsOf('note').length) await beforeNoteRead();
     const [issues, notes, events, comments, runs] = await Promise.all([
       idsOf('issue').length && where.issue ? db.issue.findMany({ where: { AND: [where.issue, { id: { in: idsOf('issue') } }] }, select: { id: true } }) : [],
       idsOf('note').length && where.note ? db.note.findMany({ where: { AND: [where.note, { id: { in: idsOf('note') } }] }, select: { id: true } }) : [],
@@ -189,8 +227,8 @@ export async function resolveSearchScope(db: DB, caller: SearchCaller, request: 
   }
 
   return {
-    userId: caller.userId, workspaceId: caller.workspaceId, allowedProjects: access.allowedProjects, scopes, types, filters,
-    where: predicates(caller, types, filters, access.allowedProjects, crossed),
+    userId: caller.userId, workspaceId: caller.workspaceId, allowedProjects, scopes, types, filters,
+    where: predicates(caller, types, filters, allowedProjects, crossed),
     activityWhere: parents => types.includes('activity') ? activityWhereFor(caller, filters, parents) : NONE,
     recheck,
   };
