@@ -287,16 +287,16 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
     if (trial && !(await tx.$queryRaw<unknown[]>`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`).length) return 'invalid';
     if (!await tx.appToken.findUnique(current)) return 'invalid';
     if (expired()) return 'expired';
+    // A shorter trial replacement can expire at commit while the original is still usable.
+    if (trial && tokenExpiresAt && await tx.appToken.findFirst({
+      where: { ...older, OR: [{ tokenExpiresAt: null }, { tokenExpiresAt: { gt: tokenExpiresAt } }] },
+      select: { id: true },
+    })) {
+      await tx.appToken.updateMany({ where: { id, runnerId, userId, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
+      return 'shorter';
+    }
+    validating = false;
     if (replacing) {
-      // A shorter trial replacement can expire at commit while the original is still usable.
-      if (trial && tokenExpiresAt && await tx.appToken.findFirst({
-        where: { ...older, OR: [{ tokenExpiresAt: null }, { tokenExpiresAt: { gt: tokenExpiresAt } }] },
-        select: { id: true },
-      })) {
-        await tx.appToken.updateMany({ where: { id, runnerId, userId, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
-        return 'shorter';
-      }
-      validating = false;
       await tx.appToken.updateMany({
         where: older,
         data: { isRevoked: true, revokedAt: new Date() },
@@ -306,12 +306,11 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
     }
     return 'adopted';
   }).catch(async error => {
-    if (error === expiredDuringWrite) return 'expired';
+    if (error === expiredDuringWrite || expired()) return 'expired';
     if (validating || !workspaceId || !userId || !tokenExpiresAt) throw error;
     const ordinary = await prisma.agentRunner.findUnique({
       where: { id: runnerId, workspaceId, removedAt: null, trialSeatId: null,
-        OR: [{ kind: 'company', ownerId: null }, { kind: 'person', ownerId: { not: null } }],
-        workspace: { systemAppTokens: { some: older } } },
+        OR: [{ kind: 'company', ownerId: null }, { kind: 'person', ownerId: { not: null } }] },
       select: { ownerId: true },
     });
     if (!ordinary) throw error;
@@ -321,7 +320,7 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
   });
   if (result === 'invalid') return 'invalid';
   if (result === 'expired' || expired()) return 'expired';
-  if (result === 'shorter') return 'invalid';
+  if (result !== 'adopted' && result !== 'retry') return 'invalid';
   if (result === 'adopted') {
     if (adoptedTokens.size >= 1000) adoptedTokens.delete(adoptedTokens.keys().next().value!);
     adoptedTokens.add(id);

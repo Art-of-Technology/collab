@@ -526,14 +526,17 @@ export async function fetchSeats(credential: string, have: string[],
             const checkedAt = trialSeatId && live.length ? new Date() : undefined;
             if (checkedAt) {
               const usable = live.filter(row => row.tokenExpiresAt && row.tokenExpiresAt > checkedAt);
+              if (!usable.some(row => row.id === spare)) {
+                // Adoption retires older tokens. A newer reply can still be withheld by another retry.
+                spare = usable.findLast(row => row.id !== kept?.id)?.id;
+                kept = undefined;
+              }
               if (usable.length && usable[0].createdAt >= checkedAt) {
-                if (!usable.some(row => row.id === spare)) kept = undefined;
                 throw new HandoffError('shorter_renewal', 'The renewal must follow the previous token', 409);
               }
-              // Adoption retires older tokens. A newer reply can still be withheld by another retry.
-              spare ??= usable.findLast(row => row.id !== kept?.id)?.id;
+            } else {
+              spare ??= live[0]?.id;
             }
-            spare ??= live[0]?.id;
             const before = live.filter(token => token.id !== spare);
             if (before.length) await tx.appToken.updateMany({ where: { id: { in: before.map(token => token.id) }, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
             // A run may end while the seat, project or earlier tokens are locked. Roll back the renewal in that case.
