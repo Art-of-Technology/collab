@@ -284,3 +284,27 @@ test('Related keyword lookup finds tail matches in long Notes', async t => {
     assert.ok(times.filter(ms => ms < 250).length >= 3, `Related Note lookup in ms: ${times.join(', ')}`);
   }
 });
+
+test('Related words find a decision at the end of a million-character Note within the handoff budget', async t => {
+  const { service, query } = provider(() => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  const data = [
+    ['tail', 'Memo', 'ordinary paragraph. '.repeat(50000) + '<p>Ballast</p>'],
+    ['title', 'Keelhaul', 'Memo'],
+    ['unrelated', 'Memo', '<p class="ballast">ballasting</p>'],
+  ].map(([id, title, content]) => ({ id, title, content, authorId: 'owner', workspaceId: 'w', projectId: 'p1', scope: 'PROJECT' }));
+  await db.prisma.note.createMany({ data });
+  const text = 'keelhaul or ballast or seaward or windward or rigging or mizzen or leeward or anchors or rudder or sails or bridge or chart';
+  const times = [];
+  for (let i = 0; i < 5; i++) {
+    const start = performance.now();
+    const found = await notes.relatedNoteCandidates(session, text, { preferredProjectId: 'p1', limit: 5 });
+    times.push(Math.round(performance.now() - start));
+    assert.deepEqual(Array.from(found, n => n.id), ['title', 'tail']);
+  }
+  t.diagnostic(`Million-character Note lookup in ms: ${times.join(', ')}`);
+  if (process.env.WORKSPACE_BENCHMARK === '1') {
+    assert.ok(times.filter(ms => ms < 250).length >= 3, `Million-character Note lookup in ms: ${times.join(', ')}`);
+  }
+});
