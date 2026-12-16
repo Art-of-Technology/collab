@@ -462,73 +462,83 @@ export async function fetchSeats(credential: string, have: string[],
   const seats = await prisma.agentSeat.findMany({ where: mine, orderBy: { createdAt: 'asc' },
     select: { id: true, userId: true, ownerId: true, name: true, role: true, project: { select: { id: true, name: true, issuePrefix: true } } } });
   const notStored: string[] = [], runsNotStored: string[] = [];
-  // Keep the seat for a finished run's program report, but skip preparations for another delivery.
-  const requested = deliver ? seats : [];
-  const held = requested.length ? await prisma.appToken.findMany({ where: { runnerId: runner.id, userId: { in: requested.map(seat => seat.userId) }, isRevoked: false, tokenExpiresAt: { gt: now } },
-    orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, tokenExpiresAt: true, createdAt: true } }) : [];
-  const renewFrom = new Date(now.getTime() + RUNNER_RENEW_DAYS * 86_400_000);
-  let answer = [];
   let issuedTrialTokenId: string | null = null;
-  for (const { userId, ownerId: seatOwner, ...details } of requested) {
-    if (!seatOwner) continue;
-    // A company runner can hold seats owned by different people. A personal runner already names its owner.
-    const seat = company ? { ...details, ownerId: seatOwner } : details;
-    // The newest of the seat's tokens that the runner says it holds.
-    const kept = held.find(token => token.userId === userId && have.includes(token.id));
-    if (kept?.tokenExpiresAt && kept.tokenExpiresAt > renewFrom) {
-      answer.push({ ...seat, tokenId: kept.id, expiresAt: kept.tokenExpiresAt });
-      continue;
+  let missedLease = !deliver;
+  const prepareSeats = async () => {
+    const now = new Date();
+    const held = seats.length ? await prisma.appToken.findMany({ where: { runnerId: runner.id, userId: { in: seats.map(seat => seat.userId) }, isRevoked: false, tokenExpiresAt: { gt: now } },
+      orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, tokenExpiresAt: true, createdAt: true } }) : [];
+    const renewFrom = new Date(now.getTime() + RUNNER_RENEW_DAYS * 86_400_000);
+    const answer = [];
+    for (const { userId, ownerId: seatOwner, ...details } of seats) {
+      if (!seatOwner) continue;
+      // A company runner can hold seats owned by different people. A personal runner already names its owner.
+      const seat = company ? { ...details, ownerId: seatOwner } : details;
+      // The newest of the seat's tokens that the runner says it holds.
+      const kept = held.find(token => token.userId === userId && have.includes(token.id));
+      if (kept?.tokenExpiresAt && kept.tokenExpiresAt > renewFrom) {
+        answer.push({ ...seat, tokenId: kept.id, expiresAt: kept.tokenExpiresAt });
+        continue;
+      }
+      // A renewal that cannot be made leaves the runner the token it holds, which works until its own expiry.
+      const holding = kept ? { ...seat, tokenId: kept.id, expiresAt: kept.tokenExpiresAt } : { ...seat, tokenId: null, expiresAt: null };
+      try {
+        // Attribute an automated company mint to the seat account and runner, independent of the admitting Admin.
+        const minted = await createAgentToken({ workspaceId, actorId: ownerId ?? userId, name: seat.name, access: 'write', expiresInDays: RUNNER_TOKEN_DAYS, runnerId: runner.id,
+          seat: async (tx, account) => {
+            // Held to the end: removing the runner waits for this token and revokes it, and a runner removed first gets none.
+            if (!(await tx.$queryRaw<unknown[]>`SELECT 1 FROM "AgentRunner" WHERE "id" = ${runner.id} AND "removedAt" IS NULL FOR SHARE`).length) throw refused();
+            // The person again, on the row that switching a member off holds: someone switched off first gets no token.
+            await tx.$queryRaw`SELECT "id" FROM "WorkspaceMember" WHERE "userId" = ${seatOwner} AND "workspaceId" = ${workspaceId} FOR SHARE`;
+            if (!await tx.workspace.findFirst({ where: inWorkspace(workspaceId, seatOwner), select: { id: true } })) {
+              if (company) throw new HandoffError('owner_inactive', 'The seat owner left the workspace');
+              throw refused();
+            }
+            await tx.$queryRaw`SELECT "id" FROM "AgentSeat" WHERE "id" = ${seat.id} FOR SHARE`;
+            if (!await tx.agentSeat.count({ where: { id: seat.id, userId: account.id, workspaceId, ownerId: seatOwner, projectId: seat.project?.id ?? null, name: seat.name, role: seat.role, byRunner: true, retiredAt: null } })) throw new HandoffError('seat_changed', 'The seat changed while its token was made');
+            // The project's row, held like the seat's: archiving it revokes what a runner fetched, so a token made
+            // while it is being archived would be the one token left behind. The archive waits for this one and revokes it.
+            if (seat.project && !(await tx.$queryRaw<unknown[]>`SELECT 1 FROM "Project" WHERE "id" = ${seat.project.id} AND "isArchived" IS NOT TRUE FOR SHARE`).length) {
+              throw new HandoffError('seat_changed', "The seat's project was archived while its token was made");
+            }
+            // The token the runner says it holds keeps working beside the new one, so a renewal never takes away the
+            // token the seat is working with; when it holds none, the newest token so far keeps working, because its
+            // answer may still be on its way to the runner. Everything else ends.
+            const live = await tx.appToken.findMany({ where: { runnerId: runner.id, userId: account.id, isRevoked: false }, orderBy: { createdAt: 'desc' }, select: { id: true, tokenExpiresAt: true } });
+            let spare = kept?.id ?? live[0]?.id;
+            if (trialSeatId && kept && kept.id !== live[0]?.id) {
+              // The runner may have adopted the newer answer since the list was read.
+              // Lock the claimed token before deciding whether the newer one can be pruned.
+              const [current] = await tx.$queryRaw<{ id: string }[]>`
+                SELECT id FROM "AppToken" WHERE id = ${kept.id} AND "runnerId" = ${runner.id} AND "userId" = ${account.id}
+                  AND NOT "isRevoked" AND "tokenExpiresAt" > ${new Date()} FOR UPDATE`;
+              // Adoption retires older tokens. A newer reply can still be withheld by another retry.
+              if (!current) {
+                const at = new Date();
+                spare = live.findLast(row => row.id !== kept.id && row.tokenExpiresAt && row.tokenExpiresAt > at)?.id ?? live[0]?.id;
+              }
+            }
+            const before = live.filter(token => token.id !== spare);
+            if (before.length) await tx.appToken.updateMany({ where: { id: { in: before.map(token => token.id) }, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
+            // A run may end while the seat, project or earlier tokens are locked. Roll back the renewal in that case.
+            if (trialSeatId && (seat.id !== trialSeatId || !(await trialDelivery(tx, runner.id, trialSeatId)).deliver)) {
+              throw new HandoffError('runner_trial_used', 'This trial has finished', 409);
+            }
+          } });
+        // `problem` names why no token was made this time (its member is switched off, or the seat changed); the next ask tries again.
+        if (trialSeatId && !minted.error) issuedTrialTokenId = minted.id;
+        answer.push(minted.error ? { ...holding, problem: minted.error }
+          : { ...seat, tokenId: minted.id, expiresAt: minted.expiresAt, token: minted.token });
+      } catch (error) {
+        if (!(error instanceof HandoffError) || error.code === 'runner_refused') throw error;
+        if (error.code === 'runner_trial_used') missedLease = true;
+        if (error.code !== 'owner_inactive') answer.push({ ...holding, problem: error.code });
+      }
     }
-    // A renewal that cannot be made leaves the runner the token it holds, which works until its own expiry.
-    const holding = kept ? { ...seat, tokenId: kept.id, expiresAt: kept.tokenExpiresAt } : { ...seat, tokenId: null, expiresAt: null };
-    try {
-      // Attribute an automated company mint to the seat account and runner, independent of the admitting Admin.
-      const minted = await createAgentToken({ workspaceId, actorId: ownerId ?? userId, name: seat.name, access: 'write', expiresInDays: RUNNER_TOKEN_DAYS, runnerId: runner.id,
-        seat: async (tx, account) => {
-          // Held to the end: removing the runner waits for this token and revokes it, and a runner removed first gets none.
-          if (!(await tx.$queryRaw<unknown[]>`SELECT 1 FROM "AgentRunner" WHERE "id" = ${runner.id} AND "removedAt" IS NULL FOR SHARE`).length) throw refused();
-          // The person again, on the row that switching a member off holds: someone switched off first gets no token.
-          await tx.$queryRaw`SELECT "id" FROM "WorkspaceMember" WHERE "userId" = ${seatOwner} AND "workspaceId" = ${workspaceId} FOR SHARE`;
-          if (!await tx.workspace.findFirst({ where: inWorkspace(workspaceId, seatOwner), select: { id: true } })) {
-            if (company) throw new HandoffError('owner_inactive', 'The seat owner left the workspace');
-            throw refused();
-          }
-          await tx.$queryRaw`SELECT "id" FROM "AgentSeat" WHERE "id" = ${seat.id} FOR SHARE`;
-          if (!await tx.agentSeat.count({ where: { id: seat.id, userId: account.id, workspaceId, ownerId: seatOwner, projectId: seat.project?.id ?? null, name: seat.name, role: seat.role, byRunner: true, retiredAt: null } })) throw new HandoffError('seat_changed', 'The seat changed while its token was made');
-          // The project's row, held like the seat's: archiving it revokes what a runner fetched, so a token made
-          // while it is being archived would be the one token left behind. The archive waits for this one and revokes it.
-          if (seat.project && !(await tx.$queryRaw<unknown[]>`SELECT 1 FROM "Project" WHERE "id" = ${seat.project.id} AND "isArchived" IS NOT TRUE FOR SHARE`).length) {
-            throw new HandoffError('seat_changed', "The seat's project was archived while its token was made");
-          }
-          // The token the runner says it holds keeps working beside the new one, so a renewal never takes away the
-          // token the seat is working with; when it holds none, the newest token so far keeps working, because its
-          // answer may still be on its way to the runner. Everything else ends.
-          const live = await tx.appToken.findMany({ where: { runnerId: runner.id, userId: account.id, isRevoked: false }, orderBy: { createdAt: 'desc' }, select: { id: true } });
-          let spare = kept?.id ?? live[0]?.id;
-          if (trialSeatId && kept && kept.id !== live[0]?.id) {
-            // The runner may have adopted the newer answer since the list was read.
-            // Lock the claimed token before deciding whether the newer one can be pruned.
-            const [current] = await tx.$queryRaw<{ id: string }[]>`
-              SELECT id FROM "AppToken" WHERE id = ${kept.id} AND "runnerId" = ${runner.id} AND "userId" = ${account.id}
-                AND NOT "isRevoked" AND "tokenExpiresAt" > ${new Date()} FOR UPDATE`;
-            if (!current) spare = live[0]?.id;
-          }
-          const before = live.filter(token => token.id !== spare);
-          if (before.length) await tx.appToken.updateMany({ where: { id: { in: before.map(token => token.id) }, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
-          // A run may end while the seat, project or earlier tokens are locked. Roll back the renewal in that case.
-          if (trialSeatId && (seat.id !== trialSeatId || !(await trialDelivery(tx, runner.id, trialSeatId)).deliver)) {
-            throw new HandoffError('runner_trial_used', 'This trial has finished', 409);
-          }
-        } });
-      // `problem` names why no token was made this time (its member is switched off, or the seat changed); the next ask tries again.
-      if (trialSeatId && !minted.error) issuedTrialTokenId = minted.id;
-      answer.push(minted.error ? { ...holding, problem: minted.error }
-        : { ...seat, tokenId: minted.id, expiresAt: minted.expiresAt, token: minted.token });
-    } catch (error) {
-      if (!(error instanceof HandoffError) || error.code === 'runner_refused') throw error;
-      if (error.code !== 'owner_inactive') answer.push({ ...holding, problem: error.code });
-    }
-  }
+    return answer;
+  };
+  // A finished trial can report its program without preparing another seat.
+  let answer = deliver ? await prepareSeats() : [];
   const revokeTrialToken = async (id: string) => prisma.appToken.updateMany({
     where: { id, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() },
   });
@@ -585,6 +595,11 @@ export async function fetchSeats(credential: string, have: string[],
       answer = answer.filter(row => eligible.has(row.id));
     }
     trial = trialSeatId ? await trialDelivery(prisma, runner.id, trialSeatId, seats[0]) : null;
+    // A renewal can commit after the earlier lease checks. Recover the seat without replaying the report.
+    if (trialSeatId && trial?.deliver && missedLease) {
+      answer = await prepareSeats();
+      trial = await trialDelivery(prisma, runner.id, trialSeatId, seats[0]);
+    }
   } catch (error) {
     if (issuedTrialTokenId) await revokeTrialToken(issuedTrialTokenId).catch(() => undefined);
     throw error;

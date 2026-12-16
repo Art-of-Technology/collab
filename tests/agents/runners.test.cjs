@@ -74,7 +74,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
   };
   const admit = (as, sent, workspaceId = 'w', headers) => { signedIn = as; return post(admitRoute.POST, null, sent, { workspaceId }, headers); };
   /** Until another session waits for a lock on this table. */
-  const waitsFor = async (table = '') => {
+  const waitsFor = async table => {
     for (let attempt = 0; attempt < 100; attempt++) {
       if ((await prisma.$queryRaw`SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE ${`%${table}%`} AND pid <> pg_backend_pid()`).length) return true;
       await new Promise(resolve => setTimeout(resolve, 20));
@@ -847,7 +847,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
             written = await update.call(prisma.agentRun, input);
             now = deadline + 1000;
           };
-          await check({ credential, tokenId, run, timed: loadRunners(Clock), beginRead, extend });
+          await check({ credential, tokenId, run, timed: loadRunners(Clock), beginRead, extend, offset });
           return written;
         };
         try { await renew(run.id); } finally { prisma.agentRun.updateMany = update; }
@@ -855,6 +855,20 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
       });
     }
   };
+
+  for (const keep of [true, false]) {
+    await testLeaseRenewal(`an extension after both early reads still delivers a ${keep ? 'held' : 'new'} seat`, async ({ credential, tokenId, timed, beginRead, extend }) => {
+      beginRead();
+      let checks = 0;
+      const result = await afterRead(prisma, '$queryRaw', () => {
+        if (++checks === 2) return extend();
+      }, () => timed.fetchSeats(credential, keep ? [tokenId] : []));
+      assert.deepEqual(Array.from(result.seats, s => [s.id, s.ownerId]), [[ada.id, lvMember]]);
+      assert.equal(result.seats[0].problem, undefined);
+      if (keep) assert.equal(result.seats[0].tokenId, tokenId);
+      else assert.equal(await me(result.seats[0].token), 200);
+    });
+  }
 
   for (const tokenState of ['held', 'expiring', 'expired', 'missing']) {
     await testLeaseRenewal(`a lease extension during the first lookup preserves trial delivery (${tokenState} token)`, async ({ credential, tokenId, run, timed, beginRead, extend }) => {
@@ -877,12 +891,13 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     });
   }
 
-  for (const phase of ['renewal', 'replacement', 'held reply', 'new reply']) {
-    await testLeaseRenewal(`a live extension during the ${phase} read survives the original deadline`, async ({ credential, tokenId, run, timed, beginRead, extend }) => {
-      if (phase === 'renewal') {
+  for (const phase of ['renewal', 'replacement', 'held reply', 'new reply', 'last renewal', 'last replacement']) {
+    await testLeaseRenewal(`a live extension during the ${phase} read survives the original deadline`, async ({ credential, tokenId, run, timed, beginRead, extend, offset }) => {
+      const renewing = phase.endsWith('renewal');
+      if (renewing) {
         await prisma.appToken.update({ where: { id: tokenId }, data: { tokenExpiresAt: new Date(run.leaseUntil.getTime() + 86_400_000) } });
       }
-      const refresh = () => timed.fetchSeats(credential, phase === 'renewal' || phase === 'held reply' ? [tokenId] : []);
+      const refresh = () => timed.fetchSeats(credential, renewing || phase === 'held reply' ? [tokenId] : []);
       let result;
       if (phase.endsWith('reply')) {
         const [model, method] = phase === 'held reply' ? [prisma.appToken, 'findMany'] : [prisma, '$transaction'];
@@ -892,12 +907,13 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
       } else {
         // The database has read the lease, but the transaction has yet to receive the result.
         const transact = prisma.$transaction;
+        let remaining = phase.startsWith('last') && offset > 0 ? 2 : 1;
         prisma.$transaction = (operation, ...options) => transact.call(prisma, async tx => {
           beginRead();
           const read = tx.$queryRaw;
           tx.$queryRaw = async (...args) => {
             const rows = await read.apply(tx, args);
-            if (rows[0]?.leaseUntil?.getTime() === run.leaseUntil.getTime()) await extend();
+            if (rows[0]?.leaseUntil?.getTime() === run.leaseUntil.getTime() && --remaining === 0) await extend();
             return rows;
           };
           try { return await operation(tx); } finally { tx.$queryRaw = read; }
@@ -993,7 +1009,26 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     assert.equal((await authenticate()).error?.code, 'token_expired');
   });
 
-  for (const [phase, delay] of [['account lock', 0], ['account lock', 1], ['retirement', 0], ['retirement', 1]]) {
+  await t.test('a trial declines a shorter renewal without changing the original deadline', async t => {
+    const { start, refresh, token, tokenId } = await trialAtCheckout(t);
+    await start();
+    const original = new Date(Date.now() + 86_400_000);
+    await prisma.appToken.update({ where: { id: tokenId }, data: { tokenExpiresAt: original } });
+    const [code, reply] = await refresh();
+    assert.equal(code, 200);
+    const [short] = reply.seats;
+    await prisma.appToken.update({ where: { id: short.tokenId }, data: { tokenExpiresAt: new Date(Date.now() + 60_000) } });
+    assert.equal(await me(short.token), 401);
+    assert.equal(await me(token), 200);
+    const held = await prisma.appToken.findUniqueOrThrow({ where: { id: tokenId } });
+    assert.equal(held.tokenExpiresAt.getTime(), original.getTime());
+    const [nextCode, next] = await refresh();
+    assert.equal(nextCode, 200);
+    assert.equal(await me(next.seats[0].token), 200);
+    assert.equal(await me(token), 401);
+  });
+
+  for (const phase of ['account lock', 'retirement', 'commit']) for (const delay of [0, 1]) {
     await t.test(`a replacement reaching expiry during ${phase} keeps the held connection (deadline + ${delay} ms)`, async t => {
       const { tokenId, token, start, refresh } = await trialAtCheckout(t);
       await start();
@@ -1005,14 +1040,16 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
       const deadline = Date.now() + 60_000;
       await prisma.appToken.update({ where: { id: replacement.tokenId }, data: { tokenExpiresAt: new Date(deadline) } });
 
-      // Advance only the middleware clock, after the database operation but before the transaction commits.
+      // Advance only the middleware clock at the selected transaction boundary.
       let now = deadline - 1;
       const timed = timedMiddleware(() => now);
       const transact = prisma.$transaction;
       const advance = () => { now = deadline + delay; };
-      prisma.$transaction = (operation, ...options) => transact.call(prisma, tx => phase === 'account lock'
-        ? afterRead(tx, '$queryRaw', advance, () => operation(tx))
-        : afterRead(tx.appToken, 'updateMany', advance, () => operation(tx)), ...options);
+      prisma.$transaction = (operation, ...options) => phase === 'commit'
+        ? transact.call(prisma, operation, ...options).then(value => { advance(); return value; })
+        : transact.call(prisma, tx => phase === 'account lock'
+          ? afterRead(tx, '$queryRaw', advance, () => operation(tx))
+          : afterRead(tx.appToken, 'updateMany', advance, () => operation(tx)), ...options);
       let result;
       try {
         result = await timed.authenticateAppRequest(new Request('https://collab.test/api', {
@@ -1042,7 +1079,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
         const minted = await tokens.createAgentToken({ ...input, seat: async (...args) => {
           await input.seat(...args);
           firstUse = me(replacement.token);
-          assert.ok(await waitsFor(), 'first use must overlap the uncommitted retry');
+          assert.ok(await waitsFor('User'), 'first use must overlap the uncommitted retry');
         } });
         if (failure === 'report') prisma.$transaction = async () => { throw interrupted; };
         else await prisma.agentRun.update({ where: { id: run.id }, data: { state: 'finished', endedAt: new Date() } });
@@ -1056,6 +1093,49 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
       assert.equal(await firstUse, 401);
       assert.equal(await me(token), 200);
       assert.deepEqual(await prisma.appToken.findMany({ where: { runnerId, isRevoked: false }, select: { id: true } }), [{ id: tokenId }]);
+    });
+
+    for (const when of ['before', 'after']) await t.test(`two retries keep the replacement issued ${when} their reads despite a late ${failure}`, { timeout: 15_000 }, async t => {
+      const { credential, runnerId, tokenId, start, refresh } = await trialAtCheckout(t);
+      const { run } = await start();
+      await prisma.appToken.update({ where: { id: tokenId }, data: { tokenExpiresAt: new Date(Date.now() + 86_400_000) } });
+      const renew = async () => {
+        const [code, first] = await refresh();
+        assert.equal(code, 200);
+        return first.seats[0];
+      };
+      let replacement = when === 'before' ? await renew() : null;
+      const adopt = async () => {
+        replacement ??= await renew();
+        return me(replacement.token);
+      };
+      const interrupted = new Error('state report interrupted');
+      const transact = prisma.$transaction;
+      let prepared = 0, issued = 0;
+      const ready = Promise.withResolvers(), done = Promise.withResolvers();
+      const retry = loadRunners(Date, { createAgentToken: async input => {
+        // Both refreshes have read the original before the first reply is adopted.
+        if (++prepared === 2) ready.resolve(adopt());
+        assert.equal(await ready.promise, 200);
+        const minted = await tokens.createAgentToken(input);
+        if (++issued === 2) {
+          if (failure === 'report') prisma.$transaction = async () => { throw interrupted; };
+          else await prisma.agentRun.update({ where: { id: run.id }, data: { state: 'finished', endedAt: new Date() } });
+          done.resolve();
+        }
+        await done.promise;
+        return minted;
+      } });
+      const request = () => retry.fetchSeats(credential, [tokenId], { state: 'working' });
+      let responses;
+      try { responses = await Promise.allSettled([request(), request()]); }
+      finally { prisma.$transaction = transact; }
+      for (const response of responses) {
+        if (failure === 'report') assert.equal(response.reason, interrupted);
+        else assert.equal(response.value.seats.length, 0);
+      }
+      assert.equal(await me(replacement.token), 200);
+      assert.deepEqual(await prisma.appToken.findMany({ where: { runnerId, isRevoked: false }, select: { id: true } }), [{ id: replacement.tokenId }]);
     });
 
     await t.test(`a replacement adopted during renewal survives a late ${failure}`, async t => {

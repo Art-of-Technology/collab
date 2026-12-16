@@ -287,6 +287,14 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userI
     if (!current) return 'invalid';
     if (expired()) return 'expired';
     if (replacing) {
+      // A shorter trial replacement can expire at commit while the original is still usable.
+      if (tokenExpiresAt && await tx.appToken.findFirst({
+        where: { ...older, OR: [{ tokenExpiresAt: null }, { tokenExpiresAt: { gt: tokenExpiresAt } }] },
+        select: { id: true },
+      }) && await tx.agentRunner.findFirst({ where: { id: runnerId, trialSeatId: { not: null } }, select: { id: true } })) {
+        await tx.appToken.updateMany({ where: { id, runnerId, userId, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
+        return 'shorter';
+      }
       try {
         await tx.appToken.updateMany({
           where: older,
@@ -306,6 +314,7 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userI
   });
   if (result === 'invalid') return 'invalid';
   if (result === 'expired' || expired()) return 'expired';
+  if (result === 'shorter') return 'invalid';
   if (result === 'adopted') {
     if (adoptedTokens.size >= 1000) adoptedTokens.delete(adoptedTokens.keys().next().value!);
     adoptedTokens.add(id);
