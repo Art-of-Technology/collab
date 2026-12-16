@@ -352,15 +352,15 @@ export async function listRunners(workspaceId: string, viewerId: string) {
       ownerName: person?.name ?? null, seats: seatCounts.get(ownerId) ?? 0 })) };
 }
 
-/** How a seat account stands with its runner: `held` with a usable token, `renewing` when a renewal was not picked up yet, `expired` when its last token ran out. */
+/**
+ * For one seat on one runner, one usable token means `held`, two mean `renewing` and none means `expired`.
+ * A runner can still show `renewing` after first use if retiring the old token needs a retry.
+ */
 export type SeatTokenState = { runner: string | null; fetchedAt: Date | null; expiresAt: Date | null; state: 'held' | 'renewing' | 'expired' };
 
 /**
- * Which of these seat accounts a runner fetched a token for, with the runner, when it fetched the token and when it
- * runs out. A runner with two usable tokens for one seat is being renewed and the runner has not used the new one yet: using it is
- * what ends the one before (src/lib/apps/auth-middleware.ts). A seat whose tokens all ran out is `expired`, which is
- * what a runner that stayed away through the renewal window leaves behind. An account with no fetched token at all is
- * absent from the map.
+ * Report the runner with the newest usable token for each seat account. Its renewal may still be in transit.
+ * Omit accounts with no unrevoked runner tokens.
  */
 export async function fetchedBy(db: DB, userIds: string[]): Promise<Map<string, SeatTokenState>> {
   const now = new Date();
@@ -369,7 +369,6 @@ export async function fetchedBy(db: DB, userIds: string[]): Promise<Map<string, 
   const runners = tokens.length ? await db.agentRunner.findMany({ where: { id: { in: tokens.map(token => token.runnerId!) } }, select: { id: true, name: true } }) : [];
   const states = new Map<string, SeatTokenState>();
   for (const userId of new Set(tokens.map(token => token.userId!))) {
-    // Newest first, so the first usable one is the token the seat works with.
     const mine = tokens.filter(token => token.userId === userId);
     const usable = mine.filter(token => token.tokenExpiresAt && token.tokenExpiresAt > now);
     const current = usable[0] ?? mine[0];
@@ -569,7 +568,7 @@ export async function fetchSeats(credential: string, have: string[],
             }
             return result?.checkedAt;
           } });
-        // `problem` names why no token was made this time (its member is switched off, or the seat changed); the next ask tries again.
+        // Expiry is set before the account lock, so a delayed renewal can have an earlier deadline.
         if (trialSeatId && !minted.error && minted.id) {
           issuedTrialTokenId = minted.id;
           const { original } = minted.seat;

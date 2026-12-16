@@ -149,7 +149,7 @@ export async function createAgentToken<S = undefined>(input: {
   const expiresAt = new Date(Date.now() + input.expiresInDays * 86_400_000);
   const wanted = input.name.trim();
   // Someone else's seat needs the rank rule (CLB-1185): the person of the account's live seat, and of a seat made here,
-  // are decided on before the transaction. A runner fetches only its own person's seats, which its `seat` checks.
+  // are decided on before the transaction. For a runner, the `seat` callback checks the seat owner and any trial binding under lock.
   const named = input.runnerId ? undefined : (await serviceAccounts(prisma, app.id, input.workspaceId)).find(user => user.name?.trim().toLowerCase() === wanted.toLowerCase());
   const heldOwner = await liveSeatOwner(prisma, named?.id);
   const owners = await seatOwnerAccess(input.actorId, input.workspaceId, heldOwner, input.seatOwnerId);
@@ -194,7 +194,7 @@ export async function createAgentToken<S = undefined>(input: {
     if (input.mint === false) return { id: null, name: account.name ?? wanted, seat };
     const row = await tx.appToken.create({
       data: { appId: app.id, workspaceId: input.workspaceId, userId: account.id, installationId: null, accessToken, tokenHash: createHash('sha256').update(token).digest('hex'), tokenExpiresAt: expiresAt, scopes,
-        // Stamped here, after the name's lock, so an account's tokens sort in the order they were made.
+        // Reuse the time checked under lock for trial renewals so a clock change before insertion cannot reorder them.
         runnerId: input.runnerId ?? null, createdAt: input.checkRenewal?.(seat) ?? new Date() },
       select: { id: true },
     });

@@ -263,9 +263,9 @@ const tokenHash = (token: string) => createHash('sha256').update(token).digest('
 const adoptedTokens = new Set<string>();
 
 /**
- * A renewal can revoke a replacement between token lookup and first use. Recheck the replacement under
- * the same seat account lock as `createAgentToken` before revoking older tokens for this runner and seat.
- * Cache successful adoptions per process so a later request can retry a failed revocation.
+ * A renewal can revoke a replacement between lookup and first use. Recheck it under the same locks
+ * used for pruning. Trials lock the seat account. Other runners lock the affected token rows.
+ * Cache only successful adoptions so a later request can retry a failed revocation.
  */
 async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; workspaceId: string | null; userId: string | null; tokenExpiresAt: Date | null; createdAt: Date }) {
   const { id, runnerId, workspaceId, userId, accessToken, tokenExpiresAt } = token;
