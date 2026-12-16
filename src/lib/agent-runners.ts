@@ -183,14 +183,16 @@ export async function admitRunner(input: { workspaceId: string; actorId: string;
     const workspace = await tx.workspace.findFirst({ where: inWorkspace(workspaceId, actorId), select: { id: true } });
     if (!workspace) throw new HandoffError('not_found', 'Workspace not found', 404);
     if (ownerId === null) {
+      const requireManager = async () => {
+        if (!may(await getWorkspaceAuthority(actorId, workspaceId, tx), 'companyRunners.manage')) {
+          throw new HandoffError('admin_only', 'Only workspace Admins and Owners connect company runners', 403);
+        }
+      };
+      await requireManager();
       if (trialSeatId) {
-        await tx.$queryRaw`SELECT id FROM "Workspace" WHERE id = ${workspaceId} FOR SHARE`;
-        await tx.$queryRaw`SELECT id FROM "WorkspaceMember" WHERE "workspaceId" = ${workspaceId} AND "userId" = ${actorId} FOR SHARE`;
+        await requireTrialSeat(tx, workspaceId, trialSeatId, actorId);
+        await requireManager();
       }
-      if (!may(await getWorkspaceAuthority(actorId, workspaceId, tx), 'companyRunners.manage')) {
-        throw new HandoffError('admin_only', 'Only workspace Admins and Owners connect company runners', 403);
-      }
-      if (trialSeatId) await requireTrialSeat(tx, workspaceId, trialSeatId);
     } else if (access !== 'self') {
       if (access === 'denied') throw new HandoffError('owner_only', "Only a workspace Owner connects a runner for someone below their own level", 403);
       // A person: an agent's service account has no email and no logins a runner could run under.
@@ -294,12 +296,14 @@ function eligibleSeats(workspaceId: string, ownerId: string | null, trialSeatId?
 }
 
 // Bind only after locking the rows whose eligibility could change during admission.
-async function requireTrialSeat(tx: Prisma.TransactionClient, workspaceId: string, id: string) {
+async function requireTrialSeat(tx: Prisma.TransactionClient, workspaceId: string, id: string, actorId: string) {
   const [seat] = await tx.$queryRaw<{ ownerId: string | null; projectId: string | null }[]>`
     SELECT "ownerId", "projectId" FROM "AgentSeat" WHERE id = ${id} AND "workspaceId" = ${workspaceId} FOR SHARE`;
   if (seat?.ownerId) {
-    await tx.$queryRaw`SELECT id FROM "WorkspaceMember" WHERE "workspaceId" = ${workspaceId} AND "userId" = ${seat.ownerId} FOR SHARE`;
     if (seat.projectId) await tx.$queryRaw`SELECT id FROM "Project" WHERE id = ${seat.projectId} FOR SHARE`;
+    await tx.$queryRaw`SELECT id FROM "Workspace" WHERE id = ${workspaceId} FOR SHARE`;
+    await tx.$queryRaw`SELECT id FROM "WorkspaceMember" WHERE "workspaceId" = ${workspaceId}
+      AND "userId" IN (${actorId}, ${seat.ownerId}) ORDER BY "userId" FOR SHARE`;
     if (await tx.agentSeat.count({ where: eligibleSeats(workspaceId, null, id) })) return;
   }
   throw new HandoffError('trial_seat_unavailable', 'Choose an available seat in this workspace', 422);
@@ -480,7 +484,7 @@ export async function fetchSeats(credential: string, have: string[],
       // A company runner can hold seats owned by different people. A personal runner already names its owner.
       const seat = company ? { ...details, ownerId: seatOwner } : details;
       // The newest of the seat's tokens that the runner says it holds.
-      const kept = held.find(token => token.userId === userId && have.includes(token.id)
+      let kept = held.find(token => token.userId === userId && have.includes(token.id)
         && (!trialDeadline || (token.tokenExpiresAt && token.tokenExpiresAt >= trialDeadline)));
       const holding = (token?: { id: string; tokenExpiresAt: Date | null }) => ({
         ...seat, tokenId: token?.id ?? null, expiresAt: token?.tokenExpiresAt ?? null,
@@ -509,9 +513,10 @@ export async function fetchSeats(credential: string, have: string[],
             if (seat.project && !(await tx.$queryRaw<unknown[]>`SELECT 1 FROM "Project" WHERE "id" = ${seat.project.id} AND "isArchived" IS NOT TRUE FOR SHARE`).length) {
               throw new HandoffError('seat_changed', "The seat's project was archived while its token was made");
             }
-            const live = await tx.appToken.findMany({ where: { runnerId: runner.id, userId: account.id, isRevoked: false }, orderBy: { createdAt: 'desc' }, select: { id: true, tokenExpiresAt: true } });
+            const live = await tx.appToken.findMany({ where: { runnerId: runner.id, userId: account.id, isRevoked: false },
+              orderBy: { createdAt: 'desc' }, select: { id: true, createdAt: true, tokenExpiresAt: true } });
             let spare = kept?.id;
-            if (trialSeatId && kept && live.some(row => row.id !== kept.id)) {
+            if (trialSeatId && kept && live.some(row => row.id !== spare)) {
               // The runner may have adopted the newer answer since the list was read.
               // Lock the claimed token before deciding whether the newer one can be pruned.
               const [current] = await tx.$queryRaw<{ id: string }[]>`
@@ -519,10 +524,15 @@ export async function fetchSeats(credential: string, have: string[],
                   AND NOT "isRevoked" AND "tokenExpiresAt" > ${new Date()} FOR UPDATE`;
               spare = current?.id;
             }
-            // Adoption retires older tokens. A newer reply can still be withheld by another retry.
-            if (trialSeatId && !spare) {
+            if (trialSeatId) {
               const at = new Date();
-              spare = live.findLast(row => row.id !== kept?.id && row.tokenExpiresAt && row.tokenExpiresAt > at)?.id;
+              const usable = live.filter(row => row.tokenExpiresAt && row.tokenExpiresAt > at);
+              if (usable.length && usable[0].createdAt >= at) {
+                if (!usable.some(row => row.id === spare)) kept = undefined;
+                throw new HandoffError('shorter_renewal', 'The renewal must follow the previous token', 409);
+              }
+              // Adoption retires older tokens. A newer reply can still be withheld by another retry.
+              spare ??= usable.findLast(row => row.id !== kept?.id)?.id;
             }
             spare ??= live[0]?.id;
             const before = live.filter(token => token.id !== spare);
@@ -569,7 +579,7 @@ export async function fetchSeats(credential: string, have: string[],
         await tx.$queryRaw`SELECT "id" FROM "WorkspaceMember" WHERE "userId" = ${ownerId} AND "workspaceId" = ${workspaceId} FOR SHARE`;
         if (!await tx.workspace.findFirst({ where: inWorkspace(workspaceId, ownerId), select: { id: true } })) throw refused();
       }
-      const ids = seats.map(seat => seat.id);
+      const ids = trialSeatId ? [trialSeatId] : seats.map(seat => seat.id);
       await lockSeats(tx, ids);
       if (trialSeatId && (await retiredTrials(tx, [runner.id])).has(runner.id)) throw refused();
       const at = new Date();

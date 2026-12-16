@@ -279,7 +279,8 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userI
     // the seat account available until checkout takes its own locks in order.
     const older = { runnerId, userId, isRevoked: false, createdAt: { lt: token.createdAt } };
     const replacing = await tx.appToken.findFirst({ where: older, select: { id: true } });
-    if (replacing && !(await tx.$queryRaw<unknown[]>`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`).length) return 'invalid';
+    const trial = replacing && await tx.agentRunner.findFirst({ where: { id: runnerId, trialSeatId: { not: null } }, select: { id: true } });
+    if (trial && !(await tx.$queryRaw<unknown[]>`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`).length) return 'invalid';
     const current = await tx.appToken.findUnique({
       where: { id, runnerId, userId, accessToken, tokenExpiresAt, createdAt: token.createdAt, isRevoked: false },
       select: { id: true },
@@ -287,7 +288,6 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userI
     if (!current) return 'invalid';
     if (expired()) return 'expired';
     if (replacing) {
-      const trial = await tx.agentRunner.findFirst({ where: { id: runnerId, trialSeatId: { not: null } }, select: { id: true } });
       // A shorter trial replacement can expire at commit while the original is still usable.
       if (trial && tokenExpiresAt && await tx.appToken.findFirst({
         where: { ...older, OR: [{ tokenExpiresAt: null }, { tokenExpiresAt: { gt: tokenExpiresAt } }] },

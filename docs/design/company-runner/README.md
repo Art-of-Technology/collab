@@ -111,6 +111,8 @@ When a poll carries no state, room figures or ended runs, it updates the runner 
 
    For a one-seat trial, Collab skips held replacements that expire before the working token. If an overlapping renewal creates a shorter token, Collab revokes it before replying with `problem: "shorter_renewal"`. The reply names the working token only if the runner listed it in `have`. Otherwise `tokenId` and `expiresAt` are null. The original keeps its deadline. A replacement with the same or a later deadline retires the original on first use. If retirement fails, Collab returns a server error. Keep the original and retry.
 
+   If the server clock has not advanced past the latest live token's creation time, Collab returns `shorter_renewal` without issuing or revoking a token. The runner can retry on its next poll.
+
    If a retry can no longer find a usable token named in `have`, it preserves the oldest usable token for that runner and seat. A newer reply may still be in transit. This keeps the adopted connection working even when neither retry delivers its reply.
 
    Collab refuses the replacement at its deadline and returns `401 token_expired` after it. If Collab detects expiry during the retirement write, it rolls back the retirement. If retirement commits before Collab detects expiry, the original stays retired and returns `401 invalid_token`. With equal deadlines, neither token can be used once that deadline arrives.
