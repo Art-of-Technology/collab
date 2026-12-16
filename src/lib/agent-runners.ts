@@ -60,6 +60,9 @@ async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: { 
   let [current] = await read();
   let now = new Date();
   if (current?.leaseUntil && current.leaseUntil < now) {
+    if (db === prisma) await db.$executeRaw`
+      SELECT 1 FROM "AgentRun" WHERE "runnerId" = ${runnerId} AND "seatId" = ${seatId}
+        AND "endedAt" IS NULL AND state IN ('running', 'waiting') FOR SHARE`;
     [current] = await read();
     now = new Date();
   }
