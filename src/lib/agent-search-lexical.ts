@@ -261,7 +261,9 @@ function fuzzyScore(text: string, titlesOnly: boolean) {
 }
 
 /** One ranking of the scope. `take` null returns every match unordered, for fusion. */
-export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = query.offset, take: number | null = query.limit + 1, titlesOnly = false) {
+export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = query.offset, take: number | null = query.limit + 1,
+  rankingInput: 'full' | 'titles' | 'noteLinks' = 'full') {
+  const titlesOnly = rankingInput === 'titles';
   const text = query.query;
   const documents = union(scope.types.flatMap(type => LEXICAL_SOURCES[type]).map(kind => candidates(scope, kind, query, titlesOnly)));
   // PostgreSQL 17 can stop at 255 positions for one lexeme even below the
@@ -270,7 +272,12 @@ export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = qu
   const checkPositions = mayHavePhrase(text);
   const saturated = checkPositions
     ? sql`OR EXISTS (SELECT 1 FROM unnest(tokens) WHERE cardinality(positions) >= 255)` : Prisma.empty;
-  const singleVectorLimit = checkPositions ? 8192 : 30000;
+  // Run context asks for words, so capped positions still preserve every matching lexeme.
+  // Bound by bytes to keep ample space for positions and lexeme entries in a 1 MiB vector.
+  // Larger Notes and phrase searches still use the overlapping spans below.
+  const fitsVector = rankingInput === 'noteLinks' && !checkPositions
+    ? sql`octet_length(title) + octet_length(body) <= 98304`
+    : sql`length(title) + length(body) <= ${checkPositions ? 8192 : 30000}`;
   const ranking = query.mode === 'exact' ? sql`ranked AS (
     SELECT id, type, "sourceKind", "exactIdentifier", CASE WHEN lower(title) = lower(${text}) THEN 2 ELSE 1 END AS score
     FROM documents WHERE "exactIdentifier" OR strpos(lower(title || E'\\n' || body), lower(${text})) > 0)`
@@ -284,7 +291,7 @@ export function lexicalQuery(query: SearchQuery, scope: SearchScope, offset = qu
           FROM (SELECT terms, querytree(terms) AS tree FROM search) positive
         ),
         parsed AS MATERIALIZED (SELECT documents.*, terms,
-          CASE WHEN length(title) + length(body) <= ${singleVectorLimit} THEN ${vector(sql`title`, sql`body`)} END AS tokens
+          CASE WHEN ${fitsVector} THEN ${vector(sql`title`, sql`body`)} END AS tokens
           FROM documents CROSS JOIN needles
           -- The simple dictionary lowercases words without stemming. Reject
           -- impossible rows before parsing full revision histories. For OR,
@@ -312,7 +319,7 @@ const RANK_ORDER = sql`"exactIdentifier" DESC, score DESC, type, "sourceKind", i
 export function hybridLexicalQuery(query: SearchQuery, scope: SearchScope, offset = query.offset, take = query.limit + 1) {
   const list = (method: 'keyword' | 'fuzzy') => sql`SELECT id, type, "sourceKind", "exactIdentifier", ${method}::text AS method,
     row_number() OVER (ORDER BY ${RANK_ORDER}) AS rank
-    FROM (${lexicalQuery({ ...query, mode: method }, scope, 0, null, method === 'fuzzy')}) ${Prisma.raw(method)}_matches`;
+    FROM (${lexicalQuery({ ...query, mode: method }, scope, 0, null, method === 'fuzzy' ? 'titles' : 'full')}) ${Prisma.raw(method)}_matches`;
   return sql`WITH lists AS (${list('keyword')} UNION ALL ${list('fuzzy')})
     SELECT id, type, "sourceKind", bool_or("exactIdentifier") AS "exactIdentifier", sum(1.0 / (60 + rank))::float AS score,
       array_agg(method ORDER BY method = 'fuzzy') AS methods
@@ -336,7 +343,7 @@ export async function searchLexical(query: SearchQuery, scope: SearchScope, offs
 
 /** Prefer the issue's project before limiting, without filtering out other readable Notes or fetching excerpts. */
 export async function rankedNoteLinks(query: SearchQuery, scope: SearchScope, preferredProjectId?: string) {
-  const matches = lexicalQuery(query, scope, 0, null);
+  const matches = lexicalQuery(query, scope, 0, null, 'noteLinks');
   const [, rows] = await prisma.$transaction([
     prisma.$executeRaw`SET LOCAL jit = off`,
     prisma.$queryRaw<Array<{ id: string; projectId: string | null; title: string; score: number }>>(sql`

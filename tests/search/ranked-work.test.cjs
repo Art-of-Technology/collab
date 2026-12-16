@@ -205,3 +205,24 @@ test('Related Notes prefer the issue project before limiting and do not spend th
   const found = await notes.relatedNoteCandidates(session, 'starboard', { preferredProjectId: 'p1', limit: 5 });
   assert.deepEqual(Array.from(found, n => n.id), ['handoff0', 'handoff1', 'handoff10', 'handoff11', 'handoff2']);
 });
+
+test('Related keyword lookup finds tail matches in long Notes within the run budget on most reads', async t => {
+  const { service, query } = provider(() => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  await db.prisma.note.createMany({ data: Array.from({ length: 12 }, (_, i) => ({
+    id: 'memo' + i, title: 'Memo', content: 'some words for testing the body length. '.repeat(1000) + 'tailprobe',
+    authorId: 'owner', workspaceId: 'w', projectId: 'p1', scope: 'PROJECT',
+  })) });
+  const text = 'tailprobe or readable or verdict or issue or handoff or budget or project or timeout or search or lookup or keyword or related';
+  const times = [];
+  for (let i = 0; i < 5; i++) {
+    const start = performance.now();
+    const found = await notes.relatedNoteCandidates(session, text, { preferredProjectId: 'p1', limit: 5 });
+    times.push(Math.round(performance.now() - start));
+    assert.equal(found.length, 5);
+    assert.ok(found.every(n => n.id.startsWith('memo')));
+  }
+  t.diagnostic(`Related Note lookup in ms: ${times.join(', ')}`);
+  assert.ok(times.filter(ms => ms < 250).length >= 3);
+});
