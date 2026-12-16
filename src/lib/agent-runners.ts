@@ -39,9 +39,10 @@ async function retiredTrials(db: DB, runnerIds: string[]) {
 }
 
 // Read retirement, seat ownership and the current lease together. The clock can advance during the read.
-async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: { ownerId: string | null; userId: string }) {
-  const read = () => db.$queryRaw<{ usedAt: Date | null; leaseUntil: Date | null; userId: string | null; ownerId: string | null }[]>`
-    SELECT r."trialUsedAt" AS "usedAt", s."userId", s."ownerId",
+async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: { ownerId: string | null; userId: string },
+  reply?: { tokenId: string | null; expiresAt: Date | null }) {
+  const read = () => db.$queryRaw<{ usedAt: Date | null; leaseUntil: Date | null; userId: string | null; ownerId: string | null; tokenExpiresAt: Date | null }[]>`
+    SELECT r."trialUsedAt" AS "usedAt", s."userId", s."ownerId", t."tokenExpiresAt",
       (SELECT MAX(j."leaseUntil") FROM "AgentRun" j
         JOIN "Issue" i ON i.id = j."issueId" AND i."deletedAt" IS NULL
         JOIN "Project" p ON p.id = i."projectId" AND p."workspaceId" = r."workspaceId" AND p."isArchived" IS NOT TRUE
@@ -53,6 +54,8 @@ async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: { 
       AND (s."projectId" IS NULL OR EXISTS (SELECT 1 FROM "Project" p WHERE p.id = s."projectId" AND p."isArchived" IS NOT TRUE))
       AND (EXISTS (SELECT 1 FROM "Workspace" w WHERE w.id = s."workspaceId" AND w."ownerId" = s."ownerId")
         OR EXISTS (SELECT 1 FROM "WorkspaceMember" m WHERE m."workspaceId" = s."workspaceId" AND m."userId" = s."ownerId" AND m.status))
+    LEFT JOIN "AppToken" t ON t.id = ${reply?.tokenId ?? null} AND t."runnerId" = r.id
+      AND t."workspaceId" = r."workspaceId" AND t."userId" = s."userId" AND NOT t."isRevoked"
     WHERE r.id = ${runnerId} AND r."trialSeatId" = ${seatId} AND r."removedAt" IS NULL AND NOT ${retiredTrial()}`;
   let [current] = await read();
   let now = new Date();
@@ -61,9 +64,10 @@ async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: { 
     now = new Date();
   }
   if (!current) throw new HandoffError('runner_refused', 'This runner credential is not accepted', 401);
-  const { usedAt, leaseUntil, userId, ownerId } = current;
+  const { usedAt, leaseUntil, userId, ownerId, tokenExpiresAt } = current;
   const eligible = !!userId && (!seat || (userId === seat.userId && ownerId === seat.ownerId));
-  return { usedAt, deliver: eligible && (!usedAt || (leaseUntil != null && leaseUntil >= now)) };
+  const tokenCurrent = !reply?.tokenId || (!!tokenExpiresAt && tokenExpiresAt > now && tokenExpiresAt.getTime() === reply.expiresAt?.getTime());
+  return { usedAt, tokenCurrent, deliver: eligible && (!usedAt || (leaseUntil != null && leaseUntil >= now)) };
 }
 
 const hash = (credential: string) => createHash('sha256').update(credential).digest('hex');
@@ -468,9 +472,13 @@ export async function fetchSeats(credential: string, have: string[],
   let seats = await readSeats();
   const notStored: string[] = [], runsNotStored: string[] = [];
   let issuedTrialTokenId: string | null = null;
-  const revokeTrialToken = async (id: string) => prisma.appToken.updateMany({
-    where: { id, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() },
-  });
+  const revokeTrialToken = async () => {
+    if (!issuedTrialTokenId) return;
+    await prisma.appToken.updateMany({
+      where: { id: issuedTrialTokenId, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() },
+    });
+    issuedTrialTokenId = null;
+  };
   const prepareSeats = async () => {
     const now = new Date();
     const held = seats.length ? await prisma.appToken.findMany({ where: { runnerId: runner.id, userId: { in: seats.map(seat => seat.userId) },
@@ -540,8 +548,8 @@ export async function fetchSeats(credential: string, have: string[],
             if (trialSeatId && usable.length && usable[0].createdAt >= checkedAt) {
               throw new HandoffError('shorter_renewal', 'The renewal must follow the previous token', 409);
             }
-            const loneExpired = live.length === 1 && !usable.length && live[0].tokenExpiresAt !== null;
-            const before = loneExpired ? [] : live.filter(token => token.id !== original?.id).map(token => token.id);
+            const retained = usable.length ? original : live.find(token => token.tokenExpiresAt !== null);
+            const before = live.filter(token => token.id !== retained?.id).map(token => token.id);
             const pruned = before.length ? await tx.appToken.updateManyAndReturn({
               where: { id: { in: before }, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() }, select: { tokenExpiresAt: true },
             }) : [];
@@ -566,13 +574,8 @@ export async function fetchSeats(credential: string, have: string[],
           issuedTrialTokenId = minted.id;
           const { original } = minted.seat;
           if (original?.tokenExpiresAt && minted.expiresAt < original.tokenExpiresAt) {
-            await revokeTrialToken(minted.id);
-            issuedTrialTokenId = null;
-            const current = have.includes(original.id) ? await prisma.appToken.findUnique({
-              where: { id: original.id, runnerId: runner.id, userId, isRevoked: false },
-              select: { id: true, tokenExpiresAt: true },
-            }) : null;
-            answer.push({ ...holding(current?.tokenExpiresAt && current.tokenExpiresAt > new Date() ? current : undefined), problem: 'shorter_renewal' });
+            await revokeTrialToken();
+            answer.push({ ...holding(have.includes(original.id) ? original : undefined), problem: 'shorter_renewal' });
             continue;
           }
         }
@@ -642,18 +645,25 @@ export async function fetchSeats(credential: string, have: string[],
     }
     // A renewal can commit after the earlier lease checks. Recover the seat without replaying the report.
     for (let retries = 0; trialSeatId; retries++) {
-      trial = await trialDelivery(prisma, runner.id, trialSeatId, seats[0]);
-      if (!trial.deliver || answer.length) break;
+      const prepared = answer[0];
+      trial = await trialDelivery(prisma, runner.id, trialSeatId, seats[0], prepared);
+      if (!trial.deliver || (prepared && trial.tokenCurrent)) break;
+      if (prepared && 'problem' in prepared) {
+        prepared.tokenId = null;
+        prepared.expiresAt = null;
+        break;
+      }
       if (retries === 2) throw new HandoffError('handoff_unavailable', 'The trial seat changed during refresh', 503);
+      await revokeTrialToken();
       if (!seats.length) seats = await readSeats();
       answer = await prepareSeats();
     }
   } catch (error) {
-    if (issuedTrialTokenId) await revokeTrialToken(issuedTrialTokenId).catch(() => undefined);
+    await revokeTrialToken().catch(() => undefined);
     throw error;
   }
   const delivered = trial && !trial.deliver ? [] : answer;
-  if (issuedTrialTokenId && !delivered.length) await revokeTrialToken(issuedTrialTokenId);
+  if (!delivered.length) await revokeTrialToken();
   return { runner: { id: runner.id, name: runner.name, workspaceId, ownerId, ...(company && { kind: 'company' as const }),
     ...(trial && { trial: { seatId: trialSeatId, usedAt: trial.usedAt } }) },
     seats: delivered, ...(notStored.length > 0 && { refused: notStored }),
