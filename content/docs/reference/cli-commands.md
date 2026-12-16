@@ -584,7 +584,7 @@ Reads.
 collab run context ID
 ```
 
-What a fresh session needs to work an issue, in one read: the issue, its instructions in three layers (platform, organisation, seat), the last exit note and its checked facts (pull request, head commit, next step), comments since, blockers and requests.
+What a fresh session needs to work an issue, in one read: the issue, its instructions in three layers (platform, organisation, seat), the last exit note and its checked facts (pull request, head commit, next step), comments since, blockers and requests. relatedNotes lists up to five note titles and URLs. Check relatedSearch for the retrieval mode, fallback flag and reason.
 
 ID is the issue ID or key (such as APP-123).
 
@@ -676,7 +676,7 @@ Reads.
 collab search
 ```
 
-status and assigneeId filter issues and their activity; neither can be used with type=note. after must not follow before.
+Ranked results include URLs and matching methods. Compare requestedMode with mode and check metadata.fallback.reason when hybrid falls back to keyword. If semantic search is unavailable, --mode semantic fails with semantic_unavailable. Use pagination.nextOffset for --offset even on a shortened page. status and assigneeId filter issues and their activity; neither can be used with type=note. after must not follow before.
 
 | Flag | Type | Details |
 | --- | --- | --- |
