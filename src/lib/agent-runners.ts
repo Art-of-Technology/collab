@@ -540,7 +540,8 @@ export async function fetchSeats(credential: string, have: string[],
             if (trialSeatId && usable.length && usable[0].createdAt >= checkedAt) {
               throw new HandoffError('shorter_renewal', 'The renewal must follow the previous token', 409);
             }
-            const before = live.filter(token => token.id !== original?.id).map(token => token.id);
+            const loneExpired = live.length === 1 && !usable.length && live[0].tokenExpiresAt !== null;
+            const before = loneExpired ? [] : live.filter(token => token.id !== original?.id).map(token => token.id);
             const pruned = before.length ? await tx.appToken.updateManyAndReturn({
               where: { id: { in: before }, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() }, select: { tokenExpiresAt: true },
             }) : [];
@@ -579,7 +580,8 @@ export async function fetchSeats(credential: string, have: string[],
           : { ...seat, tokenId: minted.id, expiresAt: minted.expiresAt, token: minted.token });
       } catch (error) {
         if (!(error instanceof HandoffError) || error.code === 'runner_refused') throw error;
-        if (error.code !== 'owner_inactive' && error.code !== 'runner_trial_used') answer.push({ ...holding(kept), problem: error.code });
+        if (error.code === 'owner_inactive' || error.code === 'runner_trial_used' || (trialSeatId && error.code === 'handoff_unavailable')) continue;
+        answer.push({ ...holding(kept), problem: error.code });
       }
     }
     return answer;
