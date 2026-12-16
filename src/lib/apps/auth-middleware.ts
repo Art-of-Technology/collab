@@ -285,6 +285,14 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
     const runner = replacing && await tx.agentRunner.findUnique({ where: { id: runnerId }, select: { trialSeatId: true } });
     const trial = runner?.trialSeatId != null;
     if (trial && !(await tx.$queryRaw<unknown[]>`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`).length) return 'invalid';
+    if (replacing && !trial) {
+      validating = false;
+      await tx.$queryRaw`SELECT id FROM "AppToken"
+        WHERE "runnerId" = ${runnerId} AND "userId" = ${userId} AND NOT "isRevoked"
+          AND (id = ${id} OR "createdAt" < ${token.createdAt})
+        ORDER BY "createdAt" DESC, id FOR UPDATE`;
+      validating = true;
+    }
     if (!await tx.appToken.findUnique(current)) return 'invalid';
     if (expired()) return 'expired';
     // A shorter trial replacement can expire at commit while the original is still usable.
@@ -317,9 +325,9 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
     const seat = { userId, ownerId: ordinary.ownerId ?? { not: null }, byRunner: true, retiredAt: null };
     return await prisma.appToken.findUnique({ ...current, where: { ...current.where,
       workspace: { agentSeats: { some: seat } } } }) ? 'retry' : 'invalid';
-  });
-  if (result === 'invalid') return 'invalid';
+  }).catch(error => ({ error }));
   if (result === 'expired' || expired()) return 'expired';
+  if (result && typeof result === 'object') throw result.error;
   if (result !== 'adopted' && result !== 'retry') return 'invalid';
   if (result === 'adopted') {
     if (adoptedTokens.size >= 1000) adoptedTokens.delete(adoptedTokens.keys().next().value!);

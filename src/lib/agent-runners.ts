@@ -473,8 +473,9 @@ export async function fetchSeats(credential: string, have: string[],
   });
   const prepareSeats = async () => {
     const now = new Date();
-    const held = seats.length ? await prisma.appToken.findMany({ where: { runnerId: runner.id, userId: { in: seats.map(seat => seat.userId) }, isRevoked: false, tokenExpiresAt: { gt: now } },
-      orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, tokenExpiresAt: true } }) : [];
+    const held = seats.length ? await prisma.appToken.findMany({ where: { runnerId: runner.id, userId: { in: seats.map(seat => seat.userId) },
+      ...(trialSeatId ? { isRevoked: false, tokenExpiresAt: { gt: now } } : { id: { in: have } }) },
+      orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, isRevoked: true, tokenExpiresAt: true } }) : [];
     const trialDeadline = trialSeatId ? held.at(-1)?.tokenExpiresAt : null;
     const renewFrom = new Date(now.getTime() + RUNNER_RENEW_DAYS * 86_400_000);
     const answer = [];
@@ -483,8 +484,9 @@ export async function fetchSeats(credential: string, have: string[],
       // A company runner can hold seats owned by different people. A personal runner already names its owner.
       const seat = company ? { ...details, ownerId: seatOwner } : details;
       // The newest of the seat's tokens that the runner says it holds.
-      let kept = held.find(token => token.userId === userId && have.includes(token.id)
-        && (!trialDeadline || (token.tokenExpiresAt && token.tokenExpiresAt >= trialDeadline)));
+      const claimed = held.filter(token => token.userId === userId && have.includes(token.id));
+      let kept = claimed.find(token => !token.isRevoked && token.tokenExpiresAt && token.tokenExpiresAt > now
+        && (!trialDeadline || token.tokenExpiresAt >= trialDeadline));
       const holding = (token?: { id: string; tokenExpiresAt: Date | null }) => ({
         ...seat, tokenId: token?.id ?? null, expiresAt: token?.tokenExpiresAt ?? null,
       });
@@ -512,42 +514,54 @@ export async function fetchSeats(credential: string, have: string[],
             if (seat.project && !(await tx.$queryRaw<unknown[]>`SELECT 1 FROM "Project" WHERE "id" = ${seat.project.id} AND "isArchived" IS NOT TRUE FOR SHARE`).length) {
               throw new HandoffError('seat_changed', "The seat's project was archived while its token was made");
             }
-            const live = await tx.appToken.findMany({ where: { runnerId: runner.id, userId: account.id, isRevoked: false },
-              orderBy: { createdAt: 'desc' }, select: { id: true, createdAt: true, tokenExpiresAt: true } });
-            let spare = kept?.id;
-            if (trialSeatId && kept && live.some(row => row.id !== spare)) {
+            const live = trialSeatId ? await tx.appToken.findMany({ where: { runnerId: runner.id, userId: account.id, isRevoked: false },
+              orderBy: { createdAt: 'desc' }, select: { id: true, createdAt: true, tokenExpiresAt: true } })
+              : await tx.$queryRaw<{ id: string; createdAt: Date; tokenExpiresAt: Date | null }[]>`
+                SELECT id, "createdAt", "tokenExpiresAt" FROM "AppToken"
+                WHERE "runnerId" = ${runner.id} AND "userId" = ${account.id} AND NOT "isRevoked"
+                ORDER BY "createdAt" DESC, id FOR UPDATE`;
+            let heldId = kept?.id;
+            if (trialSeatId && kept && live.some(row => row.id !== heldId)) {
               // The runner may have adopted the newer answer since the list was read.
               // Lock the claimed token before deciding whether the newer one can be pruned.
               const [current] = await tx.$queryRaw<{ id: string }[]>`
                 SELECT id FROM "AppToken" WHERE id = ${kept.id} AND "runnerId" = ${runner.id} AND "userId" = ${account.id}
                   AND NOT "isRevoked" AND "tokenExpiresAt" > ${new Date()} FOR UPDATE`;
-              spare = current?.id;
+              heldId = current?.id;
             }
-            const checkedAt = trialSeatId && live.length ? new Date() : undefined;
-            if (checkedAt) {
-              const usable = live.filter(row => row.tokenExpiresAt && row.tokenExpiresAt > checkedAt);
-              if (!usable.some(row => row.id === spare)) {
-                // Adoption retires older tokens. A newer reply can still be withheld by another retry.
-                spare = usable.findLast(row => row.id !== kept?.id)?.id;
-                kept = undefined;
-              }
-              if (usable.length && usable[0].createdAt >= checkedAt) {
-                throw new HandoffError('shorter_renewal', 'The renewal must follow the previous token', 409);
-              }
-            } else {
-              spare ??= live[0]?.id;
+            const checkedAt = new Date();
+            const usable = live.filter(row => row.tokenExpiresAt && row.tokenExpiresAt > checkedAt);
+            let original = usable.find(row => row.id === heldId);
+            if (!original) {
+              // Adoption retires older tokens. A newer reply can still be withheld by another retry.
+              original = trialSeatId || claimed.length ? usable.findLast(row => row.id !== kept?.id) : usable[0];
+              kept = undefined;
             }
-            const before = live.filter(token => token.id !== spare);
-            if (before.length) await tx.appToken.updateMany({ where: { id: { in: before.map(token => token.id) }, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
+            if (trialSeatId && usable.length && usable[0].createdAt >= checkedAt) {
+              throw new HandoffError('shorter_renewal', 'The renewal must follow the previous token', 409);
+            }
+            const before = live.filter(token => token.id !== original?.id).map(token => token.id);
+            const pruned = before.length ? await tx.appToken.updateManyAndReturn({
+              where: { id: { in: before }, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() }, select: { tokenExpiresAt: true },
+            }) : [];
             // A run may end while the seat, project or earlier tokens are locked. Roll back the renewal in that case.
             if (trialSeatId && (seat.id !== trialSeatId || !(await trialDelivery(tx, runner.id, trialSeatId)).deliver)) {
               throw new HandoffError('runner_trial_used', 'This trial has finished', 409);
             }
-            return trialSeatId ? { original: live.find(row => row.id === spare), checkedAt } : undefined;
+            return { original, checkedAt: trialSeatId && live.length ? checkedAt : undefined, pruned };
           },
-          trialCreatedAt: trialSeatId ? result => result?.checkedAt : undefined });
+          checkRenewal: result => {
+            if (result?.original?.tokenExpiresAt && result.pruned.length) {
+              const at = new Date();
+              if (result.original.tokenExpiresAt <= at && result.pruned.some(row => row.tokenExpiresAt && row.tokenExpiresAt > at)) {
+                kept = undefined;
+                throw new HandoffError('handoff_unavailable', 'The held token expired during renewal', 503);
+              }
+            }
+            return result?.checkedAt;
+          } });
         // `problem` names why no token was made this time (its member is switched off, or the seat changed); the next ask tries again.
-        if (!minted.error && minted.id && minted.seat) {
+        if (trialSeatId && !minted.error && minted.id) {
           issuedTrialTokenId = minted.id;
           const { original } = minted.seat;
           if (original?.tokenExpiresAt && minted.expiresAt < original.tokenExpiresAt) {
