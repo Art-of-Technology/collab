@@ -319,7 +319,11 @@ export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported
       AND (r."ownerId" = s."ownerId" OR r.kind = 'company') AND r."removedAt" IS NULL
     LEFT JOIN "AgentSeatRoom" f ON f."seatId" = s.id AND f."runnerId" = r.id
     CROSS JOIN LATERAL (
-      SELECT count(*)::int AS tokens, (count(*) FILTER (WHERE a."tokenExpiresAt" > ${now}))::int AS usable
+      SELECT count(*)::int AS tokens, (count(*) FILTER (WHERE a."tokenExpiresAt" > ${now} AND NOT EXISTS (
+        SELECT 1 FROM "AppToken" n WHERE r."trialSeatId" IS NULL
+          AND n."runnerId" = a."runnerId" AND n."userId" = a."userId" AND n."workspaceId" = a."workspaceId"
+          AND n."createdAt" > a."createdAt" AND n."createdAt" >= a."tokenExpiresAt"
+      )))::int AS usable
       FROM "AppToken" a WHERE a."userId" = s."userId" AND a."runnerId" = r.id AND NOT a."isRevoked"
     ) t
     WHERE s.id = ANY(${seatIds}) AND s."byRunner" AND s."retiredAt" IS NULL AND s."ownerId" IS NOT NULL

@@ -488,12 +488,13 @@ export async function fetchSeats(credential: string, have: string[],
   const issued = new Set<string>();
   const revokeIssued = async (delivered?: Set<string | null>) => {
     const ids = [...issued].filter(id => !delivered?.has(id));
-    if (!ids.length) return;
+    if (!ids.length) return false;
     await prisma.$executeRaw`SELECT 1 FROM "AgentRunner" WHERE id = ${runner.id} FOR UPDATE`;
     await prisma.appToken.updateMany({
       where: { id: { in: ids }, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() },
     });
     for (const id of ids) issued.delete(id);
+    return true;
   };
   const prepareSeats = async () => {
     const now = new Date();
@@ -667,14 +668,18 @@ export async function fetchSeats(credential: string, have: string[],
     // Held tokens skip the mint checks. Trials check their single seat with the run below.
     // For other company runners, check every owner again before returning any seats.
     if (company && !trialSeatId && answer.length) {
-      const current = await prisma.agentSeat.findMany({ where: { ...mine, id: { in: answer.map(row => row.id) } },
-        select: { id: true, ownerId: true, userId: true } });
       const original = new Map(seats.map(seat => [seat.id, seat]));
-      const eligible = new Set(current.filter(row => {
-        const seat = original.get(row.id);
-        return seat && seat.ownerId === row.ownerId && seat.userId === row.userId;
-      }).map(row => row.id));
-      answer = answer.filter(row => eligible.has(row.id));
+      while (answer.length) {
+        const current = await prisma.agentSeat.findMany({ where: { ...mine, id: { in: answer.map(row => row.id) } },
+          select: { id: true, ownerId: true, userId: true, projectId: true } });
+        const eligible = new Set(current.filter(row => {
+          const seat = original.get(row.id);
+          return seat && seat.ownerId === row.ownerId && seat.userId === row.userId && (seat.project?.id ?? null) === row.projectId;
+        }).map(row => row.id));
+        if (eligible.size === answer.length) break;
+        answer = answer.filter(row => eligible.has(row.id));
+        if (!issued.size || !await revokeIssued(new Set(answer.map(row => row.tokenId)))) break;
+      }
     }
     // A renewal can commit after the earlier lease checks. Recover the seat without replaying the report.
     for (let retries = 0; trialSeatId; retries++) {
@@ -692,9 +697,7 @@ export async function fetchSeats(credential: string, have: string[],
       answer = await prepareSeats();
     }
     let delivered = trial && !trial.deliver ? [] : answer;
-    if (issued.size && delivered.length < seats.length) {
-      await revokeIssued(new Set(delivered.map(row => row.tokenId)));
-    }
+    if (trialSeatId && issued.size && !delivered.length) await revokeIssued();
     // Adoption or expiry can retire a held connection while the report is being saved.
     if (!trialSeatId) {
       const ids = delivered.flatMap(row => !('token' in row) && row.tokenId ? [row.tokenId] : []);
