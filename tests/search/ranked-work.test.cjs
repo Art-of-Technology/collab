@@ -2,7 +2,7 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { resolve } = require('node:path');
-const { Prisma } = require('@prisma/client');
+const { Prisma, PrismaClient } = require('@prisma/client');
 const { seed, services, queryCases, expectedIds, p95Ms, controlAfter, related } = require('./workspace-fixture.cjs');
 const { load } = require('../security/helpers.cjs');
 
@@ -191,4 +191,96 @@ test('Given Orbit decision, when a verified session or a run asks for related No
   assert.deepEqual(ids(page).slice(0, 5), expectedIds.typo);
   const revoked = { kind: 'session', userId: 'stranger', workspaceId: 'w' };
   await assert.rejects(relatedNotes.relatedNoteCandidates(revoked, related.query), { status: 403 });
+});
+
+// Keep the blocking lock until the original backend is reusable with its prior settings.
+async function blockedLookup(t, delayWorkspace) {
+  const client = new PrismaClient({ datasourceUrl: db.url + '&connection_limit=1' });
+  t.after(() => client.$disconnect());
+  const { service, query } = withProvider(client, () => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  const settings = () => client.$queryRaw`SELECT pg_backend_pid() AS pid, current_setting('statement_timeout') AS timeout`;
+  const before = await settings();
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  await db.prisma.$transaction(async tx => {
+    const waiting = () => tx.$queryRaw`SELECT relation::regclass::text AS name FROM pg_locks
+      WHERE pid = ${before[0].pid} AND NOT granted`;
+    async function observe(name) {
+      const end = Date.now() + 1000;
+      let blocked;
+      do {
+        await sleep(5);
+        blocked = await waiting();
+      } while (!blocked.length && Date.now() < end);
+      assert.deepEqual(blocked, [{ name: '"' + name + '"' }]);
+    }
+    if (delayWorkspace) {
+      await tx.$executeRaw`LOCK TABLE "AgentSeat" IN ACCESS EXCLUSIVE MODE`;
+      await tx.$executeRaw`SAVEPOINT seat_locked`;
+      await tx.$executeRaw`LOCK TABLE "Workspace" IN ACCESS EXCLUSIVE MODE`;
+    } else {
+      await tx.$executeRaw`LOCK TABLE "Note" IN ACCESS EXCLUSIVE MODE`;
+    }
+    // Give the two-lock case extra time to distinguish a shared deadline from a fresh timeout per read.
+    const deadline = Date.now() + (delayWorkspace ? 700 : 250);
+    const lookup = notes.relatedNoteCandidates(session, related.query, { deadline })
+      .then(() => 'completed', error => error.code);
+    if (delayWorkspace) {
+      await observe('Workspace');
+      await sleep(450);
+      await tx.$executeRaw`ROLLBACK TO SAVEPOINT seat_locked`;
+    }
+    await observe(delayWorkspace ? 'AgentSeat' : 'Note');
+    assert.equal(await Promise.race([lookup, sleep(1500)]), 'timeout');
+    assert.deepEqual(await waiting(), []);
+    assert.deepEqual(await settings(), before);
+    assert.ok(Date.now() < deadline + 250, 'connection held past the shared deadline');
+  });
+}
+
+test('A blocked related Note ranking times out in PostgreSQL and releases the only connection', t => blockedLookup(t, false));
+test('Related Note workspace and seat checks share one deadline', t => blockedLookup(t, true));
+
+test('An expired related Note lookup cannot start a fresh search', async () => {
+  const { service, query } = provider(() => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  await assert.rejects(notes.relatedNoteCandidates(session, related.query, { deadline: Date.now() - 1 }), { code: 'timeout' });
+});
+
+test('Related Notes prefer the issue project before limiting and do not spend the page budget on excerpts', async () => {
+  const { service, query } = provider(() => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  // More than a page of higher-scoring hits, with long excerpts. The local match is beyond the indexed prefix.
+  await db.prisma.note.createMany({ data: Array.from({ length: 12 }, (_, i) => ({
+    id: 'handoff' + i, title: 'Memo', content: i ? 'starboard '.repeat(5) + '文 '.repeat(800) : 'filler '.repeat(1300) + 'starboard',
+    authorId: 'owner', workspaceId: 'w', projectId: i ? 'p2' : 'p1', scope: 'PROJECT',
+  })) });
+  const found = await notes.relatedNoteCandidates(session, 'starboard', { preferredProjectId: 'p1', limit: 5 });
+  assert.deepEqual(Array.from(found, n => n.id), ['handoff0', 'handoff1', 'handoff10', 'handoff11', 'handoff2']);
+});
+
+test('Related keyword lookup finds tail matches in long Notes', async t => {
+  const { service, query } = provider(() => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  await db.prisma.note.createMany({ data: Array.from({ length: 12 }, (_, i) => ({
+    id: 'memo' + i, title: 'Memo', content: 'some words for testing the body length. '.repeat(1000) + 'tailprobe',
+    authorId: 'owner', workspaceId: 'w', projectId: 'p1', scope: 'PROJECT',
+  })) });
+  const text = 'tailprobe or readable or verdict or issue or handoff or budget or project or timeout or search or lookup or keyword or related';
+  const times = [];
+  for (let i = 0; i < 5; i++) {
+    const start = performance.now();
+    const found = await notes.relatedNoteCandidates(session, text, { preferredProjectId: 'p1', limit: 5 });
+    times.push(Math.round(performance.now() - start));
+    assert.equal(found.length, 5);
+    assert.ok(found.every(n => n.id.startsWith('memo')));
+  }
+  t.diagnostic(`Related Note lookup in ms: ${times.join(', ')}`);
+  if (process.env.WORKSPACE_BENCHMARK === '1') {
+    assert.ok(times.filter(ms => ms < 250).length >= 3, `Related Note lookup in ms: ${times.join(', ')}`);
+  }
 });
