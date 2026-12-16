@@ -193,7 +193,8 @@ test('Given Orbit decision, when a verified session or a run asks for related No
   await assert.rejects(relatedNotes.relatedNoteCandidates(revoked, related.query), { status: 403 });
 });
 
-test('A blocked related Note ranking times out in PostgreSQL and releases the only connection', async t => {
+// Keep the blocking lock until the original backend is reusable with its prior settings.
+async function blockedLookup(t, delayWorkspace) {
   const client = new PrismaClient({ datasourceUrl: db.url + '&connection_limit=1' });
   t.after(() => client.$disconnect());
   const { service, query } = withProvider(client, () => {});
@@ -201,24 +202,45 @@ test('A blocked related Note ranking times out in PostgreSQL and releases the on
   const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
   const settings = () => client.$queryRaw`SELECT pg_backend_pid() AS pid, current_setting('statement_timeout') AS timeout`;
   const before = await settings();
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   await db.prisma.$transaction(async tx => {
-    await tx.$executeRaw`LOCK TABLE "Note" IN ACCESS EXCLUSIVE MODE`;
-    const lookup = notes.relatedNoteCandidates(session, related.query, { deadline: Date.now() + 250 })
+    const waiting = () => tx.$queryRaw`SELECT relation::regclass::text AS name FROM pg_locks
+      WHERE pid = ${before[0].pid} AND NOT granted`;
+    async function observe(name) {
+      const end = Date.now() + 1000;
+      let blocked;
+      do {
+        await sleep(5);
+        blocked = await waiting();
+      } while (!blocked.length && Date.now() < end);
+      assert.deepEqual(blocked, [{ name: '"' + name + '"' }]);
+    }
+    if (delayWorkspace) {
+      await tx.$executeRaw`LOCK TABLE "AgentSeat" IN ACCESS EXCLUSIVE MODE`;
+      await tx.$executeRaw`SAVEPOINT seat_locked`;
+      await tx.$executeRaw`LOCK TABLE "Workspace" IN ACCESS EXCLUSIVE MODE`;
+    } else {
+      await tx.$executeRaw`LOCK TABLE "Note" IN ACCESS EXCLUSIVE MODE`;
+    }
+    // Give the two-lock case extra time to distinguish a shared deadline from a fresh timeout per read.
+    const deadline = Date.now() + (delayWorkspace ? 700 : 250);
+    const lookup = notes.relatedNoteCandidates(session, related.query, { deadline })
       .then(() => 'completed', error => error.code);
-    const waiting = () => tx.$queryRaw`SELECT pid FROM pg_locks WHERE relation = '"Note"'::regclass AND NOT granted`;
-    // Observe the blocked statement first. Keep the table locked until the same backend is usable again.
-    const end = Date.now() + 1000;
-    let blocked;
-    do {
-      await new Promise(resolve => setTimeout(resolve, 5));
-      blocked = await waiting();
-    } while (!blocked.length && Date.now() < end);
-    assert.deepEqual(blocked, [{ pid: before[0].pid }]);
-    assert.equal(await Promise.race([lookup, new Promise(resolve => setTimeout(resolve, 1000))]), 'timeout');
+    if (delayWorkspace) {
+      await observe('Workspace');
+      await sleep(450);
+      await tx.$executeRaw`ROLLBACK TO SAVEPOINT seat_locked`;
+    }
+    await observe(delayWorkspace ? 'AgentSeat' : 'Note');
+    assert.equal(await Promise.race([lookup, sleep(1500)]), 'timeout');
     assert.deepEqual(await waiting(), []);
     assert.deepEqual(await settings(), before);
+    assert.ok(Date.now() < deadline + 250, 'connection held past the shared deadline');
   });
-});
+}
+
+test('A blocked related Note ranking times out in PostgreSQL and releases the only connection', t => blockedLookup(t, false));
+test('Related Note workspace and seat checks share one deadline', t => blockedLookup(t, true));
 
 test('An expired related Note lookup cannot start a fresh search', async () => {
   const { service, query } = provider(() => {});

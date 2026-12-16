@@ -67,12 +67,10 @@ export async function searchNoteLinks(caller: SearchCaller, query: SearchQuery,
       if (ms !== undefined) await tx.$queryRaw`SELECT set_config('statement_timeout', ${String(ms)}, true)`;
     }
     await tx.$executeRaw`SET LOCAL jit = off`;
-    await limitStatement();
-    const scope = await resolveSearchScope(tx, caller, notes);
+    const scope = await resolveSearchScope(tx, caller, notes, deadline === undefined ? undefined : limitStatement);
     const statement = rankedNoteLinksQuery(notes, scope, preferredProjectId);
     await limitStatement();
     const rows = await tx.$queryRaw<RankedNoteLink[]>(statement);
-    await limitStatement();
     const allowed = await scope.recheck(rows.map(({ id }) => ({ type: 'note', id })));
     return { rows, allowed };
   }, { isolationLevel: 'ReadCommitted', maxWait: remaining() }).catch((error: unknown) => {
