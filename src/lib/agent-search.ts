@@ -3,7 +3,7 @@ import { prisma } from '@/lib/prisma';
 import { resolveSearchScope, searchCallerFromAppContext, type SearchCaller, type SearchScope } from './agent-search-scope';
 import { stripHtmlToPlainText } from '@/lib/html-sanitizer';
 import { documentKey, fuseSearchResults, rankedMethods, responseBytes, SearchError, type RankedDocument, type SearchMethod, type SearchQuery, type SearchType } from './agent-search-query';
-import { searchLexical, vectorScope } from './agent-search-lexical';
+import { searchLexical, rankedNoteLinks, vectorScope } from './agent-search-lexical';
 import { searchVectors, vectorLimit } from './agent-search-vectors';
 import { hydrateWorkSources, issueUrl, searchSource, withoutCopiedNote } from './agent-search-sources';
 import type { SearchSourceKind } from './agent-search-scope';
@@ -45,6 +45,18 @@ async function hydrate(path: string, scope: SearchScope, selected: RankedDocumen
     ...sources.map(s => ({ id: s.sourceId, type: 'activity' as const, ...s })),
   ];
   return new Map(results.map(r => [documentKey(r), r]));
+}
+
+/** Run context needs only titles and links. Keep the same scope and final access check as a full page. */
+export async function searchNoteLinks(caller: SearchCaller, query: SearchQuery, workspaceSlug?: string | null, preferredProjectId?: string) {
+  const notes = { ...query, type: 'note' as const, mode: 'keyword' as const };
+  const scope = await resolveSearchScope(prisma, caller, notes);
+  const rows = await rankedNoteLinks(notes, scope, preferredProjectId);
+  const allowed = await scope.recheck(rows.map(({ id }) => ({ type: 'note', id })));
+  const path = `/${encodeURIComponent(workspaceSlug || caller.workspaceId)}`;
+  return rows.filter(row => allowed.has(`note:${row.id}`)).map(row => ({
+    ...row, title: row.title.slice(0, 300), url: `${path}/notes/${encodeURIComponent(row.id)}`,
+  }));
 }
 
 /** Search for an app token: its user, workspace and scopes. */

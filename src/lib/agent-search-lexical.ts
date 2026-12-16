@@ -333,3 +333,16 @@ export async function searchLexical(query: SearchQuery, scope: SearchScope, offs
     return { ...row, methods, matchType: row.exactIdentifier || single === 'exact' ? 'exact' : methods.includes('keyword') ? 'keyword' : 'fuzzy' };
   });
 }
+
+/** Prefer the issue's project before limiting, without filtering out other readable Notes or fetching excerpts. */
+export async function rankedNoteLinks(query: SearchQuery, scope: SearchScope, preferredProjectId?: string) {
+  const matches = lexicalQuery(query, scope, 0, null);
+  const [, rows] = await prisma.$transaction([
+    prisma.$executeRaw`SET LOCAL jit = off`,
+    prisma.$queryRaw<Array<{ id: string; projectId: string | null; title: string; score: number }>>(sql`
+      SELECT id, n."projectId", n.title, score FROM (${matches}) ranked JOIN "Note" n USING (id)
+      ORDER BY (n."projectId" = ${preferredProjectId ?? null}) IS TRUE DESC, "exactIdentifier" DESC, score DESC, id
+      LIMIT ${query.limit}`),
+  ]);
+  return rows;
+}

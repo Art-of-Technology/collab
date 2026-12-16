@@ -981,7 +981,7 @@ function relatedQuery(title: string, description: string | null) {
 /**
  * Up to five Notes related to an issue the caller has just been allowed to read: titles and links, no snippet. Read
  * through the one search service as the caller, so its token's scopes, its seat's project and its current Note access
- * apply. The issue's project comes first; a Note found by both lookups is listed once. A lookup that fails or takes more
+ * apply. The issue's project comes first in one ranking of readable Notes. A lookup that fails or takes more
  * than 250 ms leaves the list empty and says why: the rest of the handoff never waits for it.
  */
 async function relatedNotesFor(context: Caller, issue: { projectId: string; title: string; description: string | null }):
@@ -996,21 +996,14 @@ async function relatedNotesFor(context: Caller, issue: { projectId: string; titl
       const { relatedNoteCandidates } = await import('@/lib/agent-search-related');
       const caller: SearchCaller = context.token ? { kind: 'token', userId: context.user.id, workspaceId: context.workspace.id, scopes: [...context.token.scopes] }
         : { kind: 'session', userId: context.user.id, workspaceId: context.workspace.id };
-      const options = { workspaceSlug: context.workspace.slug };
-      return Promise.all([
-        // A seat of another project may not search this one: it gets its own project's Notes only.
-        relatedNoteCandidates(caller, text, { ...options, projectId: issue.projectId, limit: RELATED_NOTES })
-          .catch(error => { if (error?.code === 'project_not_found') return []; throw error; }),
-        relatedNoteCandidates(caller, text, { ...options, limit: RELATED_NOTES * 2 }),
-      ]);
+      return relatedNoteCandidates(caller, text, {
+        workspaceSlug: context.workspace.slug, preferredProjectId: issue.projectId, limit: RELATED_NOTES,
+      });
     })();
     lookup.catch(() => undefined);
     const found = await Promise.race([lookup, new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), RELATED_NOTES_MS); })]);
     if (found === 'timeout') return none('timeout');
-    const [local, wide] = found;
-    const urls = new Set<string>();
-    const relatedNotes = [...local, ...wide.filter(note => note.projectId === issue.projectId), ...wide.filter(note => note.projectId !== issue.projectId)]
-      .filter(note => !urls.has(note.url) && !!urls.add(note.url)).slice(0, RELATED_NOTES).map(note => ({ title: note.title, url: note.url }));
+    const relatedNotes = found.map(({ title, url }) => ({ title, url }));
     return { relatedNotes, relatedSearch: { mode: 'keyword', fallback: false, reason: null } };
   } catch (error) {
     // Search's own refusals (a missing scope, a retired seat, access that changed) name themselves; anything else is unavailable.

@@ -380,7 +380,7 @@ test('run context: what a fresh session needs to work an issue, in one read', as
     const reply = await relatedOf(readerToken, orbit);
     assert.equal(reply.relatedNotes.length, 5, JSON.stringify(reply.relatedNotes));
     for (const row of reply.relatedNotes) assert.deepEqual(Object.keys(row).sort(), ['title', 'url']);
-    // The project's Notes, found by both lookups, are listed once and first.
+    // The project’s Notes are listed once and first.
     assert.equal(new Set(reply.relatedNotes.map(row => row.url)).size, 5);
     assert.deepEqual(reply.relatedNotes.slice(0, 2).map(row => row.url).sort(), [url('cnoteorbita1'), url('cnoteorbita2')]);
     assert.deepEqual(reply.relatedNotes.map(row => row.title), Array(5).fill('Orbit decision'));
