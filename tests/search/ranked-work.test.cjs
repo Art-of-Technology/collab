@@ -2,7 +2,7 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { resolve } = require('node:path');
-const { Prisma } = require('@prisma/client');
+const { Prisma, PrismaClient } = require('@prisma/client');
 const { seed, services, queryCases, expectedIds, p95Ms, controlAfter, related } = require('./workspace-fixture.cjs');
 const { load } = require('../security/helpers.cjs');
 
@@ -191,6 +191,39 @@ test('Given Orbit decision, when a verified session or a run asks for related No
   assert.deepEqual(ids(page).slice(0, 5), expectedIds.typo);
   const revoked = { kind: 'session', userId: 'stranger', workspaceId: 'w' };
   await assert.rejects(relatedNotes.relatedNoteCandidates(revoked, related.query), { status: 403 });
+});
+
+test('A blocked related Note ranking times out in PostgreSQL and releases the only connection', async t => {
+  const client = new PrismaClient({ datasourceUrl: db.url + '&connection_limit=1' });
+  t.after(() => client.$disconnect());
+  const { service, query } = withProvider(client, () => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  const settings = () => client.$queryRaw`SELECT pg_backend_pid() AS pid, current_setting('statement_timeout') AS timeout`;
+  const before = await settings();
+  await db.prisma.$transaction(async tx => {
+    await tx.$executeRaw`LOCK TABLE "Note" IN ACCESS EXCLUSIVE MODE`;
+    const lookup = notes.relatedNoteCandidates(session, related.query, { deadline: Date.now() + 250 });
+    const waiting = () => tx.$queryRaw`SELECT pid FROM pg_locks WHERE relation = '"Note"'::regclass AND NOT granted`;
+    // Observe the blocked statement first. Keep the table locked until the same backend is usable again.
+    const end = Date.now() + 1000;
+    let blocked;
+    do {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      blocked = await waiting();
+    } while (!blocked.length && Date.now() < end);
+    assert.deepEqual(blocked, [{ pid: before[0].pid }]);
+    await assert.rejects(Promise.race([lookup, new Promise(resolve => setTimeout(resolve, 1000))]), { code: 'timeout' });
+    assert.deepEqual(await waiting(), []);
+    assert.deepEqual(await settings(), before);
+  });
+});
+
+test('An expired related Note lookup cannot start a fresh search', async () => {
+  const { service, query } = provider(() => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  await assert.rejects(notes.relatedNoteCandidates(session, related.query, { deadline: Date.now() - 1 }), { code: 'timeout' });
 });
 
 test('Related Notes prefer the issue project before limiting and do not spend the page budget on excerpts', async () => {

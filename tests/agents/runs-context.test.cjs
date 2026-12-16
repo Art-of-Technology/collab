@@ -459,9 +459,12 @@ test('run context: what a fresh session needs to work an issue, in one read', as
     assert.deepEqual(reply.relatedSearch, keyword);
     // The lookup asks for keyword Notes only, with the issue's words and the caller's own token.
     const asked = [];
+    const started = Date.now();
     const spy = await direct(runsWith({ relatedNoteCandidates: async (...args) => { asked.push(JSON.parse(JSON.stringify(args))); return []; } }), orbit);
     assert.deepEqual(spy.relatedSearch, keyword);
     assert.equal(asked.length, 1, 'rank related Notes once per context read');
+    const { deadline } = asked[0][2];
+    assert.ok(deadline >= started + runs.RELATED_NOTES_MS && deadline <= Date.now() + runs.RELATED_NOTES_MS);
     for (const [who] of asked) assert.deepEqual(who, { kind: 'token', userId: devA.userId, workspaceId: 'w', scopes: caller.token.scopes });
     assert.ok(asked.every(([, text]) => /\borbit\b/i.test(text) && /\bdecision\b/i.test(text) && !/strong|<p>/i.test(text)), JSON.stringify(asked));
   });
