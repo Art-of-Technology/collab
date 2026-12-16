@@ -1927,9 +1927,13 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
         const service = loadRunners(renewalClock(now), loadTokens(renewalClock(now, issuedAt)));
         return (await service.fetchSeats(box.credential, have)).seats.find(row => row.id === ada.id);
       };
-      const first = await poll(stamp + 1000, stamp + offset);
-      if (offset > 0) assert.ok(first.token);
-      else assert.deepEqual([first.tokenId, first.expiresAt, first.token, first.problem], [null, null, undefined, 'handoff_unavailable']);
+      const issuedAt = stamp + offset;
+      const first = await poll(stamp + 500, issuedAt);
+      if (offset > 0) {
+        assert.ok(first.token);
+        const { createdAt } = await prisma.appToken.findUniqueOrThrow({ where: { id: first.tokenId }, select: { createdAt: true } });
+        assert.equal(createdAt.getTime(), issuedAt);
+      } else assert.deepEqual([first.tokenId, first.expiresAt, first.token, first.problem], [null, null, undefined, 'handoff_unavailable']);
       const last = await poll(stamp + 2000);
       const live = await prisma.appToken.findMany({ where: { runnerId, userId: ada.userId, isRevoked: false },
         select: { id: true, tokenExpiresAt: true } });
