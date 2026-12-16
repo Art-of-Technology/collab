@@ -67,7 +67,7 @@ function replay(id, input) {
     delete state.holds[sequence];
   }
 
-  function decide(step, lead) {
+  function decide(step, lead, remaining) {
     const { at, use = 'primary', runner = claim.runner, generation = claim.generation } = step;
     if (state.complete) return {};
     if (state.wait?.cause === 'uncertain') {
@@ -88,21 +88,29 @@ function replay(id, input) {
       return { cause: 'claim', next: 'checkout' };
     }
 
-    const { capacity = input.primaryCapacity ?? cap } = step;
+    if (state.quota) {
+      if (typeof state.quota.next === 'number' && at < state.quota.next) return state.quota;
+      if (!Number.isFinite(step.capacity)) return { cause: 'quota', next: 'capacity update' };
+      state.quota = null;
+    }
     const fallback = use === 'fallback' || (input.primaryCapacity < cost);
     const route = fallback ? 'fallback' : 'primary';
     if (at < state.cooldown[route]) return { cause: 'outage', next: state.cooldown[route] };
     const bound = fallback ? eligibleFallback(input, at) : cost;
-    if (!Number.isSafeInteger(bound) || bound <= 0 || (fallback && bound > available())) return { cause: 'no-route', next: 'revalidate' };
-    if (!fallback && (!Number.isFinite(capacity) || capacity < bound || available() < bound)) {
-      const next = step.reset ?? input.reset;
-      if (!waitingSince) state.reset = next;
-      return { cause: 'quota', next: next ?? 'capacity update' };
+    if (!Number.isSafeInteger(bound) || bound <= 0 ||
+        (fallback && (bound > available() || remaining.fallback < bound))) {
+      return { cause: 'no-route', next: 'revalidate' };
+    }
+    if (!fallback && (!Number.isFinite(remaining.primary) || remaining.primary < bound || available() < bound)) {
+      const wait = { cause: 'quota', next: step.reset ?? input.reset ?? 'capacity update' };
+      if (candidates.length === 1) state.quota = wait;
+      return wait;
     }
 
     // The check and reservation form one synchronous admission. Holds
     // survive dropped replies and are settled only by their own receipt.
     const sequence = rows.length + 1;
+    remaining[route] -= bound;
     state.holds[sequence] = bound;
     assert.ok(available() >= 0);
     state.attempts++;
@@ -125,10 +133,12 @@ function replay(id, input) {
     for (const [sequence, actual] of step.settle ?? []) settle(sequence, actual);
     // One batch is a simultaneous arrival. Developers have no protected
     // place. Ties retain arrival order. Every batch requests fresh turns.
+    const { capacity = input.primaryCapacity ?? cap } = step;
+    const remaining = { primary: capacity, fallback: (input.fallback ?? {}).capacity ?? defaults.fallback.capacity };
     const age = lead => waitingSince?.[lead] ?? Infinity;
     for (const lead of [...candidates].sort((a, b) => age(a) - age(b))) {
       if (candidates.length > 1) state.attempts = 0;
-      const decision = step.at < state.reset ? { cause: 'quota', next: state.reset } : decide(step, lead);
+      const decision = decide(step, lead, remaining);
       const { cause = null, next = null, starts = 0, effectCount = 0 } = decision;
       const sequence = rows.length + 1;
       const eventId = id + '-' + sequence;
