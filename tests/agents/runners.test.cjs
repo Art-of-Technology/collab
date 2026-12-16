@@ -998,6 +998,58 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     }
   });
 
+  for (const [state, outcome] of [['running', 'renewed'], ['waiting', 'renewed'], ['running', 'finished'], ['waiting', 'ineligible']]) {
+    await t.test(`a returning owner's ${state} trial is ${outcome} during recovery`, async t => {
+      const { credential, runnerId, tokenId, start } = await trialAtCheckout(t);
+      const { run } = await start();
+      await prisma.agentRun.update({ where: { id: run.id }, data: { state } });
+      const deadline = run.leaseUntil.getTime();
+      let now = deadline - 1;
+      const timed = loadRunners(class extends Date {
+        constructor(value = now) { super(value); }
+        static now() { return now; }
+      }, { createAgentToken: async input => {
+        if (now > deadline) return tokens.createAgentToken(input);
+        now = deadline + 1;
+        try { return await tokens.createAgentToken(input); }
+        finally {
+          await prisma.agentRun.update({ where: { id: run.id }, data: outcome === 'finished'
+            ? { state: 'finished', endedAt: new Date(now) } : { leaseUntil: new Date(now + 60_000) } });
+          if (outcome === 'ineligible') await setTrialOwnerActive(false);
+        }
+      } });
+      await setTrialOwnerActive(false);
+      t.after(() => setTrialOwnerActive(true));
+      const reply = await afterRead(prisma.agentSeat, 'findMany', () => now < deadline && setTrialOwnerActive(true),
+        () => timed.fetchSeats(credential, [], { rooms: [{ seat: ada.id, room: 80, program: 'test' }] }));
+      assert.equal(now, deadline + 1);
+      assert.deepEqual(Array.from(reply.refused), [ada.id]);
+      assert.ok(reply.runner.trial.usedAt);
+      const renewed = outcome === 'renewed';
+      assert.deepEqual(Array.from(reply.seats, s => [s.id, s.ownerId, s.problem]), renewed ? [[ada.id, lvMember, undefined]] : []);
+      assert.equal(await prisma.appToken.count({ where: { runnerId } }), renewed ? 2 : 1);
+      if (renewed) {
+        assert.notEqual(reply.seats[0].tokenId, tokenId);
+        assert.equal(await me(reply.seats[0].token), 200);
+      }
+    });
+  }
+
+  await t.test('repeated lease changes stop recovery without reporting a live trial as finished', async t => {
+    const { credential, runnerId, start } = await trialAtCheckout(t);
+    const { run } = await start();
+    const setLease = leaseUntil => prisma.agentRun.update({ where: { id: run.id }, data: { leaseUntil } });
+    let attempts = 0;
+    const client = loadRunners(Date, { createAgentToken: async input => {
+      assert.ok(++attempts <= 3);
+      await setLease(new Date(0));
+      try { return await tokens.createAgentToken(input); }
+      finally { await setLease(run.leaseUntil); }
+    } });
+    await assert.rejects(client.fetchSeats(credential, []), { code: 'handoff_unavailable', status: 503 });
+    assert.equal(await prisma.appToken.count({ where: { runnerId } }), 1);
+  });
+
   for (const phase of ['renewal', 'replacement', 'held reply', 'new reply', 'last renewal', 'last replacement']) {
     await testLeaseRenewal(`a live extension during the ${phase} read survives the original deadline`, async ({ tokenId, run, fetchSeat, beginRead, extend, offset }) => {
       const renewing = phase.endsWith('renewal');
@@ -1185,6 +1237,38 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     assert.equal(await me(replacement.token), 200);
     assert.equal(await me(fresh.token), 200);
     assert.equal(await me(replacement.token), 401);
+  });
+
+  for (const offset of [0, -10]) await t.test(`a trial rejects a ${offset ? 'backdated' : 'tied'} creation time at insertion`, async t => {
+    const { credential, runnerId, start, tokenId, token, refresh } = await trialAtCheckout(t);
+    await start();
+    const deadline = new Date(Date.now() + 86_400_000);
+    const { createdAt } = await prisma.appToken.update({ where: { id: tokenId }, data: { tokenExpiresAt: deadline } });
+    let now = createdAt.getTime() + 1000;
+    class Clock extends Date {
+      constructor(value = now) { super(value); }
+      static now() { return now; }
+    }
+    const issuer = loadTokens(Clock);
+    let withheld;
+    const timed = loadRunners(Clock, { createAgentToken: async input => {
+      withheld = await issuer.createAgentToken({ ...input, seat: async (...args) => {
+        const prior = await input.seat(...args);
+        now = createdAt.getTime() + offset;
+        return prior;
+      } });
+      return withheld;
+    } });
+    const reply = await timed.fetchSeats(credential, [tokenId]);
+    assert.deepEqual(Array.from(reply.seats, s => [s.problem, s.tokenId, s.expiresAt, s.token]),
+      [['shorter_renewal', tokenId, deadline, undefined]]);
+    assert.equal(await me(withheld.token), 401);
+    assert.deepEqual(await prisma.appToken.findMany({ where: { runnerId, isRevoked: false }, select: { id: true, tokenExpiresAt: true } }),
+      [{ id: tokenId, tokenExpiresAt: deadline }]);
+    const [, retry] = await refresh();
+    assert.equal(await me(token), 200);
+    assert.equal(await me(retry.seats[0].token), 200);
+    assert.equal(await me(token), 401);
   });
 
   for (const claimed of [true, false]) await t.test(`a shorter renewal issued after adoption is withdrawn with a ${claimed ? 'stale' : 'missing'} held ID`, async t => {
@@ -1499,8 +1583,9 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
   };
   const fetchAda = async (box, have = []) => (await ask(box.credential, have))[1].seats.find(row => row.id === ada.id);
 
-  for (const kind of ['trial', 'personal', 'company']) for (const lock of ['token', 'account']) {
+  for (const kind of ['trial', 'personal', 'company']) for (const lock of ['token', 'account', 'timeout']) {
     const scenario = lock === 'token' ? 'a failed retirement blocks first use only on a trial and can be retried'
+      : lock === 'timeout' ? 'a retirement rolled back at commit blocks only trial adoption and can be retried'
       : 'only a trial replacement waits for the locked seat account';
     await t.test(`${kind} runner: ${scenario}`, async t => {
       const trial = kind === 'trial' ? await trialAtCheckout(t) : null;
@@ -1513,16 +1598,23 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
       const replacement = await fetchAda(box, [held.tokenId]);
       assert.notEqual(replacement.tokenId, held.tokenId);
 
+      let retired, timeout;
       const firstUse = await prisma.$transaction(async tx => {
         if (lock === 'account') await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${ada.userId} FOR UPDATE`;
-        else await tx.$queryRaw`SELECT id FROM "AppToken" WHERE id = ${held.tokenId} FOR UPDATE`;
+        if (lock === 'token') await tx.$queryRaw`SELECT id FROM "AppToken" WHERE id = ${held.tokenId} FOR UPDATE`;
         const transact = prisma.$transaction;
-        prisma.$transaction = (operation, ...options) => transact.call(prisma, async auth => {
+        prisma.$transaction = (operation, ...options) => lock === 'timeout' ? transact.call(prisma, async auth => {
+          const result = await operation(auth);
+          retired = (await auth.appToken.findUniqueOrThrow({ where: { id: held.tokenId } })).isRevoked;
+          await new Promise(resolve => setTimeout(resolve, 350));
+          return result;
+        }, { timeout: 300 }).catch(error => { timeout = error.code; throw error; }) : transact.call(prisma, async auth => {
           await auth.$executeRaw`SET LOCAL lock_timeout = '100ms'`;
           return operation(auth);
         }, ...options);
         try { return await seatResponse(replacement.token); } finally { prisma.$transaction = transact; }
       });
+      if (lock === 'timeout') assert.deepEqual([retired, timeout], [true, 'P2028']);
       assert.equal(firstUse.status, trial ? 500 : 200);
       if (trial) assert.deepEqual(await firstUse.json(), { error: 'server_error', error_description: 'Internal server error during authentication' });
       assert.equal(await me(held.token), !trial && lock === 'account' ? 401 : 200);

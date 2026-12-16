@@ -274,18 +274,17 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userI
   if (adoptedTokens.has(id)) return 'current';
 
   const expiredDuringWrite = new Error('Runner renewal expired during adoption');
+  const current = { where: { id, runnerId, userId, accessToken, tokenExpiresAt, createdAt: token.createdAt, isRevoked: false }, select: { id: true } };
+  let ordinaryRetirement = false;
   const result = await prisma.$transaction(async tx => {
     // Only a replacement competes with a renewal. The initial token must leave
     // the seat account available until checkout takes its own locks in order.
     const older = { runnerId, userId, isRevoked: false, createdAt: { lt: token.createdAt } };
     const replacing = await tx.appToken.findFirst({ where: older, select: { id: true } });
-    const trial = replacing && await tx.agentRunner.findFirst({ where: { id: runnerId, trialSeatId: { not: null } }, select: { id: true } });
+    const runner = replacing && await tx.agentRunner.findUnique({ where: { id: runnerId }, select: { trialSeatId: true } });
+    const trial = runner?.trialSeatId != null;
     if (trial && !(await tx.$queryRaw<unknown[]>`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`).length) return 'invalid';
-    const current = await tx.appToken.findUnique({
-      where: { id, runnerId, userId, accessToken, tokenExpiresAt, createdAt: token.createdAt, isRevoked: false },
-      select: { id: true },
-    });
-    if (!current) return 'invalid';
+    if (!await tx.appToken.findUnique(current)) return 'invalid';
     if (expired()) return 'expired';
     if (replacing) {
       // A shorter trial replacement can expire at commit while the original is still usable.
@@ -296,23 +295,19 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userI
         await tx.appToken.updateMany({ where: { id, runnerId, userId, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
         return 'shorter';
       }
-      try {
-        await tx.appToken.updateMany({
-          where: older,
-          data: { isRevoked: true, revokedAt: new Date() },
-        });
-      } catch (error) {
-        if (trial) throw error;
-        // Keep a valid connection usable and retry retirement on its next request.
-        return 'retry';
-      }
+      ordinaryRetirement = runner?.trialSeatId === null;
+      await tx.appToken.updateMany({
+        where: older,
+        data: { isRevoked: true, revokedAt: new Date() },
+      });
       // Roll back the retirement if the replacement expired while the write waited.
       if (expired()) throw expiredDuringWrite;
     }
     return 'adopted';
-  }).catch(error => {
-    if (error !== expiredDuringWrite) throw error;
-    return 'expired';
+  }).catch(async error => {
+    if (error === expiredDuringWrite) return 'expired';
+    if (!ordinaryRetirement) throw error;
+    return await prisma.appToken.findUnique(current) ? 'retry' : 'invalid';
   });
   if (result === 'invalid') return 'invalid';
   if (result === 'expired' || expired()) return 'expired';

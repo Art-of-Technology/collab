@@ -468,7 +468,6 @@ export async function fetchSeats(credential: string, have: string[],
   let seats = await readSeats();
   const notStored: string[] = [], runsNotStored: string[] = [];
   let issuedTrialTokenId: string | null = null;
-  let missedLease = false;
   const revokeTrialToken = async (id: string) => prisma.appToken.updateMany({
     where: { id, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() },
   });
@@ -516,6 +515,7 @@ export async function fetchSeats(credential: string, have: string[],
             const live = await tx.appToken.findMany({ where: { runnerId: runner.id, userId: account.id, isRevoked: false },
               orderBy: { createdAt: 'desc' }, select: { id: true, createdAt: true, tokenExpiresAt: true } });
             let spare = kept?.id;
+            let latest: Date | undefined;
             if (trialSeatId && kept && live.some(row => row.id !== spare)) {
               // The runner may have adopted the newer answer since the list was read.
               // Lock the claimed token before deciding whether the newer one can be pruned.
@@ -527,7 +527,8 @@ export async function fetchSeats(credential: string, have: string[],
             if (trialSeatId) {
               const at = new Date();
               const usable = live.filter(row => row.tokenExpiresAt && row.tokenExpiresAt > at);
-              if (usable.length && usable[0].createdAt >= at) {
+              latest = usable[0]?.createdAt;
+              if (latest && latest >= at) {
                 if (!usable.some(row => row.id === spare)) kept = undefined;
                 throw new HandoffError('shorter_renewal', 'The renewal must follow the previous token', 409);
               }
@@ -541,33 +542,38 @@ export async function fetchSeats(credential: string, have: string[],
             if (trialSeatId && (seat.id !== trialSeatId || !(await trialDelivery(tx, runner.id, trialSeatId)).deliver)) {
               throw new HandoffError('runner_trial_used', 'This trial has finished', 409);
             }
-            return trialSeatId ? live.find(row => row.id === spare) : undefined;
+            return trialSeatId ? { original: live.find(row => row.id === spare), latest } : undefined;
           } });
         // `problem` names why no token was made this time (its member is switched off, or the seat changed); the next ask tries again.
-        if (trialSeatId && !minted.error && minted.id) {
-          const original = minted.seat;
-          if (original?.tokenExpiresAt && minted.expiresAt < original.tokenExpiresAt) {
+        if (!minted.error && minted.id && minted.seat) {
+          issuedTrialTokenId = minted.id;
+          const { original, latest } = minted.seat;
+          if ((original?.tokenExpiresAt && minted.expiresAt < original.tokenExpiresAt) ||
+            (latest && !await prisma.appToken.count({ where: { id: minted.id, runnerId: runner.id, userId, isRevoked: false,
+              createdAt: { gt: latest }, tokenExpiresAt: minted.expiresAt } }))) {
             await revokeTrialToken(minted.id);
-            const usable = have.includes(original.id) && original.tokenExpiresAt > new Date() ? original : undefined;
-            answer.push({ ...holding(usable), problem: 'shorter_renewal' });
+            issuedTrialTokenId = null;
+            const current = original && have.includes(original.id) ? await prisma.appToken.findUnique({
+              where: { id: original.id, runnerId: runner.id, userId, isRevoked: false },
+              select: { id: true, tokenExpiresAt: true },
+            }) : null;
+            answer.push({ ...holding(current?.tokenExpiresAt && current.tokenExpiresAt > new Date() ? current : undefined), problem: 'shorter_renewal' });
             continue;
           }
-          issuedTrialTokenId = minted.id;
         }
         answer.push(minted.error ? { ...holding(kept), problem: minted.error }
           : { ...seat, tokenId: minted.id, expiresAt: minted.expiresAt, token: minted.token });
       } catch (error) {
         if (!(error instanceof HandoffError) || error.code === 'runner_refused') throw error;
-        if (error.code === 'runner_trial_used') missedLease = true;
-        if (error.code !== 'owner_inactive') answer.push({ ...holding(kept), problem: error.code });
+        if (error.code !== 'owner_inactive' && error.code !== 'runner_trial_used') answer.push({ ...holding(kept), problem: error.code });
       }
     }
     return answer;
   };
-  // A finished trial can report its program without preparing another seat.
-  let answer = deliver ? await prepareSeats() : [];
-  let trial;
+  let answer, trial;
   try {
+    // A finished trial can report its program without preparing another seat.
+    answer = deliver ? await prepareSeats() : [];
     // The runner and its person are asked again on their rows, as for a token: a runner removed or replaced, or a
     // person switched off, since this ask began stores nothing.
     if (report.state || report.rooms?.length || report.ended?.length) await prisma.$transaction(async tx => {
@@ -618,12 +624,13 @@ export async function fetchSeats(credential: string, have: string[],
       }).map(row => row.id));
       answer = answer.filter(row => eligible.has(row.id));
     }
-    trial = trialSeatId ? await trialDelivery(prisma, runner.id, trialSeatId, seats[0]) : null;
     // A renewal can commit after the earlier lease checks. Recover the seat without replaying the report.
-    if (trialSeatId && trial?.deliver && (missedLease || !answer.length)) {
+    for (let retries = 0; trialSeatId; retries++) {
+      trial = await trialDelivery(prisma, runner.id, trialSeatId, seats[0]);
+      if (!trial.deliver || answer.length) break;
+      if (retries === 2) throw new HandoffError('handoff_unavailable', 'The trial seat changed during refresh', 503);
       if (!seats.length) seats = await readSeats();
       answer = await prepareSeats();
-      trial = await trialDelivery(prisma, runner.id, trialSeatId, seats[0]);
     }
   } catch (error) {
     if (issuedTrialTokenId) await revokeTrialToken(issuedTrialTokenId).catch(() => undefined);
