@@ -1,0 +1,507 @@
+{
+  "contract": "RouteObservation@1",
+  "defaults": {"clock":"2030-01-01T23:00:00Z","cap":10,"holds":0,"candidates":["Collab"],"cost":2,"claim":{"runner":"r1","generation":1,"expires":4000},"route":{"scope":"shared","program":"runner","model":"small","revision":1,"policy":1},"fallback":{"scope":"shared","program":"runner","model":"small","revision":1,"policy":1,"approved":true,"held":false,"cost":2,"capacity":2,"freshUntil":100,"receipt":{"scope":"shared","program":"runner","model":"small","revision":1,"policy":1,"status":"validated","expires":100}}},
+  "cases": [
+    {
+      "group": "race",
+      "id": "last-turns",
+      "input": {
+        "cap": 7,
+        "holds": 1,
+        "candidates": ["Developer","Developer2","Collab","Stech"],
+        "waitingSince": {"Stech":-10,"Collab":-20},
+        "reset": 3600,
+        "steps": [
+          {"at":0},
+          {"at":1,"settle":[[1,1],[1,1],[2,1]]},
+          {"at":2,"settle":[[5,0]]}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":"primary","claim":"r1/1","cause":null,"owner":null,"nextCheck":null,"attempts":1,"starts":1,"effectCount":1},
+        {"at":0,"lead":"Stech","route":"primary","claim":"r1/1","cause":null,"owner":null,"nextCheck":null,"attempts":1,"starts":1,"effectCount":1},
+        {"at":0,"lead":"Developer","route":"primary","claim":"r1/1","cause":null,"owner":null,"nextCheck":null,"attempts":1,"starts":1,"effectCount":1},
+        {"at":0,"lead":"Developer2","route":null,"claim":"r1/1","cause":"quota","owner":"Stech Lead","nextCheck":"2030-01-02T00:00:00.000Z","attempts":0,"starts":0,"effectCount":0},
+        {"at":1,"lead":"Collab","route":"primary","claim":"r1/1","cause":null,"owner":null,"nextCheck":null,"attempts":1,"starts":1,"effectCount":1},
+        {"at":1,"lead":"Stech","route":null,"claim":"r1/1","cause":"quota","owner":"Stech Lead","nextCheck":"2030-01-02T00:00:00.000Z","attempts":0,"starts":0,"effectCount":0},
+        {"at":1,"lead":"Developer","route":null,"claim":"r1/1","cause":"quota","owner":"Stech Lead","nextCheck":"2030-01-02T00:00:00.000Z","attempts":0,"starts":0,"effectCount":0},
+        {"at":1,"lead":"Developer2","route":null,"claim":"r1/1","cause":"quota","owner":"Stech Lead","nextCheck":"2030-01-02T00:00:00.000Z","attempts":0,"starts":0,"effectCount":0},
+        {"at":2,"lead":"Stech","route":"primary","claim":"r1/1","cause":null,"owner":null,"nextCheck":null,"attempts":1,"starts":1,"effectCount":1},
+        {"at":2,"lead":"Collab","route":null,"claim":"r1/1","cause":"quota","owner":"Stech Lead","nextCheck":"2030-01-02T00:00:00.000Z","attempts":0,"starts":0,"effectCount":0},
+        {"at":2,"lead":"Developer","route":null,"claim":"r1/1","cause":"quota","owner":"Stech Lead","nextCheck":"2030-01-02T00:00:00.000Z","attempts":0,"starts":0,"effectCount":0},
+        {"at":2,"lead":"Developer2","route":null,"claim":"r1/1","cause":"quota","owner":"Stech Lead","nextCheck":"2030-01-02T00:00:00.000Z","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": [],
+      "ledger": [[0,7],[2,5],[2,5]]
+    },
+    {
+      "group": "race",
+      "id": "older-second",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "candidates": ["Developer","Collab","Stech"],
+        "waitingSince": {"Collab":-1,"Stech":-5},
+        "reset": 3600,
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Stech","route":"primary","claim":"r1/1","cause":null,"owner":null,"nextCheck":null,"attempts":1,"starts":1,"effectCount":1},
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"quota","owner":"Stech Lead","nextCheck":"2030-01-02T00:00:00.000Z","attempts":0,"starts":0,"effectCount":0},
+        {"at":0,"lead":"Developer","route":null,"claim":"r1/1","cause":"quota","owner":"Stech Lead","nextCheck":"2030-01-02T00:00:00.000Z","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": [],
+      "ledger": [[0,3]]
+    },
+    {
+      "group": "fallback",
+      "id": "matching",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "primaryCapacity": 0,
+        "fallback": {},
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":"fallback","claim":"r1/1","cause":null,"owner":null,"nextCheck":null,"attempts":1,"starts":1,"effectCount":1}
+      ],
+      "observations": []
+    },
+    {
+      "group": "fallback",
+      "id": "expired",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "primaryCapacity": 0,
+        "fallback": {"receipt":{"expires":0}},
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "fallback",
+      "id": "rejected",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "primaryCapacity": 0,
+        "fallback": {"receipt":{"status":"rejected"}},
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "fallback",
+      "id": "held",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "primaryCapacity": 0,
+        "fallback": {"held":true},
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "fallback",
+      "id": "scope",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "primaryCapacity": 0,
+        "fallback": {"scope":"other","receipt":{"scope":"other"}},
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "fallback",
+      "id": "unknown-cost",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "primaryCapacity": 0,
+        "fallback": {"cost":null},
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "fallback",
+      "id": "no-receipt",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "primaryCapacity": 0,
+        "fallback": {"receipt":null},
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "fallback",
+      "id": "wrong-receipt",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "primaryCapacity": 0,
+        "fallback": {"receipt":{"scope":"other"}},
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "fallback",
+      "id": "changed",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "primaryCapacity": 0,
+        "fallback": {"revision":2},
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "fallback",
+      "id": "policy",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "primaryCapacity": 0,
+        "fallback": {"policy":2},
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "fallback",
+      "id": "program",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "primaryCapacity": 0,
+        "fallback": {"program":"other"},
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "fallback",
+      "id": "model",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "primaryCapacity": 0,
+        "fallback": {"model":"other"},
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "fallback",
+      "id": "unapproved",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "primaryCapacity": 0,
+        "fallback": {"approved":false},
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "fallback",
+      "id": "stale",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "primaryCapacity": 0,
+        "fallback": {"freshUntil":0},
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "fallback",
+      "id": "exhausted",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "primaryCapacity": 0,
+        "fallback": {"capacity":0},
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "fallback",
+      "id": "unaffordable",
+      "input": {
+        "cap": 3,
+        "holds": 1,
+        "primaryCapacity": 0,
+        "fallback": {"cost":3,"capacity":3},
+        "steps": [
+          {"at":0}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "recovery",
+      "id": "restart-switch",
+      "input": {
+        "steps": [
+          {"at":0,"result":"transport","jitter":9},
+          {"at":34,"restart":true},
+          {"at":35,"use":"fallback","result":"transport","jitter":-2},
+          {"at":154,"restart":true},
+          {"at":155,"result":"transport"},
+          {"at":200,"restart":true,"use":"fallback"}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":"primary","claim":"r1/1","cause":"transport","owner":"Stech Lead","nextCheck":"2030-01-01T23:00:35.000Z","attempts":1,"starts":1,"effectCount":0},
+        {"at":34,"lead":"Collab","route":null,"claim":"r1/1","cause":"transport","owner":"Stech Lead","nextCheck":"2030-01-01T23:00:35.000Z","attempts":1,"starts":0,"effectCount":0},
+        {"at":35,"lead":"Collab","route":"fallback","claim":"r1/1","cause":"transport","owner":"Stech Lead","nextCheck":"2030-01-01T23:02:35.000Z","attempts":2,"starts":1,"effectCount":0},
+        {"at":154,"lead":"Collab","route":null,"claim":"r1/1","cause":"transport","owner":"Stech Lead","nextCheck":"2030-01-01T23:02:35.000Z","attempts":2,"starts":0,"effectCount":0},
+        {"at":155,"lead":"Collab","route":"primary","claim":"r1/1","cause":"exhausted","owner":"Stech Lead","nextCheck":"incident","attempts":3,"starts":1,"effectCount":0},
+        {"at":200,"lead":"Collab","route":null,"claim":"r1/1","cause":"exhausted","owner":"Stech Lead","nextCheck":"incident","attempts":3,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "recovery",
+      "id": "provider-hint",
+      "input": {
+        "steps": [
+          {"at":0,"result":"transport","jitter":2,"retryAt":60},
+          {"at":32},
+          {"at":60}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":"primary","claim":"r1/1","cause":"transport","owner":"Stech Lead","nextCheck":"2030-01-01T23:01:00.000Z","attempts":1,"starts":1,"effectCount":0},
+        {"at":32,"lead":"Collab","route":null,"claim":"r1/1","cause":"transport","owner":"Stech Lead","nextCheck":"2030-01-01T23:01:00.000Z","attempts":1,"starts":0,"effectCount":0},
+        {"at":60,"lead":"Collab","route":"primary","claim":"r1/1","cause":null,"owner":null,"nextCheck":null,"attempts":2,"starts":1,"effectCount":1}
+      ],
+      "observations": []
+    },
+    {
+      "group": "recovery",
+      "id": "cooldown",
+      "input": {
+        "steps": [
+          {"at":0,"result":"outage"},
+          {"at":899,"restart":true},
+          {"at":900}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":"primary","claim":"r1/1","cause":"outage","owner":"Stech Lead","nextCheck":"2030-01-01T23:15:00.000Z","attempts":1,"starts":1,"effectCount":0},
+        {"at":899,"lead":"Collab","route":null,"claim":"r1/1","cause":"outage","owner":"Stech Lead","nextCheck":"2030-01-01T23:15:00.000Z","attempts":1,"starts":0,"effectCount":0},
+        {"at":900,"lead":"Collab","route":"primary","claim":"r1/1","cause":null,"owner":null,"nextCheck":null,"attempts":2,"starts":1,"effectCount":1}
+      ],
+      "observations": []
+    },
+    {
+      "group": "recovery",
+      "id": "alternate",
+      "input": {
+        "steps": [
+          {"at":0,"result":"outage"},
+          {"at":1,"use":"fallback"}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":"primary","claim":"r1/1","cause":"outage","owner":"Stech Lead","nextCheck":"2030-01-01T23:15:00.000Z","attempts":1,"starts":1,"effectCount":0},
+        {"at":1,"lead":"Collab","route":"fallback","claim":"r1/1","cause":null,"owner":null,"nextCheck":null,"attempts":2,"starts":1,"effectCount":1}
+      ],
+      "observations": []
+    },
+    {
+      "group": "recovery",
+      "id": "reset",
+      "input": {
+        "steps": [
+          {"at":0,"capacity":0,"reset":3600},
+          {"at":3599,"restart":true,"capacity":2},
+          {"at":3600,"capacity":0},
+          {"at":3601,"capacity":2}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"quota","owner":"Stech Lead","nextCheck":"2030-01-02T00:00:00.000Z","attempts":0,"starts":0,"effectCount":0},
+        {"at":3599,"lead":"Collab","route":null,"claim":"r1/1","cause":"quota","owner":"Stech Lead","nextCheck":"2030-01-02T00:00:00.000Z","attempts":0,"starts":0,"effectCount":0},
+        {"at":3600,"lead":"Collab","route":null,"claim":"r1/1","cause":"quota","owner":"Stech Lead","nextCheck":"capacity update","attempts":0,"starts":0,"effectCount":0},
+        {"at":3601,"lead":"Collab","route":"primary","claim":"r1/1","cause":null,"owner":null,"nextCheck":null,"attempts":1,"starts":1,"effectCount":1}
+      ],
+      "observations": []
+    },
+    {
+      "group": "recovery",
+      "id": "configuration",
+      "input": {
+        "steps": [
+          {"at":0,"result":"configuration"},
+          {"at":60,"restart":true}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":"primary","claim":"r1/1","cause":"configuration","owner":"Stech Lead","nextCheck":"revalidate","attempts":1,"starts":1,"effectCount":0},
+        {"at":60,"lead":"Collab","route":null,"claim":"r1/1","cause":"configuration","owner":"Stech Lead","nextCheck":"revalidate","attempts":1,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "recovery",
+      "id": "task",
+      "input": {
+        "steps": [
+          {"at":0,"result":"task"},
+          {"at":60,"restart":true}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":"primary","claim":"r1/1","cause":"task","owner":"Collab Lead","nextCheck":"task revision","attempts":1,"starts":1,"effectCount":0},
+        {"at":60,"lead":"Collab","route":null,"claim":"r1/1","cause":"task","owner":"Collab Lead","nextCheck":"task revision","attempts":1,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    },
+    {
+      "group": "recovery",
+      "id": "lost-applied",
+      "input": {
+        "steps": [
+          {"at":0,"result":"uncertain"},
+          {"at":1,"restart":true},
+          {"at":2,"receipt":"applied"}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":"primary","claim":"r1/1","cause":"uncertain","owner":"Collab Lead","nextCheck":"receipt","attempts":1,"starts":1,"effectCount":0},
+        {"at":1,"lead":"Collab","route":null,"claim":"r1/1","cause":"uncertain","owner":"Collab Lead","nextCheck":"receipt","attempts":1,"starts":0,"effectCount":0},
+        {"at":2,"lead":"Collab","route":null,"claim":"r1/1","cause":null,"owner":null,"nextCheck":null,"attempts":1,"starts":0,"effectCount":1}
+      ],
+      "observations": []
+    },
+    {
+      "group": "recovery",
+      "id": "lost-absent",
+      "input": {
+        "steps": [
+          {"at":0,"result":"uncertain"},
+          {"at":1,"restart":true},
+          {"at":2,"receipt":"absent"}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":"primary","claim":"r1/1","cause":"uncertain","owner":"Collab Lead","nextCheck":"receipt","attempts":1,"starts":1,"effectCount":0},
+        {"at":1,"lead":"Collab","route":null,"claim":"r1/1","cause":"uncertain","owner":"Collab Lead","nextCheck":"receipt","attempts":1,"starts":0,"effectCount":0},
+        {"at":2,"lead":"Collab","route":"primary","claim":"r1/1","cause":null,"owner":null,"nextCheck":null,"attempts":2,"starts":1,"effectCount":1}
+      ],
+      "observations": []
+    },
+    {
+      "group": "recovery",
+      "id": "recheck",
+      "input": {
+        "steps": [
+          {"at":0,"result":"transport","jitter":2},
+          {"at":32,"held":true},
+          {"at":33,"generation":2},
+          {"at":34,"runner":"r2"},
+          {"at":4000}
+        ]
+      },
+      "expected": [
+        {"at":0,"lead":"Collab","route":"primary","claim":"r1/1","cause":"transport","owner":"Stech Lead","nextCheck":"2030-01-01T23:00:32.000Z","attempts":1,"starts":1,"effectCount":0},
+        {"at":32,"lead":"Collab","route":null,"claim":"r1/1","cause":"held","owner":"Stech Lead","nextCheck":"release","attempts":1,"starts":0,"effectCount":0},
+        {"at":33,"lead":"Collab","route":null,"claim":"r1/1","cause":"claim","owner":"Stech Lead","nextCheck":"checkout","attempts":1,"starts":0,"effectCount":0},
+        {"at":34,"lead":"Collab","route":null,"claim":"r1/1","cause":"claim","owner":"Stech Lead","nextCheck":"checkout","attempts":1,"starts":0,"effectCount":0},
+        {"at":4000,"lead":"Collab","route":null,"claim":"r1/1","cause":"claim","owner":"Stech Lead","nextCheck":"checkout","attempts":1,"starts":0,"effectCount":0}
+      ],
+      "observations": []
+    }
+  ]
+}
