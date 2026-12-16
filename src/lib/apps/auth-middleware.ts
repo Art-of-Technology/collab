@@ -267,19 +267,20 @@ const adoptedTokens = new Set<string>();
  * the same seat account lock as `createAgentToken` before revoking older tokens for this runner and seat.
  * Cache successful adoptions per process so a later request can retry a failed revocation.
  */
-async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userId: string | null; tokenExpiresAt: Date | null; createdAt: Date }) {
-  const { id, runnerId, userId, accessToken, tokenExpiresAt } = token;
+async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; workspaceId: string | null; userId: string | null; tokenExpiresAt: Date | null; createdAt: Date }) {
+  const { id, runnerId, workspaceId, userId, accessToken, tokenExpiresAt } = token;
   const expired = () => tokenExpiresAt && tokenExpiresAt <= new Date();
   if (expired()) return 'expired';
   if (adoptedTokens.has(id)) return 'current';
 
   const expiredDuringWrite = new Error('Runner renewal expired during adoption');
-  const current = { where: { id, runnerId, userId, accessToken, tokenExpiresAt, createdAt: token.createdAt, isRevoked: false }, select: { id: true } };
-  let ordinaryRetirement = false;
+  const current = { where: { id, runnerId, workspaceId, userId, accessToken, tokenExpiresAt, createdAt: token.createdAt, isRevoked: false }, select: { id: true } };
+  const older = { runnerId, userId, isRevoked: false, createdAt: { lt: token.createdAt } };
+  let validating = false;
   const result = await prisma.$transaction(async tx => {
+    validating = true;
     // Only a replacement competes with a renewal. The initial token must leave
     // the seat account available until checkout takes its own locks in order.
-    const older = { runnerId, userId, isRevoked: false, createdAt: { lt: token.createdAt } };
     const replacing = await tx.appToken.findFirst({ where: older, select: { id: true } });
     const runner = replacing && await tx.agentRunner.findUnique({ where: { id: runnerId }, select: { trialSeatId: true } });
     const trial = runner?.trialSeatId != null;
@@ -295,7 +296,7 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userI
         await tx.appToken.updateMany({ where: { id, runnerId, userId, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
         return 'shorter';
       }
-      ordinaryRetirement = runner?.trialSeatId === null;
+      validating = false;
       await tx.appToken.updateMany({
         where: older,
         data: { isRevoked: true, revokedAt: new Date() },
@@ -306,8 +307,17 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userI
     return 'adopted';
   }).catch(async error => {
     if (error === expiredDuringWrite) return 'expired';
-    if (!ordinaryRetirement) throw error;
-    return await prisma.appToken.findUnique(current) ? 'retry' : 'invalid';
+    if (validating || !workspaceId || !userId || !tokenExpiresAt) throw error;
+    const ordinary = await prisma.agentRunner.findUnique({
+      where: { id: runnerId, workspaceId, removedAt: null, trialSeatId: null,
+        OR: [{ kind: 'company', ownerId: null }, { kind: 'person', ownerId: { not: null } }],
+        workspace: { systemAppTokens: { some: older } } },
+      select: { ownerId: true },
+    });
+    if (!ordinary) throw error;
+    const seat = { userId, ownerId: ordinary.ownerId ?? { not: null }, byRunner: true, retiredAt: null };
+    return await prisma.appToken.findUnique({ ...current, where: { ...current.where,
+      workspace: { agentSeats: { some: seat } } } }) ? 'retry' : 'invalid';
   });
   if (result === 'invalid') return 'invalid';
   if (result === 'expired' || expired()) return 'expired';

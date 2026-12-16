@@ -515,7 +515,6 @@ export async function fetchSeats(credential: string, have: string[],
             const live = await tx.appToken.findMany({ where: { runnerId: runner.id, userId: account.id, isRevoked: false },
               orderBy: { createdAt: 'desc' }, select: { id: true, createdAt: true, tokenExpiresAt: true } });
             let spare = kept?.id;
-            let latest: Date | undefined;
             if (trialSeatId && kept && live.some(row => row.id !== spare)) {
               // The runner may have adopted the newer answer since the list was read.
               // Lock the claimed token before deciding whether the newer one can be pruned.
@@ -524,11 +523,10 @@ export async function fetchSeats(credential: string, have: string[],
                   AND NOT "isRevoked" AND "tokenExpiresAt" > ${new Date()} FOR UPDATE`;
               spare = current?.id;
             }
-            if (trialSeatId) {
-              const at = new Date();
-              const usable = live.filter(row => row.tokenExpiresAt && row.tokenExpiresAt > at);
-              latest = usable[0]?.createdAt;
-              if (latest && latest >= at) {
+            const checkedAt = trialSeatId && live.length ? new Date() : undefined;
+            if (checkedAt) {
+              const usable = live.filter(row => row.tokenExpiresAt && row.tokenExpiresAt > checkedAt);
+              if (usable.length && usable[0].createdAt >= checkedAt) {
                 if (!usable.some(row => row.id === spare)) kept = undefined;
                 throw new HandoffError('shorter_renewal', 'The renewal must follow the previous token', 409);
               }
@@ -542,18 +540,17 @@ export async function fetchSeats(credential: string, have: string[],
             if (trialSeatId && (seat.id !== trialSeatId || !(await trialDelivery(tx, runner.id, trialSeatId)).deliver)) {
               throw new HandoffError('runner_trial_used', 'This trial has finished', 409);
             }
-            return trialSeatId ? { original: live.find(row => row.id === spare), latest } : undefined;
-          } });
+            return trialSeatId ? { original: live.find(row => row.id === spare), checkedAt } : undefined;
+          },
+          trialCreatedAt: trialSeatId ? result => result?.checkedAt : undefined });
         // `problem` names why no token was made this time (its member is switched off, or the seat changed); the next ask tries again.
         if (!minted.error && minted.id && minted.seat) {
           issuedTrialTokenId = minted.id;
-          const { original, latest } = minted.seat;
-          if ((original?.tokenExpiresAt && minted.expiresAt < original.tokenExpiresAt) ||
-            (latest && !await prisma.appToken.count({ where: { id: minted.id, runnerId: runner.id, userId, isRevoked: false,
-              createdAt: { gt: latest }, tokenExpiresAt: minted.expiresAt } }))) {
+          const { original } = minted.seat;
+          if (original?.tokenExpiresAt && minted.expiresAt < original.tokenExpiresAt) {
             await revokeTrialToken(minted.id);
             issuedTrialTokenId = null;
-            const current = original && have.includes(original.id) ? await prisma.appToken.findUnique({
+            const current = have.includes(original.id) ? await prisma.appToken.findUnique({
               where: { id: original.id, runnerId: runner.id, userId, isRevoked: false },
               select: { id: true, tokenExpiresAt: true },
             }) : null;

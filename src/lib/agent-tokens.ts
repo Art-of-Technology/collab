@@ -132,6 +132,7 @@ export async function createAgentToken<S = undefined>(input: {
   mint?: boolean;
   /** The runner this token is fetched by (src/lib/agent-runners.ts). */
   runnerId?: string;
+  trialCreatedAt?: (seat: S | undefined) => Date | undefined;
   /** With `seat`: the person a seat made here belongs to, decided on with the account's live seat's. */
   seatOwnerId?: string | null;
 }) {
@@ -194,7 +195,7 @@ export async function createAgentToken<S = undefined>(input: {
     const row = await tx.appToken.create({
       data: { appId: app.id, workspaceId: input.workspaceId, userId: account.id, installationId: null, accessToken, tokenHash: createHash('sha256').update(token).digest('hex'), tokenExpiresAt: expiresAt, scopes,
         // Stamped here, after the name's lock, so an account's tokens sort in the order they were made.
-        runnerId: input.runnerId ?? null, createdAt: new Date() },
+        runnerId: input.runnerId ?? null, createdAt: input.trialCreatedAt?.(seat) ?? new Date() },
       select: { id: true },
     });
     // The audit row is the only record of who minted the token.
