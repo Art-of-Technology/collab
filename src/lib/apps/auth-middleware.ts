@@ -271,7 +271,15 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
   const { id, runnerId, workspaceId, userId, accessToken, tokenExpiresAt } = token;
   const expired = () => tokenExpiresAt && tokenExpiresAt <= new Date();
   if (expired()) return 'expired';
-  if (adoptedTokens.has(id)) return 'current';
+  const expiredBeforeRenewal = (db: Pick<typeof prisma, 'appToken'>) => tokenExpiresAt && db.appToken.findFirst({
+    where: { runnerId, userId, workspaceId, createdAt: { gt: token.createdAt, gte: tokenExpiresAt },
+      workspace: { agentRunners: { some: { id: runnerId, trialSeatId: null } } } },
+    select: { id: true },
+  });
+  if (adoptedTokens.has(id)) {
+    const elapsed = await expiredBeforeRenewal(prisma);
+    return expired() ? 'expired' : elapsed ? 'expiredBeforeRenewal' : 'current';
+  }
 
   const expiredDuringWrite = new Error('Runner renewal expired during adoption');
   const current = { where: { id, runnerId, workspaceId, userId, accessToken, tokenExpiresAt, createdAt: token.createdAt, isRevoked: false }, select: { id: true } };
@@ -294,6 +302,7 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
       validating = true;
     }
     if (!await tx.appToken.findUnique(current)) return 'invalid';
+    if (!trial && await expiredBeforeRenewal(tx)) return 'expiredBeforeRenewal';
     if (expired()) return 'expired';
     // A shorter trial replacement can expire at commit while the original is still usable.
     if (trial && tokenExpiresAt && await tx.appToken.findFirst({
@@ -323,10 +332,12 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
     });
     if (!ordinary) throw error;
     const seat = { userId, ownerId: ordinary.ownerId ?? { not: null }, byRunner: true, retiredAt: null };
-    return await prisma.appToken.findUnique({ ...current, where: { ...current.where,
-      workspace: { agentSeats: { some: seat } } } }) ? 'retry' : 'invalid';
+    if (!await prisma.appToken.findUnique({ ...current, where: { ...current.where,
+      workspace: { agentSeats: { some: seat } } } })) return 'invalid';
+    return await expiredBeforeRenewal(prisma) ? 'expiredBeforeRenewal' : 'retry';
   }).catch(error => ({ error }));
   if (result === 'expired' || expired()) return 'expired';
+  if (result === 'expiredBeforeRenewal') return result;
   if (result && typeof result === 'object') throw result.error;
   if (result !== 'adopted' && result !== 'retry') return 'invalid';
   if (result === 'adopted') {
@@ -467,9 +478,11 @@ async function matchAccessToken(token: string, fingerprint: string, verified?: V
           continue;
         }
 
+        let tokenExpiresAt = appToken.tokenExpiresAt;
         if (appToken.runnerId) {
           const state = await adoptRunnerToken({ ...appToken, runnerId: appToken.runnerId });
           if (state === 'invalid') continue;
+          if (state === 'expiredBeforeRenewal') tokenExpiresAt = new Date(0);
           // The shared expiry check reports token_expired only for a past deadline.
           // At the exact deadline a runner must already be refused.
           if (state === 'expired' && !(appToken.tokenExpiresAt && appToken.tokenExpiresAt < new Date())) continue;
@@ -483,7 +496,7 @@ async function matchAccessToken(token: string, fingerprint: string, verified?: V
           installedById: appToken.userId || 'system',
           status: 'ACTIVE',
           scopes: effectiveAppScopes(appToken.scopes, appToken.app.scopes),
-          tokenExpiresAt: appToken.tokenExpiresAt,
+          tokenExpiresAt,
           app: appToken.app,
           workspace: appToken.workspace,
           installedBy: {

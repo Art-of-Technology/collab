@@ -361,19 +361,30 @@ export async function listRunners(workspaceId: string, viewerId: string) {
  */
 export type SeatTokenState = { runner: string | null; fetchedAt: Date | null; expiresAt: Date | null; state: 'held' | 'renewing' | 'expired' };
 
+type RunnerToken = { id: string; runnerId: string; userId: string; createdAt: Date; tokenExpiresAt: Date | null; unavailable: boolean };
+const runnerTokenFields = Prisma.sql`t.id, t."runnerId", t."userId", t."createdAt", t."tokenExpiresAt",
+  t."isRevoked" OR EXISTS (
+    SELECT 1 FROM "AppToken" n JOIN "AgentRunner" r ON r.id = n."runnerId" AND r."trialSeatId" IS NULL
+    WHERE n."runnerId" = t."runnerId" AND n."userId" = t."userId" AND n."workspaceId" = t."workspaceId"
+      AND n."createdAt" > t."createdAt" AND n."createdAt" >= t."tokenExpiresAt"
+  ) AS unavailable`;
+const usableAt = (token: { tokenExpiresAt: Date | null; unavailable?: boolean }, now: Date) =>
+  !token.unavailable && token.tokenExpiresAt !== null && token.tokenExpiresAt > now;
+
 /**
  * Report the runner with the newest usable token for each seat account. Its renewal may still be in transit.
  * Omit accounts with no unrevoked runner tokens.
  */
 export async function fetchedBy(db: DB, userIds: string[]): Promise<Map<string, SeatTokenState>> {
   const now = new Date();
-  const tokens = userIds.length ? await db.appToken.findMany({ where: { userId: { in: userIds }, runnerId: { not: null }, isRevoked: false },
-    orderBy: { createdAt: 'desc' }, select: { userId: true, runnerId: true, createdAt: true, tokenExpiresAt: true } }) : [];
-  const runners = tokens.length ? await db.agentRunner.findMany({ where: { id: { in: tokens.map(token => token.runnerId!) } }, select: { id: true, name: true } }) : [];
+  const tokens = userIds.length ? await db.$queryRaw<RunnerToken[]>`
+    SELECT ${runnerTokenFields} FROM "AppToken" t WHERE t."userId" = ANY(${userIds})
+      AND t."runnerId" IS NOT NULL AND NOT t."isRevoked" ORDER BY t."createdAt" DESC` : [];
+  const runners = tokens.length ? await db.agentRunner.findMany({ where: { id: { in: tokens.map(token => token.runnerId) } }, select: { id: true, name: true } }) : [];
   const states = new Map<string, SeatTokenState>();
-  for (const userId of new Set(tokens.map(token => token.userId!))) {
+  for (const userId of new Set(tokens.map(token => token.userId))) {
     const mine = tokens.filter(token => token.userId === userId);
-    const usable = mine.filter(token => token.tokenExpiresAt && token.tokenExpiresAt > now);
+    const usable = mine.filter(token => usableAt(token, now));
     const current = usable[0] ?? mine[0];
     states.set(userId, {
       runner: usable.length ? runners.find(runner => runner.id === current.runnerId)?.name ?? null : null,
@@ -471,20 +482,24 @@ export async function fetchSeats(credential: string, have: string[],
     select: { id: true, userId: true, ownerId: true, name: true, role: true, project: { select: { id: true, name: true, issuePrefix: true } } } });
   let seats = await readSeats();
   const notStored: string[] = [], runsNotStored: string[] = [];
-  const issued: string[] = [];
+  const readClaims = (ids: string[]) => ids.length ? prisma.$queryRaw<RunnerToken[]>`
+    SELECT ${runnerTokenFields} FROM "AppToken" t WHERE t."runnerId" = ${runner.id}
+      AND t."userId" = ANY(${seats.map(seat => seat.userId)}) AND t.id = ANY(${ids}) ORDER BY t."createdAt" DESC` : [];
+  const issued = new Set<string>();
   const revokeIssued = async (delivered?: Set<string | null>) => {
-    const ids = delivered ? issued.filter(id => !delivered.has(id)) : issued;
+    const ids = [...issued].filter(id => !delivered?.has(id));
     if (!ids.length) return;
+    await prisma.$executeRaw`SELECT 1 FROM "AgentRunner" WHERE id = ${runner.id} FOR UPDATE`;
     await prisma.appToken.updateMany({
       where: { id: { in: ids }, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() },
     });
-    issued.length = 0;
+    for (const id of ids) issued.delete(id);
   };
   const prepareSeats = async () => {
     const now = new Date();
-    const held = seats.length ? await prisma.appToken.findMany({ where: { runnerId: runner.id, userId: { in: seats.map(seat => seat.userId) },
-      ...(trialSeatId ? { isRevoked: false, tokenExpiresAt: { gt: now } } : { id: { in: have } }) },
-      orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, isRevoked: true, tokenExpiresAt: true } }) : [];
+    const held = !seats.length ? [] : trialSeatId ? await prisma.appToken.findMany({
+      where: { runnerId: runner.id, userId: { in: seats.map(seat => seat.userId) }, isRevoked: false, tokenExpiresAt: { gt: now } },
+      orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, tokenExpiresAt: true } }) : await readClaims(have);
     const trialDeadline = trialSeatId ? held.at(-1)?.tokenExpiresAt : null;
     const renewFrom = new Date(now.getTime() + RUNNER_RENEW_DAYS * 86_400_000);
     type HeldToken = { id: string; tokenExpiresAt: Date | null };
@@ -495,8 +510,8 @@ export async function fetchSeats(credential: string, have: string[],
       const seat = company ? { ...details, ownerId: seatOwner } : details;
       // For ordinary runners, even a stale ID can affect which token survives a retry.
       const claimed = held.filter(token => token.userId === userId && have.includes(token.id));
-      let kept: HeldToken | undefined = claimed.find(token => !token.isRevoked && token.tokenExpiresAt && token.tokenExpiresAt > now
-        && (!trialDeadline || token.tokenExpiresAt >= trialDeadline));
+      let kept: HeldToken | undefined = claimed.find(token => usableAt(token, now)
+        && (!trialDeadline || (token.tokenExpiresAt && token.tokenExpiresAt >= trialDeadline)));
       const holding = (token?: HeldToken) => ({
         ...seat, tokenId: token?.id ?? null, expiresAt: token?.tokenExpiresAt ?? null,
       });
@@ -523,12 +538,13 @@ export async function fetchSeats(credential: string, have: string[],
             if (seat.project && !(await tx.$queryRaw<unknown[]>`SELECT 1 FROM "Project" WHERE "id" = ${seat.project.id} AND "isArchived" IS NOT TRUE FOR SHARE`).length) {
               throw new HandoffError('seat_changed', "The seat's project was archived while its token was made");
             }
-            let live = trialSeatId ? await tx.appToken.findMany({ where: { runnerId: runner.id, userId: account.id, isRevoked: false },
-              orderBy: { createdAt: 'desc' }, select: { id: true, createdAt: true, tokenExpiresAt: true } })
-              : await tx.$queryRaw<{ id: string; createdAt: Date; tokenExpiresAt: Date | null }[]>`
-                SELECT id, "createdAt", "tokenExpiresAt" FROM "AppToken"
-                WHERE "runnerId" = ${runner.id} AND "userId" = ${account.id} AND NOT "isRevoked"
-                ORDER BY "createdAt" DESC, id FOR UPDATE`;
+            let live: (HeldToken & { createdAt: Date; unavailable?: boolean })[] = trialSeatId
+              ? await tx.appToken.findMany({ where: { runnerId: runner.id, userId: account.id, isRevoked: false },
+                orderBy: { createdAt: 'desc' }, select: { id: true, createdAt: true, tokenExpiresAt: true } })
+              : await tx.$queryRaw<RunnerToken[]>`
+                SELECT ${runnerTokenFields} FROM "AppToken" t
+                WHERE t."runnerId" = ${runner.id} AND t."userId" = ${account.id} AND NOT t."isRevoked"
+                ORDER BY t."createdAt" DESC, t.id FOR UPDATE OF t`;
             const claimedIds = claimed.map(token => token.id);
             if (trialSeatId && claimedIds.length && live.length > 1) {
               const current = await tx.$queryRaw<typeof live>`
@@ -538,7 +554,7 @@ export async function fetchSeats(credential: string, have: string[],
               live = live.flatMap(row => claimedIds.includes(row.id) ? current.filter(token => token.id === row.id) : [row]);
             }
             const checkedAt = new Date();
-            const usable = live.filter(row => row.tokenExpiresAt && row.tokenExpiresAt > checkedAt);
+            const usable = live.filter(row => usableAt(row, checkedAt));
             const deadline = trialSeatId ? usable.at(-1)?.tokenExpiresAt : null;
             kept = usable.find(row => claimedIds.includes(row.id) && (!deadline || (row.tokenExpiresAt && row.tokenExpiresAt >= deadline)));
             const original = kept ?? (trialSeatId || claimedIds.length ? usable.at(-1) : usable[0]);
@@ -546,18 +562,19 @@ export async function fetchSeats(credential: string, have: string[],
               throw new HandoffError('shorter_renewal', 'The renewal must follow the previous token', 409);
             }
             const newest = live.find(token => token.tokenExpiresAt !== null);
-            const expired = !trialSeatId && newest?.tokenExpiresAt && newest.tokenExpiresAt <= checkedAt ? newest : undefined;
+            const expired = !trialSeatId && newest && !usableAt(newest, checkedAt) ? newest : undefined;
             const retained = original ?? newest;
             const before = live.filter(token => token.id !== retained?.id && token.id !== expired?.id).map(token => token.id);
             const pruned = before.length ? await tx.appToken.updateManyAndReturn({
-              where: { id: { in: before }, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() }, select: { tokenExpiresAt: true },
+              where: { id: { in: before }, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() }, select: { id: true, tokenExpiresAt: true },
             }) : [];
             // A run may end while the seat, project or earlier tokens are locked. Roll back the renewal in that case.
             if (trialSeatId && (seat.id !== trialSeatId || !(await trialDelivery(tx, runner.id, trialSeatId)).deliver)) {
               throw new HandoffError('runner_trial_used', 'This trial has finished', 409);
             }
             return { original, checkedAt: trialSeatId && live.length ? checkedAt : undefined,
-              latest: newest?.createdAt, expiredAt: expired?.tokenExpiresAt, pruned };
+              latest: newest?.createdAt, expiredAt: expired?.unavailable ? null : expired?.tokenExpiresAt,
+              pruned: pruned.filter(row => !live.some(token => token.id === row.id && token.unavailable)) };
           },
           checkRenewal: (result, issuedAt, tokenId) => {
             // Ordinary runners use the issuer's clock. First use retires older tokens by this exact timestamp.
@@ -575,7 +592,7 @@ export async function fetchSeats(credential: string, have: string[],
                 throw new HandoffError('handoff_unavailable', 'Keep the pending renewal through commit', 503);
               }
             }
-            if (tokenId) issued.push(tokenId);
+            if (tokenId) issued.add(tokenId);
             return result?.checkedAt;
           } });
         // Expiry is set before the account lock, so a delayed renewal can have an earlier deadline.
@@ -659,18 +676,6 @@ export async function fetchSeats(credential: string, have: string[],
       }).map(row => row.id));
       answer = answer.filter(row => eligible.has(row.id));
     }
-    // Adoption or expiry can retire a held connection while the report is being saved.
-    if (!trialSeatId) {
-      const ids = answer.flatMap(row => !('token' in row) && row.tokenId ? [row.tokenId] : []);
-      if (ids.length) {
-        const held = await prisma.appToken.findMany({ where: { runnerId: runner.id, id: { in: ids }, isRevoked: false },
-          select: { id: true, tokenExpiresAt: true } });
-        const now = new Date();
-        const current = new Set(held.filter(row => row.tokenExpiresAt && row.tokenExpiresAt > now).map(row => row.id));
-        answer = answer.map(row => 'token' in row || !row.tokenId || current.has(row.tokenId) ? row
-          : { ...row, tokenId: null, expiresAt: null, problem: ('problem' in row && row.problem) || 'handoff_unavailable' });
-      }
-    }
     // A renewal can commit after the earlier lease checks. Recover the seat without replaying the report.
     for (let retries = 0; trialSeatId; retries++) {
       const prepared = answer[0];
@@ -686,9 +691,20 @@ export async function fetchSeats(credential: string, have: string[],
       if (!seats.length) seats = await readSeats();
       answer = await prepareSeats();
     }
-    const delivered = trial && !trial.deliver ? [] : answer;
-    if (issued.length && delivered.length < seats.length) {
+    let delivered = trial && !trial.deliver ? [] : answer;
+    if (issued.size && delivered.length < seats.length) {
       await revokeIssued(new Set(delivered.map(row => row.tokenId)));
+    }
+    // Adoption or expiry can retire a held connection while the report is being saved.
+    if (!trialSeatId) {
+      const ids = delivered.flatMap(row => !('token' in row) && row.tokenId ? [row.tokenId] : []);
+      if (ids.length) {
+        const held = await readClaims(ids);
+        const now = new Date();
+        const current = new Set(held.filter(row => usableAt(row, now)).map(row => row.id));
+        delivered = delivered.map(row => 'token' in row || !row.tokenId || current.has(row.tokenId) ? row
+          : { ...row, tokenId: null, expiresAt: null, problem: ('problem' in row && row.problem) || 'handoff_unavailable' });
+      }
     }
     return { runner: { id: runner.id, name: runner.name, workspaceId, ownerId, ...(company && { kind: 'company' as const }),
       ...(trial && { trial: { seatId: trialSeatId, usedAt: trial.usedAt } }) },
