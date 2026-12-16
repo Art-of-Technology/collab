@@ -989,6 +989,7 @@ async function relatedNotesFor(context: Caller, issue: { projectId: string; titl
   const none = (reason: string | null) => ({ relatedNotes: [], relatedSearch: { mode: 'keyword' as const, fallback: reason !== null, reason } });
   const text = relatedQuery(issue.title, issue.description);
   if (!text) return none(null);
+  const deadline = Date.now() + RELATED_NOTES_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const lookup = (async () => {
@@ -997,11 +998,11 @@ async function relatedNotesFor(context: Caller, issue: { projectId: string; titl
       const caller: SearchCaller = context.token ? { kind: 'token', userId: context.user.id, workspaceId: context.workspace.id, scopes: [...context.token.scopes] }
         : { kind: 'session', userId: context.user.id, workspaceId: context.workspace.id };
       return relatedNoteCandidates(caller, text, {
-        workspaceSlug: context.workspace.slug, preferredProjectId: issue.projectId, limit: RELATED_NOTES,
+        workspaceSlug: context.workspace.slug, preferredProjectId: issue.projectId, limit: RELATED_NOTES, deadline,
       });
     })();
     lookup.catch(() => undefined);
-    const found = await Promise.race([lookup, new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), RELATED_NOTES_MS); })]);
+    const found = await Promise.race([lookup, new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), Math.max(0, deadline - Date.now())); })]);
     if (found === 'timeout') return none('timeout');
     const relatedNotes = found.map(({ title, url }) => ({ title, url }));
     return { relatedNotes, relatedSearch: { mode: 'keyword', fallback: false, reason: null } };

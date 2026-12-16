@@ -203,7 +203,8 @@ test('A blocked related Note ranking times out in PostgreSQL and releases the on
   const before = await settings();
   await db.prisma.$transaction(async tx => {
     await tx.$executeRaw`LOCK TABLE "Note" IN ACCESS EXCLUSIVE MODE`;
-    const lookup = notes.relatedNoteCandidates(session, related.query, { deadline: Date.now() + 250 });
+    const lookup = notes.relatedNoteCandidates(session, related.query, { deadline: Date.now() + 250 })
+      .then(() => 'completed', error => error.code);
     const waiting = () => tx.$queryRaw`SELECT pid FROM pg_locks WHERE relation = '"Note"'::regclass AND NOT granted`;
     // Observe the blocked statement first. Keep the table locked until the same backend is usable again.
     const end = Date.now() + 1000;
@@ -213,7 +214,7 @@ test('A blocked related Note ranking times out in PostgreSQL and releases the on
       blocked = await waiting();
     } while (!blocked.length && Date.now() < end);
     assert.deepEqual(blocked, [{ pid: before[0].pid }]);
-    await assert.rejects(Promise.race([lookup, new Promise(resolve => setTimeout(resolve, 1000))]), { code: 'timeout' });
+    assert.equal(await Promise.race([lookup, new Promise(resolve => setTimeout(resolve, 1000))]), 'timeout');
     assert.deepEqual(await waiting(), []);
     assert.deepEqual(await settings(), before);
   });

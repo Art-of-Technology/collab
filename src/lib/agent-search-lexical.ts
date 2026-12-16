@@ -344,14 +344,10 @@ export async function searchLexical(query: SearchQuery, scope: SearchScope, offs
 export type RankedNoteLink = { id: string; projectId: string | null; title: string; score: number };
 
 /** Prefer the issue's project before limiting, without filtering out other readable Notes or fetching excerpts. */
-export async function rankedNoteLinks(query: SearchQuery, scope: SearchScope, preferredProjectId?: string): Promise<RankedNoteLink[]> {
+export function rankedNoteLinksQuery(query: SearchQuery, scope: SearchScope, preferredProjectId?: string): Prisma.Sql {
   const matches = lexicalQuery(query, scope, 0, null, 'noteLinks');
-  const [, rows] = await prisma.$transaction([
-    prisma.$executeRaw`SET LOCAL jit = off`,
-    prisma.$queryRaw<RankedNoteLink[]>(sql`
-      SELECT id, n."projectId", n.title, score FROM (${matches}) ranked JOIN "Note" n USING (id)
-      ORDER BY (n."projectId" = ${preferredProjectId ?? null}) IS TRUE DESC, "exactIdentifier" DESC, score DESC, id
-      LIMIT ${query.limit}`),
-  ]);
-  return rows;
+  return sql`
+    SELECT id, n."projectId", n.title, score FROM (${matches}) ranked JOIN "Note" n USING (id)
+    ORDER BY (n."projectId" = ${preferredProjectId ?? null}) IS TRUE DESC, "exactIdentifier" DESC, score DESC, id
+    LIMIT ${query.limit}`;
 }
