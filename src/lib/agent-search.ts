@@ -3,7 +3,7 @@ import { prisma } from '@/lib/prisma';
 import { resolveSearchScope, searchCallerFromAppContext, type SearchCaller, type SearchScope } from './agent-search-scope';
 import { stripHtmlToPlainText } from '@/lib/html-sanitizer';
 import { documentKey, fuseSearchResults, rankedMethods, responseBytes, SearchError, type RankedDocument, type SearchMethod, type SearchQuery, type SearchType } from './agent-search-query';
-import { searchLexical, rankedNoteLinks, vectorScope } from './agent-search-lexical';
+import { searchLexical, rankedNoteLinks, vectorScope, type RankedNoteLink } from './agent-search-lexical';
 import { searchVectors, vectorLimit } from './agent-search-vectors';
 import { hydrateWorkSources, issueUrl, searchSource, withoutCopiedNote } from './agent-search-sources';
 import type { SearchSourceKind } from './agent-search-scope';
@@ -48,7 +48,8 @@ async function hydrate(path: string, scope: SearchScope, selected: RankedDocumen
 }
 
 /** Run context needs only titles and links. Keep the same scope and final access check as a full page. */
-export async function searchNoteLinks(caller: SearchCaller, query: SearchQuery, workspaceSlug?: string | null, preferredProjectId?: string) {
+export async function searchNoteLinks(caller: SearchCaller, query: SearchQuery, workspaceSlug?: string | null,
+  preferredProjectId?: string): Promise<Array<RankedNoteLink & { url: string }>> {
   const notes = { ...query, type: 'note' as const, mode: 'keyword' as const };
   const scope = await resolveSearchScope(prisma, caller, notes);
   const rows = await rankedNoteLinks(notes, scope, preferredProjectId);
