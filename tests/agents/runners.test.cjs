@@ -2462,6 +2462,112 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     });
   }
 
+  for (const kind of ['trial', 'personal', 'company']) {
+    for (const scenario of ['expired ID', 'empty list', 'before expiry', 'lost history', 'already adopted', 'later adopted', 'first use wins', 'retry wins', 'report fails',
+      ...(kind === 'trial' ? [] : ['retirement timeout'])]) await t.test(
+      `${kind} runner: a retry when both renewal replies may be lost (${scenario})`, async t => {
+      const trial = kind === 'trial' ? await trialAtCheckout(t) : null;
+      const { box, held, have, deadline, runnerId } = trial
+        ? { box: trial, held: trial, have: [trial.tokenId], deadline: (await trial.start()).run.leaseUntil.getTime() - 1000, runnerId: trial.runnerId }
+        : await ordinaryRenewal(t, kind);
+      if (trial) {
+        await prisma.appToken.update({ where: { id: held.tokenId }, data: { tokenExpiresAt: new Date(deadline) } });
+        if (scenario === 'empty list') await prisma.agentRun.updateMany({ where: { runnerId }, data: { state: 'waiting' } });
+      }
+      const use = (seat, at) => authenticateToken(timedMiddleware(() => at), seat.token);
+      if (scenario === 'before expiry') assert.equal((await use(held, Date.now())).success, true);
+      const pending = await fetchAda(box, have);
+      if (scenario === 'already adopted') assert.equal((await use(pending, deadline - 1)).success, true);
+      if (scenario === 'retirement timeout') assert.equal((await startTimeout(() => use(pending, deadline - 1))).success, true);
+      const poll = (offset, ids, report, client) => {
+        const clock = renewalClock(deadline + offset);
+        return loadRunners(clock, loadTokens(clock), client).fetchSeats(box.credential, ids, report);
+      };
+      if (scenario === 'before expiry') {
+        const missing = poll(-100, []);
+        if (trial) await refuses(missing, 'handoff_unavailable', 503);
+        else {
+          const seat = (await missing).seats.find(row => row.id === ada.id);
+          assert.deepEqual([seat.tokenId, seat.expiresAt, 'token' in seat, seat.problem], [null, null, false, 'handoff_unavailable']);
+        }
+        assert.equal((await use(held, deadline - 50)).success, true);
+      }
+      const lost = (await poll(100, have)).seats.find(row => row.id === ada.id);
+      assert.ok(lost.token && lost.tokenId !== pending.tokenId && lost.expiresAt > new Date(pending.expiresAt));
+      if (scenario === 'later adopted') assert.equal((await use(lost, deadline + 150)).success, true);
+      if (scenario === 'lost history') {
+        const removed = await prisma.appAuditLog.deleteMany({ where: { workspaceId: 'lv', action: 'agent_token.created',
+          details: { path: ['tokenId'], equals: pending.tokenId } } });
+        assert.equal(removed.count, 1);
+      }
+      const ids = scenario === 'expired ID' ? have : scenario === 'empty list' ? [] : have.filter(id => id !== held.tokenId);
+      const interrupted = new Error('recovery report interrupted');
+      let reports = 0;
+      const client = prisma.$extends({ query: { agentRunner: { async update({ args, query }) {
+        const result = await query(args);
+        reports++;
+        if (scenario === 'report fails') throw interrupted;
+        return result;
+      } } } });
+      const retry = async () => {
+        const reply = await poll(250, ids, { state: 'working' }, client);
+        if (trial) assert.deepEqual(Array.from(reply.seats, row => row.id), [ada.id]);
+        if (kind === 'company') assert.ok(reply.seats.find(row => row.id === ben.id).tokenId);
+        return reply.seats.find(row => row.id === ada.id);
+      };
+      const live = () => prisma.appToken.findMany({ where: { runnerId, userId: ada.userId, isRevoked: false },
+        orderBy: { createdAt: 'asc' }, select: { id: true, tokenExpiresAt: true } });
+      const survivor = { id: lost.tokenId, tokenExpiresAt: new Date(lost.expiresAt) };
+      if (scenario === 'report fails') {
+        await assert.rejects(retry(), error => error === interrupted);
+        assert.equal(reports, 1);
+        assert.deepEqual(await live(), [survivor]);
+        assert.equal((await use(lost, deadline + 300)).success, true);
+        return;
+      }
+      const defer = ['lost history', 'already adopted', 'first use wins', 'retirement timeout'].includes(scenario);
+      const recover = () => defer && trial ? refuses(retry(), 'handoff_unavailable', 503) : retry();
+      let fresh;
+      if (scenario === 'first use wins' || scenario === 'retry wins') {
+        const firstUse = scenario === 'first use wins';
+        const adopt = () => use(pending, deadline + (firstUse ? 200 : 260));
+        const transact = prisma.$transaction;
+        let waiting;
+        prisma.$transaction = (operation, ...options) => {
+          prisma.$transaction = transact;
+          return transact.call(prisma, async tx => {
+            const result = await operation(tx);
+            waiting = firstUse ? recover() : adopt();
+            assert.ok(await waitsFor('AppToken'));
+            return result;
+          }, ...options);
+        };
+        try {
+          const first = await (firstUse ? adopt() : recover());
+          const second = await waiting;
+          assert.equal((firstUse ? first : second).success, firstUse);
+          fresh = firstUse ? second : first;
+        } finally { prisma.$transaction = transact; }
+      } else fresh = await recover();
+      assert.equal(reports, 1);
+      if (defer) {
+        if (!trial) assert.deepEqual([fresh.tokenId, fresh.expiresAt, 'token' in fresh, fresh.problem], [null, null, false, 'handoff_unavailable']);
+        assert.deepEqual(await live(), [{ id: pending.tokenId, tokenExpiresAt: new Date(pending.expiresAt) }, survivor]);
+        assert.equal((await use(pending, deadline + 300)).success, true);
+      } else {
+        assert.ok(fresh.token && !fresh.problem && ![held.tokenId, pending.tokenId, lost.tokenId].includes(fresh.tokenId));
+        assert.equal(fresh.expiresAt.getTime(), deadline + 250 + 30 * 86_400_000);
+        assert.deepEqual(await live(), [survivor, { id: fresh.tokenId, tokenExpiresAt: new Date(fresh.expiresAt) }]);
+        assert.equal((await use(pending, deadline + 300)).error?.code, 'invalid_token');
+      }
+      assert.equal((await use(lost, deadline + 350)).success, true);
+      if (!defer) {
+        assert.equal((await use(fresh, deadline + 400)).success, true);
+        assert.equal((await use(lost, deadline + 450)).error?.code, 'invalid_token');
+      }
+    });
+  }
+
   // Advance the clock after the issuer's last callback, before Prisma finishes the transaction.
   const atCommit = async (advance, operation) => {
     const transact = prisma.$transaction;

@@ -132,7 +132,7 @@ export async function createAgentToken<S = undefined>(input: {
   mint?: boolean;
   /** The runner this token is fetched by (src/lib/agent-runners.ts). */
   runnerId?: string;
-  checkRenewal?: (seat: S | undefined, issuedAt: Date, tokenId?: string) => Date | undefined;
+  checkRenewal?: (seat: S | undefined, issuedAt: Date, tokenId?: string) => { checkedAt?: Date; renewal?: { tokenId: string; held: boolean } };
   /** With `seat`: the person a seat made here belongs to, decided on with the account's live seat's. */
   seatOwnerId?: string | null;
 }) {
@@ -193,16 +193,18 @@ export async function createAgentToken<S = undefined>(input: {
     const seat = await input.seat?.(tx, account, () => serviceAccounts(tx, app.id, input.workspaceId), owners);
     if (input.mint === false) return { id: null, name: account.name ?? wanted, seat };
     const issuedAt = new Date();
-    const createdAt = input.checkRenewal?.(seat, issuedAt) ?? issuedAt;
+    const { checkedAt, renewal } = input.checkRenewal?.(seat, issuedAt) ?? {};
+    const createdAt = checkedAt ?? issuedAt;
     const row = await tx.appToken.create({
       data: { appId: app.id, workspaceId: input.workspaceId, userId: account.id, installationId: null, accessToken, tokenHash: createHash('sha256').update(token).digest('hex'), tokenExpiresAt: expiresAt, scopes,
-        runnerId: input.runnerId ?? null, createdAt },
+        runnerId: input.runnerId ?? null, createdAt, ...(renewal && { updatedAt: createdAt }) },
       select: { id: true },
     });
     // The audit row is the only record of who minted the token.
     await tx.appAuditLog.create({ data: {
       workspaceId: input.workspaceId, actorId: input.actorId, action: 'agent_token.created',
-      details: { tokenId: row.id, serviceUserId: account.id, name: account.name, scopes, expiresAt: expiresAt.toISOString(), ...(input.runnerId && { runnerId: input.runnerId }) },
+      details: { tokenId: row.id, serviceUserId: account.id, name: account.name, scopes, expiresAt: expiresAt.toISOString(),
+        ...(input.runnerId && { runnerId: input.runnerId }), ...(renewal && { renewal }) },
     } });
     input.checkRenewal?.(seat, createdAt, row.id);
     return { id: row.id, name: account.name ?? wanted, seat };

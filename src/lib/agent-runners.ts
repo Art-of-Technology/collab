@@ -558,9 +558,27 @@ export async function fetchSeats(credential: string, have: string[],
             const usable = live.filter(row => usableAt(row, checkedAt));
             const deadline = trialSeatId ? usable.at(-1)?.tokenExpiresAt : null;
             kept = usable.find(row => claimedIds.includes(row.id) && (!deadline || (row.tokenExpiresAt && row.tokenExpiresAt >= deadline)));
-            const original = kept ?? (trialSeatId || claimedIds.length ? usable.at(-1) : usable[0]);
+            let original = kept ?? (trialSeatId || claimedIds.length ? usable.at(-1) : usable[0]);
             if (trialSeatId && usable.length && usable[0].createdAt >= checkedAt) {
               throw new HandoffError('shorter_renewal', 'The renewal must follow the previous token', 409);
+            }
+            const [later, earlier] = usable;
+            if (!kept && usable.length === 2 && later.tokenExpiresAt && earlier.tokenExpiresAt && later.tokenExpiresAt > earlier.tokenExpiresAt) {
+              const [prior] = await tx.$queryRaw<{ pending: boolean }[]>`
+                SELECT (t."updatedAt" = t."createdAt" AND p."revokedAt" >= p."tokenExpiresAt"
+                  AND p."tokenExpiresAt" <= ${checkedAt} AND n.details->'renewal'->>'held' = 'false' AND EXISTS (
+                    SELECT 1 FROM "AppAuditLog" e WHERE e."workspaceId" = t."workspaceId" AND e.action = 'agent_token.created'
+                      AND e.details->>'runnerId' = t."runnerId" AND e.details->>'tokenId' = t.id AND e.details->'renewal'->>'tokenId' = p.id
+                  )) IS TRUE AS pending
+                FROM "AppToken" t LEFT JOIN "AppToken" p ON p."workspaceId" = t."workspaceId"
+                  AND p."runnerId" = t."runnerId" AND p."userId" = t."userId" AND p."isRevoked"
+                  AND p."createdAt" < t."createdAt" AND p."tokenExpiresAt" > t."createdAt" AND p."tokenExpiresAt" <= ${later.createdAt}
+                LEFT JOIN "AppAuditLog" n ON n."workspaceId" = t."workspaceId" AND n.action = 'agent_token.created'
+                  AND n.details->>'runnerId' = t."runnerId" AND n.details->>'tokenId' = ${later.id} AND n.details->'renewal'->>'tokenId' = t.id
+                WHERE t.id = ${earlier.id} AND NOT t."isRevoked"
+                  AND (p.id IS NOT NULL OR n.details->'renewal'->>'held' IS DISTINCT FROM 'false')
+                ORDER BY pending DESC LIMIT 1 FOR UPDATE OF t`;
+              if (prior) original = prior.pending ? later : earlier;
             }
             const newest = live.find(token => token.tokenExpiresAt !== null);
             const expired = !trialSeatId && newest && !usableAt(newest, checkedAt) ? newest : undefined;
@@ -594,7 +612,7 @@ export async function fetchSeats(credential: string, have: string[],
               }
             }
             if (tokenId) issued.add(tokenId);
-            return result?.checkedAt;
+            return { checkedAt: result?.checkedAt, renewal: result?.original && { tokenId: result.original.id, held: !!kept } };
           } });
         // Expiry is set before the account lock, so a delayed renewal can have an earlier deadline.
         if (trialSeatId && !minted.error && minted.id) {
