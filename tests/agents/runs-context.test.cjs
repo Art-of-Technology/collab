@@ -453,6 +453,17 @@ test('run context: what a fresh session needs to work an issue, in one read', as
     assert.ok(asked.length > 0 && asked.every(text => /\borbit\b/.test(text)), JSON.stringify(asked));
   });
 
+  await t.test('oversized terms cannot hide matching words or split a term at the search limit', async () => {
+    const target = await issue({ title: 'This', description: 'x'.repeat(600) + ' Orbit decision' });
+    const reply = await direct(runs, target);
+    assert.ok(reply.relatedNotes.some(row => row.title === 'Orbit decision'));
+    const words = Array.from({ length: 8 }, (_, i) => 'a'.repeat(63) + i);
+    const crowded = await issue({ title: 'This', description: words.join(' ') + ' Orbit' });
+    const asked = [];
+    await direct(runsWith({ relatedNoteCandidates: async (_, text) => { asked.push(text); return []; } }), crowded);
+    assert.deepEqual(asked, [[...words.slice(0, 7), 'orbit'].join(' or ')]);
+  });
+
   await t.test('Given lexical suggestions, when viewing context, then label keyword mode and any fallback (6)', async () => {
     const reply = await relatedOf(devA.token, orbit);
     assert.ok(reply.relatedNotes.length > 0);

@@ -964,6 +964,8 @@ export const RELATED_NOTES_MS = 250;
 const RELATED_NOTES = 5;
 /** The words of an issue a related Note is searched by: any of them, the title's first. Common words say nothing of the work. */
 const RELATED_TERMS = 12;
+const RELATED_TERM_LENGTH = 64; // Allow a full SHA-256 digest, skip longer blobs.
+const RELATED_QUERY_LENGTH = 500; // searchQuerySchema
 const COMMON_WORDS = new Set(['about', 'after', 'also', 'before', 'from', 'have', 'into', 'only', 'that', 'than', 'their', 'them', 'then', 'there',
   'these', 'they', 'this', 'what', 'when', 'where', 'which', 'with', 'will', 'would', 'should', 'could', 'each', 'given']);
 export type RelatedSearch = { mode: 'keyword'; fallback: boolean; reason: string | null };
@@ -975,7 +977,18 @@ function relatedQuery(title: string, description: string | null) {
   // Tags are dropped so markup is never a search word; the text itself is only searched, never shown. A tag holds no
   // `<`, so unclosed markup is read once.
   const words = `${title} ${(description ?? '').slice(0, RELATED_TEXT).replace(/<[^<>]*>/g, ' ')}`.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? [];
-  return [...new Set(words.filter(word => !COMMON_WORDS.has(word)))].slice(0, RELATED_TERMS).join(' or ');
+  const terms = new Set<string>();
+  const separator = ' or ';
+  let remaining = RELATED_QUERY_LENGTH;
+  for (const word of words) {
+    if (word.length > RELATED_TERM_LENGTH || COMMON_WORDS.has(word) || terms.has(word)) continue;
+    const cost = word.length + (terms.size ? separator.length : 0);
+    if (cost > remaining) continue;
+    terms.add(word);
+    remaining -= cost;
+    if (terms.size === RELATED_TERMS) break;
+  }
+  return [...terms].join(separator);
 }
 
 /**
@@ -987,9 +1000,9 @@ function relatedQuery(title: string, description: string | null) {
 async function relatedNotesFor(context: Caller, issue: { projectId: string; title: string; description: string | null }):
   Promise<{ relatedNotes: { title: string; url: string }[]; relatedSearch: RelatedSearch }> {
   const none = (reason: string | null) => ({ relatedNotes: [], relatedSearch: { mode: 'keyword' as const, fallback: reason !== null, reason } });
+  const deadline = Date.now() + RELATED_NOTES_MS;
   const text = relatedQuery(issue.title, issue.description);
   if (!text) return none(null);
-  const deadline = Date.now() + RELATED_NOTES_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const lookup = (async () => {
