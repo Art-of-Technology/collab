@@ -486,6 +486,7 @@ export async function fetchSeats(credential: string, have: string[],
       orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, isRevoked: true, tokenExpiresAt: true } }) : [];
     const trialDeadline = trialSeatId ? held.at(-1)?.tokenExpiresAt : null;
     const renewFrom = new Date(now.getTime() + RUNNER_RENEW_DAYS * 86_400_000);
+    type HeldToken = { id: string; tokenExpiresAt: Date | null };
     const answer = [];
     for (const { userId, ownerId: seatOwner, ...details } of seats) {
       if (!seatOwner) continue;
@@ -493,9 +494,9 @@ export async function fetchSeats(credential: string, have: string[],
       const seat = company ? { ...details, ownerId: seatOwner } : details;
       // For ordinary runners, even a stale ID can affect which token survives a retry.
       const claimed = held.filter(token => token.userId === userId && have.includes(token.id));
-      let kept = claimed.find(token => !token.isRevoked && token.tokenExpiresAt && token.tokenExpiresAt > now
+      let kept: HeldToken | undefined = claimed.find(token => !token.isRevoked && token.tokenExpiresAt && token.tokenExpiresAt > now
         && (!trialDeadline || token.tokenExpiresAt >= trialDeadline));
-      const holding = (token?: { id: string; tokenExpiresAt: Date | null }) => ({
+      const holding = (token?: HeldToken) => ({
         ...seat, tokenId: token?.id ?? null, expiresAt: token?.tokenExpiresAt ?? null,
       });
       if (kept?.tokenExpiresAt && kept.tokenExpiresAt > renewFrom) {
@@ -521,33 +522,29 @@ export async function fetchSeats(credential: string, have: string[],
             if (seat.project && !(await tx.$queryRaw<unknown[]>`SELECT 1 FROM "Project" WHERE "id" = ${seat.project.id} AND "isArchived" IS NOT TRUE FOR SHARE`).length) {
               throw new HandoffError('seat_changed', "The seat's project was archived while its token was made");
             }
-            const live = trialSeatId ? await tx.appToken.findMany({ where: { runnerId: runner.id, userId: account.id, isRevoked: false },
+            let live = trialSeatId ? await tx.appToken.findMany({ where: { runnerId: runner.id, userId: account.id, isRevoked: false },
               orderBy: { createdAt: 'desc' }, select: { id: true, createdAt: true, tokenExpiresAt: true } })
               : await tx.$queryRaw<{ id: string; createdAt: Date; tokenExpiresAt: Date | null }[]>`
                 SELECT id, "createdAt", "tokenExpiresAt" FROM "AppToken"
                 WHERE "runnerId" = ${runner.id} AND "userId" = ${account.id} AND NOT "isRevoked"
                 ORDER BY "createdAt" DESC, id FOR UPDATE`;
-            let heldId = kept?.id;
-            if (trialSeatId && kept && live.some(row => row.id !== heldId)) {
-              // The runner may have adopted the newer answer since the list was read.
-              // Lock the claimed token before deciding whether the newer one can be pruned.
-              const [current] = await tx.$queryRaw<{ id: string }[]>`
-                SELECT id FROM "AppToken" WHERE id = ${kept.id} AND "runnerId" = ${runner.id} AND "userId" = ${account.id}
-                  AND NOT "isRevoked" AND "tokenExpiresAt" > ${new Date()} FOR UPDATE`;
-              heldId = current?.id;
+            const claimedIds = claimed.map(token => token.id);
+            if (trialSeatId && claimedIds.length && live.length > 1) {
+              const current = await tx.$queryRaw<typeof live>`
+                SELECT id, "createdAt", "tokenExpiresAt" FROM "AppToken"
+                WHERE id = ANY(${claimedIds}) AND "runnerId" = ${runner.id} AND "userId" = ${account.id}
+                  AND NOT "isRevoked" ORDER BY "createdAt" DESC, id FOR UPDATE`;
+              live = live.flatMap(row => claimedIds.includes(row.id) ? current.filter(token => token.id === row.id) : [row]);
             }
             const checkedAt = new Date();
             const usable = live.filter(row => row.tokenExpiresAt && row.tokenExpiresAt > checkedAt);
-            let original = usable.find(row => row.id === heldId);
-            if (!original) {
-              // Adoption retires older tokens. A newer reply can still be withheld by another retry.
-              original = trialSeatId || claimed.length ? usable.findLast(row => row.id !== kept?.id) : usable[0];
-              kept = undefined;
-            }
+            const deadline = trialSeatId ? usable.at(-1)?.tokenExpiresAt : null;
+            kept = usable.find(row => claimedIds.includes(row.id) && (!deadline || (row.tokenExpiresAt && row.tokenExpiresAt >= deadline)));
+            const original = kept ?? (trialSeatId || claimedIds.length ? usable.at(-1) : usable[0]);
             if (trialSeatId && usable.length && usable[0].createdAt >= checkedAt) {
               throw new HandoffError('shorter_renewal', 'The renewal must follow the previous token', 409);
             }
-            const retained = usable.length ? original : live.find(token => token.tokenExpiresAt !== null);
+            const retained = original ?? live.find(token => token.tokenExpiresAt !== null);
             const before = live.filter(token => token.id !== retained?.id).map(token => token.id);
             const pruned = before.length ? await tx.appToken.updateManyAndReturn({
               where: { id: { in: before }, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() }, select: { tokenExpiresAt: true },
@@ -569,7 +566,6 @@ export async function fetchSeats(credential: string, have: string[],
               // A delayed COMMIT can outlast the held token even after the last check.
               if ((kept || deadline <= now) && result.pruned.some(row =>
                 row.tokenExpiresAt && row.tokenExpiresAt > now && row.tokenExpiresAt > deadline)) {
-                if (kept) kept.tokenExpiresAt = deadline;
                 throw new HandoffError('handoff_unavailable', 'Keep the pending renewal through commit', 503);
               }
             }
