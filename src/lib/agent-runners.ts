@@ -558,12 +558,15 @@ export async function fetchSeats(credential: string, have: string[],
             }
             return { original, checkedAt: trialSeatId && live.length ? checkedAt : undefined, pruned };
           },
-          checkRenewal: result => {
-            if (result?.original?.tokenExpiresAt && result.pruned.length) {
-              const at = new Date();
-              if (result.original.tokenExpiresAt <= at && result.pruned.some(row => row.tokenExpiresAt && row.tokenExpiresAt > at)) {
-                kept = undefined;
-                throw new HandoffError('handoff_unavailable', 'The held token expired during renewal', 503);
+          checkRenewal: (result, afterWrite) => {
+            const deadline = result?.original?.tokenExpiresAt;
+            if (deadline && result?.pruned.length) {
+              const now = new Date();
+              // A delayed COMMIT can outlast the held token even after the last check.
+              if (((afterWrite && kept) || deadline <= now) && result.pruned.some(row =>
+                row.tokenExpiresAt && row.tokenExpiresAt > now && row.tokenExpiresAt > deadline)) {
+                if (kept) kept.tokenExpiresAt = deadline;
+                throw new HandoffError('handoff_unavailable', 'Keep the pending renewal through commit', 503);
               }
             }
             return result?.checkedAt;
@@ -582,7 +585,15 @@ export async function fetchSeats(credential: string, have: string[],
           : { ...seat, tokenId: minted.id, expiresAt: minted.expiresAt, token: minted.token });
       } catch (error) {
         if (!(error instanceof HandoffError) || error.code === 'runner_refused') throw error;
-        if (error.code === 'owner_inactive' || error.code === 'runner_trial_used' || (trialSeatId && error.code === 'handoff_unavailable')) continue;
+        if (error.code === 'owner_inactive' || error.code === 'runner_trial_used') continue;
+        if (error.code === 'handoff_unavailable') {
+          if (kept?.tokenExpiresAt && kept.tokenExpiresAt > new Date()) {
+            answer.push(holding(kept));
+            continue;
+          }
+          kept = undefined;
+          if (trialSeatId) continue;
+        }
         answer.push({ ...holding(kept), problem: error.code });
       }
     }

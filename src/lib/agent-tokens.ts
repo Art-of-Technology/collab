@@ -132,7 +132,7 @@ export async function createAgentToken<S = undefined>(input: {
   mint?: boolean;
   /** The runner this token is fetched by (src/lib/agent-runners.ts). */
   runnerId?: string;
-  checkRenewal?: (seat: S | undefined) => Date | undefined;
+  checkRenewal?: (seat: S | undefined, afterWrite?: boolean) => Date | undefined;
   /** With `seat`: the person a seat made here belongs to, decided on with the account's live seat's. */
   seatOwnerId?: string | null;
 }) {
@@ -203,7 +203,7 @@ export async function createAgentToken<S = undefined>(input: {
       workspaceId: input.workspaceId, actorId: input.actorId, action: 'agent_token.created',
       details: { tokenId: row.id, serviceUserId: account.id, name: account.name, scopes, expiresAt: expiresAt.toISOString(), ...(input.runnerId && { runnerId: input.runnerId }) },
     } });
-    input.checkRenewal?.(seat);
+    input.checkRenewal?.(seat, true);
     return { id: row.id, name: account.name ?? wanted, seat };
   });
   if (created.error) return { error: created.error };
