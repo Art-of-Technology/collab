@@ -287,11 +287,12 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userI
     if (!current) return 'invalid';
     if (expired()) return 'expired';
     if (replacing) {
+      const trial = await tx.agentRunner.findFirst({ where: { id: runnerId, trialSeatId: { not: null } }, select: { id: true } });
       // A shorter trial replacement can expire at commit while the original is still usable.
-      if (tokenExpiresAt && await tx.appToken.findFirst({
+      if (trial && tokenExpiresAt && await tx.appToken.findFirst({
         where: { ...older, OR: [{ tokenExpiresAt: null }, { tokenExpiresAt: { gt: tokenExpiresAt } }] },
         select: { id: true },
-      }) && await tx.agentRunner.findFirst({ where: { id: runnerId, trialSeatId: { not: null } }, select: { id: true } })) {
+      })) {
         await tx.appToken.updateMany({ where: { id, runnerId, userId, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
         return 'shorter';
       }
@@ -300,7 +301,8 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userI
           where: older,
           data: { isRevoked: true, revokedAt: new Date() },
         });
-      } catch {
+      } catch (error) {
+        if (trial) throw error;
         // Keep a valid connection usable and retry retirement on its next request.
         return 'retry';
       }

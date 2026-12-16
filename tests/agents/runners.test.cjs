@@ -64,7 +64,8 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
   /** What a runner's ask is answered with: [status, body]. */
   const ask = (credential, have = []) => post(fetchRoute.POST, credential, { have });
   /** What a token route answers this bearer. */
-  const me = async bearer => (await seatsMe.GET(new Request('https://collab.test/api', { headers: { Authorization: `Bearer ${bearer}` } }), { params: Promise.resolve({}) })).status;
+  const seatResponse = bearer => seatsMe.GET(new Request('https://collab.test/api', { headers: { Authorization: `Bearer ${bearer}` } }), { params: Promise.resolve({}) });
+  const me = async bearer => (await seatResponse(bearer)).status;
   const refuses = (promise, code, status) => assert.rejects(promise, error => error.code === code && error.status === status, `expected ${code}`);
   const seat = (name, role, ownerId, extra = {}) => seats.createSeat({ workspaceId: 'w', actorId: owner, projectId: A, role, ownerId, name, expiresInDays: 30, ...extra });
   const pair = async name => {
@@ -1289,6 +1290,36 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     return box;
   };
   const fetchAda = async (box, have = []) => (await ask(box.credential, have))[1].seats.find(row => row.id === ada.id);
+
+  for (const kind of ['trial', 'personal', 'company']) {
+    await t.test(`${kind} runner: a failed retirement blocks first use only on a trial and can be retried`, async t => {
+      const trial = kind === 'trial' ? await trialAtCheckout(t) : null;
+      const box = trial ?? (kind === 'personal' ? await personalBox() : await company('renewal'));
+      if (trial) await trial.start();
+      else t.after(() => post(goodbyeRoute.POST, box.credential, {}));
+      const held = trial ?? await fetchAda(box);
+      await prisma.appToken.update({ where: { id: held.tokenId }, data: { tokenExpiresAt: new Date(Date.now() + 86_400_000) } });
+      assert.equal(await me(held.token), 200);
+      const replacement = await fetchAda(box, [held.tokenId]);
+      assert.notEqual(replacement.tokenId, held.tokenId);
+
+      const firstUse = await prisma.$transaction(async tx => {
+        await tx.$queryRaw`SELECT id FROM "AppToken" WHERE id = ${held.tokenId} FOR UPDATE`;
+        const transact = prisma.$transaction;
+        prisma.$transaction = (operation, ...options) => transact.call(prisma, async auth => {
+          await auth.$executeRaw`SET LOCAL lock_timeout = '100ms'`;
+          return operation(auth);
+        }, ...options);
+        try { return await seatResponse(replacement.token); } finally { prisma.$transaction = transact; }
+      });
+      assert.equal(firstUse.status, trial ? 500 : 200);
+      if (trial) assert.deepEqual(await firstUse.json(), { error: 'server_error', error_description: 'Internal server error during authentication' });
+      assert.equal(await me(held.token), 200);
+      assert.equal(await me(replacement.token), 200);
+      assert.equal(await me(held.token), 401);
+    });
+  }
+
   await t.test("company runner: the owner's runner keeps its token and its renewal beside the company runner's", async () => {
     const personal = await personalBox(), own = await fetchAda(personal);
     const box = await company('shared'), shared = await fetchAda(box);
