@@ -343,9 +343,32 @@ export async function searchLexical(query: SearchQuery, scope: SearchScope, offs
 
 export type RankedNoteLink = { id: string; projectId: string | null; title: string; score: number };
 
+// Run context supplies individual words joined by OR. Count whole-word hits with the
+// same title/body weights without building vectors or positioning unrelated words in
+// very long Notes. Keep websearch syntax and complete identifiers on the full path.
+function relatedWordMatches(query: SearchQuery, scope: SearchScope) {
+  const text = query.query;
+  if (!/^[\p{L}\p{N}]{4,}(?: or [\p{L}\p{N}]{4,})*$/u.test(text) || identifierPattern(text)) return null;
+  // \m and \M need a word character at the edge, and under LC_CTYPE=C non-ASCII letters
+  // are not, so `kaydı` would never match. Check the neighbours instead; like the
+  // keyword parser, an underscore separates words.
+  const pattern = `(?<![[:alnum:]])(?:${text.split(' or ').join('|')})(?![[:alnum:]])`;
+  const s = source(scope, 'note');
+  return sql`WITH visible AS MATERIALIZED (
+    SELECT d.id, d.title, d.content FROM "Note" d WHERE ${s.eligible} AND ${s.where}
+  ), scored AS MATERIALIZED (
+    SELECT id, lower(id) = lower(${text}) AS "exactIdentifier",
+      regexp_count(title, ${pattern}, 1, 'i') + 0.4::float *
+      -- Stripping tags replaces non-word boundaries with spaces. A miss in the raw
+      -- text cannot become a hit, so skip markup processing for those bodies.
+      CASE WHEN d.content ~* ${pattern} THEN regexp_count(${s.body}, ${pattern}, 1, 'i') ELSE 0 END AS score
+    FROM visible d
+  ) SELECT * FROM scored WHERE "exactIdentifier" OR score > 0`;
+}
+
 /** Prefer the issue's project before limiting, without filtering out other readable Notes or fetching excerpts. */
 export function rankedNoteLinksQuery(query: SearchQuery, scope: SearchScope, preferredProjectId?: string): Prisma.Sql {
-  const matches = lexicalQuery(query, scope, 0, null, 'noteLinks');
+  const matches = relatedWordMatches(query, scope) ?? lexicalQuery(query, scope, 0, null, 'noteLinks');
   return sql`
     SELECT id, n."projectId", n.title, score FROM (${matches}) ranked JOIN "Note" n USING (id)
     ORDER BY (n."projectId" = ${preferredProjectId ?? null}) IS TRUE DESC, "exactIdentifier" DESC, score DESC, id
