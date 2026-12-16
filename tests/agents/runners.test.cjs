@@ -2463,9 +2463,13 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
   }
 
   for (const kind of ['trial', 'personal', 'company']) {
-    for (const scenario of ['expired ID', 'empty list', 'before expiry', 'lost history', 'already adopted', 'later adopted', 'first use wins', 'retry wins', 'report fails',
-      ...(kind === 'trial' ? [] : ['retirement timeout'])]) await t.test(
-      `${kind} runner: a retry when both renewal replies may be lost (${scenario})`, async t => {
+    const stamps = kind === 'trial' ? [null] : [null, 0, 1];
+    for (const stamp of stamps) for (const scenario of [
+      'expired ID', 'empty list', 'lost history', 'already adopted', 'first use wins', 'retry wins',
+      ...(stamp === null ? ['before expiry', 'later adopted', 'report fails'] : ['missing predecessor']),
+      ...(kind === 'trial' ? [] : ['retirement timeout']),
+    ]) await t.test(
+      `${kind} runner: a retry when both renewal replies may be lost (${scenario}${stamp === null ? '' : `, issued at deadline + ${stamp} ms`})`, async t => {
       const trial = kind === 'trial' ? await trialAtCheckout(t) : null;
       const { box, held, have, deadline, runnerId } = trial
         ? { box: trial, held: trial, have: [trial.tokenId], deadline: (await trial.start()).run.leaseUntil.getTime() - 1000, runnerId: trial.runnerId }
@@ -2476,9 +2480,18 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
       }
       const use = (seat, at) => authenticateToken(timedMiddleware(() => at), seat.token);
       if (scenario === 'before expiry') assert.equal((await use(held, Date.now())).success, true);
-      const pending = await fetchAda(box, have);
-      if (scenario === 'already adopted') assert.equal((await use(pending, deadline - 1)).success, true);
-      if (scenario === 'retirement timeout') assert.equal((await startTimeout(() => use(pending, deadline - 1))).success, true);
+      const firstUseAt = deadline + (stamp ?? -1);
+      let pending;
+      if (stamp === null) pending = await fetchAda(box, have);
+      else {
+        const service = loadRunners(renewalClock(deadline - 1), loadTokens(renewalClock(deadline - 1, firstUseAt)));
+        pending = (await service.fetchSeats(box.credential, have)).seats.find(row => row.id === ada.id);
+        const saved = await prisma.appToken.findUniqueOrThrow({ where: { id: pending.tokenId }, select: { createdAt: true } });
+        assert.equal(saved.createdAt.getTime(), firstUseAt);
+        assert.equal(pending.expiresAt.getTime(), deadline - 1 + 30 * 86_400_000);
+      }
+      if (scenario === 'already adopted') assert.equal((await use(pending, firstUseAt)).success, true);
+      if (scenario === 'retirement timeout') assert.equal((await startTimeout(() => use(pending, firstUseAt))).success, true);
       const poll = (offset, ids, report, client) => {
         const clock = renewalClock(deadline + offset);
         return loadRunners(clock, loadTokens(clock), client).fetchSeats(box.credential, ids, report);
@@ -2500,7 +2513,8 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
           details: { path: ['tokenId'], equals: pending.tokenId } } });
         assert.equal(removed.count, 1);
       }
-      const ids = scenario === 'expired ID' ? have : scenario === 'empty list' ? [] : have.filter(id => id !== held.tokenId);
+      if (scenario === 'missing predecessor') await prisma.appToken.delete({ where: { id: held.tokenId } });
+      const ids = scenario === 'expired ID' ? have : scenario === 'empty list' || stamp !== null ? [] : have.filter(id => id !== held.tokenId);
       const interrupted = new Error('recovery report interrupted');
       let reports = 0;
       const client = prisma.$extends({ query: { agentRunner: { async update({ args, query }) {
@@ -2525,7 +2539,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
         assert.equal((await use(lost, deadline + 300)).success, true);
         return;
       }
-      const defer = ['lost history', 'already adopted', 'first use wins', 'retirement timeout'].includes(scenario);
+      const defer = ['lost history', 'missing predecessor', 'already adopted', 'first use wins', 'retirement timeout'].includes(scenario);
       const recover = () => defer && trial ? refuses(retry(), 'handoff_unavailable', 503) : retry();
       let fresh;
       if (scenario === 'first use wins' || scenario === 'retry wins') {
@@ -2578,6 +2592,24 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
   };
 
   for (const kind of ['personal', 'company']) {
+    await t.test(`${kind} runner: empty polls before expiry keep the newest unused reply`, async t => {
+      const { box, deadline } = await ordinaryRenewal(t, kind);
+      const poll = async at => {
+        const clock = renewalClock(at);
+        const reply = await loadRunners(clock, loadTokens(clock)).fetchSeats(box.credential, []);
+        return reply.seats.find(row => row.id === ada.id);
+      };
+      const first = await poll(deadline - 300);
+      const second = await poll(deadline - 200);
+      const fresh = await poll(deadline - 100);
+      assert.ok(first.token && second.token && fresh.token);
+      const auth = timedMiddleware(() => deadline - 50);
+      assert.equal((await authenticateToken(auth, first.token)).error?.code, 'invalid_token');
+      assert.equal((await authenticateToken(auth, second.token)).success, true);
+      assert.equal((await authenticateToken(auth, fresh.token)).success, true);
+      assert.equal((await authenticateToken(auth, second.token)).error?.code, 'invalid_token');
+    });
+
     for (const claim of ['empty', 'expired']) for (const phase of ['at commit', 'after delivery']) await t.test(
       `${kind} runner: a clock reversal ${phase} cannot revive an expired predecessor (${claim} claim)`, async t => {
       const { box, have, held, deadline, renew, runnerId } = await ordinaryRenewal(t, kind);
