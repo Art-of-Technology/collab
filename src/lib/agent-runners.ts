@@ -459,15 +459,20 @@ export async function fetchSeats(credential: string, have: string[],
   const { trialSeatId } = runner;
   const deliver = !trialSeatId || (await trialDelivery(prisma, runner.id, trialSeatId)).deliver;
   const mine = eligibleSeats(workspaceId, ownerId, trialSeatId);
-  const seats = await prisma.agentSeat.findMany({ where: mine, orderBy: { createdAt: 'asc' },
+  const readSeats = () => prisma.agentSeat.findMany({ where: mine, orderBy: { createdAt: 'asc' },
     select: { id: true, userId: true, ownerId: true, name: true, role: true, project: { select: { id: true, name: true, issuePrefix: true } } } });
+  let seats = await readSeats();
   const notStored: string[] = [], runsNotStored: string[] = [];
   let issuedTrialTokenId: string | null = null;
-  let missedLease = !deliver;
+  let missedLease = false;
+  const revokeTrialToken = async (id: string) => prisma.appToken.updateMany({
+    where: { id, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() },
+  });
   const prepareSeats = async () => {
     const now = new Date();
     const held = seats.length ? await prisma.appToken.findMany({ where: { runnerId: runner.id, userId: { in: seats.map(seat => seat.userId) }, isRevoked: false, tokenExpiresAt: { gt: now } },
-      orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, tokenExpiresAt: true, createdAt: true } }) : [];
+      orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, tokenExpiresAt: true } }) : [];
+    const trialDeadline = trialSeatId ? held.at(-1)?.tokenExpiresAt : null;
     const renewFrom = new Date(now.getTime() + RUNNER_RENEW_DAYS * 86_400_000);
     const answer = [];
     for (const { userId, ownerId: seatOwner, ...details } of seats) {
@@ -475,13 +480,16 @@ export async function fetchSeats(credential: string, have: string[],
       // A company runner can hold seats owned by different people. A personal runner already names its owner.
       const seat = company ? { ...details, ownerId: seatOwner } : details;
       // The newest of the seat's tokens that the runner says it holds.
-      const kept = held.find(token => token.userId === userId && have.includes(token.id));
+      const kept = held.find(token => token.userId === userId && have.includes(token.id)
+        && (!trialDeadline || (token.tokenExpiresAt && token.tokenExpiresAt >= trialDeadline)));
+      const holding = (token?: { id: string; tokenExpiresAt: Date | null }) => ({
+        ...seat, tokenId: token?.id ?? null, expiresAt: token?.tokenExpiresAt ?? null,
+      });
       if (kept?.tokenExpiresAt && kept.tokenExpiresAt > renewFrom) {
-        answer.push({ ...seat, tokenId: kept.id, expiresAt: kept.tokenExpiresAt });
+        answer.push(holding(kept));
         continue;
       }
       // A renewal that cannot be made leaves the runner the token it holds, which works until its own expiry.
-      const holding = kept ? { ...seat, tokenId: kept.id, expiresAt: kept.tokenExpiresAt } : { ...seat, tokenId: null, expiresAt: null };
       try {
         // Attribute an automated company mint to the seat account and runner, independent of the admitting Admin.
         const minted = await createAgentToken({ workspaceId, actorId: ownerId ?? userId, name: seat.name, access: 'write', expiresInDays: RUNNER_TOKEN_DAYS, runnerId: runner.id,
@@ -523,24 +531,31 @@ export async function fetchSeats(credential: string, have: string[],
             if (trialSeatId && (seat.id !== trialSeatId || !(await trialDelivery(tx, runner.id, trialSeatId)).deliver)) {
               throw new HandoffError('runner_trial_used', 'This trial has finished', 409);
             }
+            return trialSeatId ? live.find(row => row.id === spare) : undefined;
           } });
         // `problem` names why no token was made this time (its member is switched off, or the seat changed); the next ask tries again.
-        if (trialSeatId && !minted.error) issuedTrialTokenId = minted.id;
-        answer.push(minted.error ? { ...holding, problem: minted.error }
+        if (trialSeatId && !minted.error && minted.id) {
+          const original = minted.seat;
+          if (original?.tokenExpiresAt && minted.expiresAt < original.tokenExpiresAt) {
+            await revokeTrialToken(minted.id);
+            const usable = have.includes(original.id) && original.tokenExpiresAt > new Date() ? original : undefined;
+            answer.push({ ...holding(usable), problem: 'shorter_renewal' });
+            continue;
+          }
+          issuedTrialTokenId = minted.id;
+        }
+        answer.push(minted.error ? { ...holding(kept), problem: minted.error }
           : { ...seat, tokenId: minted.id, expiresAt: minted.expiresAt, token: minted.token });
       } catch (error) {
         if (!(error instanceof HandoffError) || error.code === 'runner_refused') throw error;
         if (error.code === 'runner_trial_used') missedLease = true;
-        if (error.code !== 'owner_inactive') answer.push({ ...holding, problem: error.code });
+        if (error.code !== 'owner_inactive') answer.push({ ...holding(kept), problem: error.code });
       }
     }
     return answer;
   };
   // A finished trial can report its program without preparing another seat.
   let answer = deliver ? await prepareSeats() : [];
-  const revokeTrialToken = async (id: string) => prisma.appToken.updateMany({
-    where: { id, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() },
-  });
   let trial;
   try {
     // The runner and its person are asked again on their rows, as for a token: a runner removed or replaced, or a
@@ -595,7 +610,8 @@ export async function fetchSeats(credential: string, have: string[],
     }
     trial = trialSeatId ? await trialDelivery(prisma, runner.id, trialSeatId, seats[0]) : null;
     // A renewal can commit after the earlier lease checks. Recover the seat without replaying the report.
-    if (trialSeatId && trial?.deliver && missedLease) {
+    if (trialSeatId && trial?.deliver && (missedLease || !answer.length)) {
+      if (!seats.length) seats = await readSeats();
       answer = await prepareSeats();
       trial = await trialDelivery(prisma, runner.id, trialSeatId, seats[0]);
     }
