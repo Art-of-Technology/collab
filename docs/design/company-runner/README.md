@@ -119,7 +119,7 @@ When a poll carries no state, room figures or ended runs, it updates the runner 
 
    If the held token expires during a write that would discard a usable renewal, Collab rolls back the write. The runner may never have received that renewal. For an eligible trial, Collab processes the report once and uses the same two recovery attempts to prepare the selected seat again. The pending renewal keeps its deadline until a valid replacement takes over.
 
-   When all of a runner's tokens for a seat have expired, issuing a replacement keeps only the newest expired token at its original deadline. A delayed request with that token gets `401 token_expired` until the runner uses the replacement, then `401 invalid_token`.
+   When all of a runner's tokens for a seat have expired, issuing a replacement keeps only the newest expired token at its original deadline. A delayed request with that token gets `401 token_expired` while Collab retains it. Collab can retire it on first use of the replacement or when it issues a second replacement, even if the first reply was lost. After retirement, the same request gets `401 invalid_token`.
 
    Collab refuses the replacement at its deadline and returns `401 token_expired` after it. If Collab detects expiry during the retirement write, it rolls back the retirement. If retirement commits before Collab detects expiry, the original stays retired and returns `401 invalid_token`. With equal deadlines, neither token can be used once that deadline arrives.
 
