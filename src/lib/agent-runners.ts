@@ -15,7 +15,7 @@ const PAIRING_MS = 15 * 60_000;
 const PAIRING_CAP = 50;
 /** A token a runner fetches lasts this many days. */
 export const RUNNER_TOKEN_DAYS = 30;
-/** Renew a held token with this many days or fewer left if the seat is still eligible for delivery. */
+/** A held token enters the renewal window with this many days left. */
 export const RUNNER_RENEW_DAYS = 7;
 /** What a runner says about itself. Anything but `working` means its seats have no room. */
 export const RUNNER_STATES = ['working', 'paused', 'disk_full'] as const;
@@ -425,9 +425,7 @@ export async function revokeProjectRunnerTokens(tx: Prisma.TransactionClient, wo
 /**
  * A personal runner can fetch its owner's eligible seats. An ordinary company runner can serve several owners.
  * A trial must pass `trialDelivery` even when it skips minting. `have` lists the IDs of the tokens the runner
- * holds. A first request, a lost file and a lost reply look alike when no usable token matches `have`. For an
- * eligible seat, issue a new token in that case or within `RUNNER_RENEW_DAYS` of expiry. Never decrypt a stored
- * token to send it again.
+ * holds. Never decrypt a stored token to send it again. See docs/design/company-runner/README.md for retry rules.
  *
  * Revoking the agent's last usable token on the Agent tokens page switches it off. If the agent is switched off
  * or removed, issuance returns `paused` alongside any held token. Only a person who manages agent tokens can
@@ -490,7 +488,7 @@ export async function fetchSeats(credential: string, have: string[],
       if (!seatOwner) continue;
       // A company runner can hold seats owned by different people. A personal runner already names its owner.
       const seat = company ? { ...details, ownerId: seatOwner } : details;
-      // The newest of the seat's tokens that the runner says it holds.
+      // For ordinary runners, even a stale ID can affect which token survives a retry.
       const claimed = held.filter(token => token.userId === userId && have.includes(token.id));
       let kept = claimed.find(token => !token.isRevoked && token.tokenExpiresAt && token.tokenExpiresAt > now
         && (!trialDeadline || token.tokenExpiresAt >= trialDeadline));
@@ -501,7 +499,6 @@ export async function fetchSeats(credential: string, have: string[],
         answer.push(holding(kept));
         continue;
       }
-      // A renewal that cannot be made leaves the runner the token it holds, which works until its own expiry.
       try {
         // Attribute an automated company mint to the seat account and runner, independent of the admitting Admin.
         const minted = await createAgentToken({ workspaceId, actorId: ownerId ?? userId, name: seat.name, access: 'write', expiresInDays: RUNNER_TOKEN_DAYS, runnerId: runner.id,
