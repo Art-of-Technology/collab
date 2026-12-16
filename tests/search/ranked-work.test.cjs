@@ -192,3 +192,16 @@ test('Given Orbit decision, when a verified session or a run asks for related No
   const revoked = { kind: 'session', userId: 'stranger', workspaceId: 'w' };
   await assert.rejects(relatedNotes.relatedNoteCandidates(revoked, related.query), { status: 403 });
 });
+
+test('Related Notes prefer the issue project before limiting and do not spend the page budget on excerpts', async () => {
+  const { service, query } = provider(() => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  // More than a page of higher-scoring hits, with long excerpts. The local match is beyond the indexed prefix.
+  await db.prisma.note.createMany({ data: Array.from({ length: 12 }, (_, i) => ({
+    id: 'handoff' + i, title: 'Memo', content: i ? 'starboard '.repeat(5) + '文 '.repeat(800) : 'filler '.repeat(1300) + 'starboard',
+    authorId: 'owner', workspaceId: 'w', projectId: i ? 'p2' : 'p1', scope: 'PROJECT',
+  })) });
+  const found = await notes.relatedNoteCandidates(session, 'starboard', { preferredProjectId: 'p1', limit: 5 });
+  assert.deepEqual(Array.from(found, n => n.id), ['handoff0', 'handoff1', 'handoff10', 'handoff11', 'handoff2']);
+});
