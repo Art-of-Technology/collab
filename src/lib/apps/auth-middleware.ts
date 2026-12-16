@@ -277,8 +277,13 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
     select: { id: true },
   });
   if (adoptedTokens.has(id)) {
-    const elapsed = await expiredBeforeRenewal(prisma);
-    return expired() ? 'expired' : elapsed ? 'expiredBeforeRenewal' : 'current';
+    try {
+      const elapsed = await expiredBeforeRenewal(prisma);
+      return expired() ? 'expired' : elapsed ? 'expiredBeforeRenewal' : 'current';
+    } catch (error) {
+      if (expired()) return 'expired';
+      throw error;
+    }
   }
 
   const expiredDuringWrite = new Error('Runner renewal expired during adoption');

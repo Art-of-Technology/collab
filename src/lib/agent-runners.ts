@@ -482,7 +482,7 @@ export async function fetchSeats(credential: string, have: string[],
     select: { id: true, userId: true, ownerId: true, name: true, role: true, project: { select: { id: true, name: true, issuePrefix: true } } } });
   let seats = await readSeats();
   const notStored: string[] = [], runsNotStored: string[] = [];
-  const readClaims = (ids: string[]) => ids.length ? prisma.$queryRaw<RunnerToken[]>`
+  const readClaims = (db: DB, ids: string[]) => ids.length ? db.$queryRaw<RunnerToken[]>`
     SELECT ${runnerTokenFields} FROM "AppToken" t WHERE t."runnerId" = ${runner.id}
       AND t."userId" = ANY(${seats.map(seat => seat.userId)}) AND t.id = ANY(${ids}) ORDER BY t."createdAt" DESC` : [];
   const issued = new Set<string>();
@@ -500,7 +500,7 @@ export async function fetchSeats(credential: string, have: string[],
     const now = new Date();
     const held = !seats.length ? [] : trialSeatId ? await prisma.appToken.findMany({
       where: { runnerId: runner.id, userId: { in: seats.map(seat => seat.userId) }, isRevoked: false, tokenExpiresAt: { gt: now } },
-      orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, tokenExpiresAt: true } }) : await readClaims(have);
+      orderBy: { createdAt: 'desc' }, select: { id: true, userId: true, tokenExpiresAt: true } }) : await readClaims(prisma, have);
     const trialDeadline = trialSeatId ? held.at(-1)?.tokenExpiresAt : null;
     const renewFrom = new Date(now.getTime() + RUNNER_RENEW_DAYS * 86_400_000);
     type HeldToken = { id: string; tokenExpiresAt: Date | null };
@@ -623,10 +623,10 @@ export async function fetchSeats(credential: string, have: string[],
     }
     return answer;
   };
-  let answer, trial;
+  let trial;
   try {
     // A finished trial can report its program without preparing another seat.
-    answer = deliver ? await prepareSeats() : [];
+    let answer = deliver ? await prepareSeats() : [];
     // The runner and its person are asked again on their rows, as for a token: a runner removed or replaced, or a
     // person switched off, since this ask began stores nothing.
     if (report.state || report.rooms?.length || report.ended?.length) await prisma.$transaction(async tx => {
@@ -667,18 +667,35 @@ export async function fetchSeats(credential: string, have: string[],
     });
     // Held tokens skip the mint checks. Trials check their single seat with the run below.
     // For other company runners, check every owner again before returning any seats.
-    if (company && !trialSeatId && answer.length) {
+    if (!trialSeatId && answer.length) {
       const original = new Map(seats.map(seat => [seat.id, seat]));
       while (answer.length) {
-        const current = await prisma.agentSeat.findMany({ where: { ...mine, id: { in: answer.map(row => row.id) } },
-          select: { id: true, ownerId: true, userId: true, projectId: true } });
-        const eligible = new Set(current.filter(row => {
-          const seat = original.get(row.id);
-          return seat && seat.ownerId === row.ownerId && seat.userId === row.userId && (seat.project?.id ?? null) === row.projectId;
-        }).map(row => row.id));
-        if (eligible.size === answer.length) break;
-        answer = answer.filter(row => eligible.has(row.id));
-        if (!issued.size || !await revokeIssued(new Set(answer.map(row => row.tokenId)))) break;
+        const ids = answer.flatMap(row => !('token' in row) && row.tokenId ? [row.tokenId] : []);
+        const snapshot = async (db: DB) => ({
+          held: await readClaims(db, ids),
+          current: company ? await db.agentSeat.findMany({ where: { ...mine, id: { in: answer.map(row => row.id) } },
+            select: { id: true, ownerId: true, userId: true, projectId: true } }) : null,
+        });
+        const { held, current } = company && ids.length
+          ? await prisma.$transaction(snapshot, { isolationLevel: 'RepeatableRead' })
+          : await snapshot(prisma);
+        if (current) {
+          const eligible = new Set(current.filter(row => {
+            const seat = original.get(row.id);
+            return seat && seat.ownerId === row.ownerId && seat.userId === row.userId && (seat.project?.id ?? null) === row.projectId;
+          }).map(row => row.id));
+          if (eligible.size < answer.length) {
+            answer = answer.filter(row => eligible.has(row.id));
+            if (issued.size && await revokeIssued(new Set(answer.map(row => row.tokenId)))) continue;
+          }
+        }
+        if (ids.length) {
+          const now = new Date();
+          const usable = new Set(held.filter(row => usableAt(row, now)).map(row => row.id));
+          answer = answer.map(row => 'token' in row || !row.tokenId || usable.has(row.tokenId) ? row
+            : { ...row, tokenId: null, expiresAt: null, problem: ('problem' in row && row.problem) || 'handoff_unavailable' });
+        }
+        break;
       }
     }
     // A renewal can commit after the earlier lease checks. Recover the seat without replaying the report.
@@ -696,19 +713,8 @@ export async function fetchSeats(credential: string, have: string[],
       if (!seats.length) seats = await readSeats();
       answer = await prepareSeats();
     }
-    let delivered = trial && !trial.deliver ? [] : answer;
+    const delivered = trial && !trial.deliver ? [] : answer;
     if (trialSeatId && issued.size && !delivered.length) await revokeIssued();
-    // Adoption or expiry can retire a held connection while the report is being saved.
-    if (!trialSeatId) {
-      const ids = delivered.flatMap(row => !('token' in row) && row.tokenId ? [row.tokenId] : []);
-      if (ids.length) {
-        const held = await readClaims(ids);
-        const now = new Date();
-        const current = new Set(held.filter(row => usableAt(row, now)).map(row => row.id));
-        delivered = delivered.map(row => 'token' in row || !row.tokenId || current.has(row.tokenId) ? row
-          : { ...row, tokenId: null, expiresAt: null, problem: ('problem' in row && row.problem) || 'handoff_unavailable' });
-      }
-    }
     return { runner: { id: runner.id, name: runner.name, workspaceId, ownerId, ...(company && { kind: 'company' as const }),
       ...(trial && { trial: { seatId: trialSeatId, usedAt: trial.usedAt } }) },
       seats: delivered, ...(notStored.length > 0 && { refused: notStored }),
