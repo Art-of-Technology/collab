@@ -8,7 +8,6 @@ import { ROLE_CATALOGUE } from '@/lib/agent-role-catalogue';
 import { earlyAnswers, isStopIssueDone, lastAssigned } from '@/lib/agent-stop-boundary';
 import { emailDeclaredStop } from '@/lib/agent-stop-email';
 import type { AppAuthContext } from '@/lib/apps/auth-middleware';
-import type { SearchCaller } from '@/lib/agent-search-scope';
 import { assertLegacyIssueWriteAllowed, ForgeProjectWriteError } from '@/lib/forge/legacy-write-guard';
 import { AGENT_APP_SLUG } from '@/lib/agent-tokens';
 import { recordCommentAcks } from '@/lib/issue-comment-acks';
@@ -959,68 +958,6 @@ type Ref = { id: string; issueKey: string | null; title: string; projectId: stri
 const toRef = (issue: Ref) => ({ id: issue.id, issueKey: issue.issueKey, title: issue.title, projectId: issue.projectId, status: issue.projectStatus?.name ?? null,
   category: categoryOf(issue.projectStatus), ...(issue.agentRequestRole && { requestRole: issue.agentRequestRole }) });
 
-/** How long run context waits for related Notes, and how many it lists (CLB-1567, docs/agent-search.md § Ranking and handoffs). */
-export const RELATED_NOTES_MS = 250;
-const RELATED_NOTES = 5;
-/** The words of an issue a related Note is searched by: any of them, the title's first. Common words say nothing of the work. */
-const RELATED_TERMS = 12;
-const COMMON_WORDS = new Set(['about', 'after', 'also', 'before', 'from', 'have', 'into', 'only', 'that', 'than', 'their', 'them', 'then', 'there',
-  'these', 'they', 'this', 'what', 'when', 'where', 'which', 'with', 'will', 'would', 'should', 'could', 'each', 'given']);
-export type RelatedSearch = { mode: 'keyword'; fallback: boolean; reason: string | null };
-
-/** Enough of a description for its first words; the rest is never read, so a long one costs nothing. */
-const RELATED_TEXT = 4000;
-
-function relatedQuery(title: string, description: string | null) {
-  // Tags are dropped so markup is never a search word; the text itself is only searched, never shown. A tag holds no
-  // `<`, so unclosed markup is read once.
-  const words = `${title} ${(description ?? '').slice(0, RELATED_TEXT).replace(/<[^<>]*>/g, ' ')}`.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? [];
-  return [...new Set(words.filter(word => !COMMON_WORDS.has(word)))].slice(0, RELATED_TERMS).join(' or ');
-}
-
-/**
- * Up to five Notes related to an issue the caller has just been allowed to read: titles and links, no snippet. Read
- * through the one search service as the caller, so its token's scopes, its seat's project and its current Note access
- * apply. The issue's project comes first; a Note found by both lookups is listed once. A lookup that fails or takes more
- * than 250 ms leaves the list empty and says why: the rest of the handoff never waits for it.
- */
-async function relatedNotesFor(context: Caller, issue: { projectId: string; title: string; description: string | null }):
-  Promise<{ relatedNotes: { title: string; url: string }[]; relatedSearch: RelatedSearch }> {
-  const none = (reason: string | null) => ({ relatedNotes: [], relatedSearch: { mode: 'keyword' as const, fallback: reason !== null, reason } });
-  const text = relatedQuery(issue.title, issue.description);
-  if (!text) return none(null);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const lookup = (async () => {
-      // Loaded here, so the search stack is read only by run context.
-      const { relatedNoteCandidates } = await import('@/lib/agent-search-related');
-      const caller: SearchCaller = context.token ? { kind: 'token', userId: context.user.id, workspaceId: context.workspace.id, scopes: [...context.token.scopes] }
-        : { kind: 'session', userId: context.user.id, workspaceId: context.workspace.id };
-      const options = { workspaceSlug: context.workspace.slug };
-      return Promise.all([
-        // A seat of another project may not search this one: it gets its own project's Notes only.
-        relatedNoteCandidates(caller, text, { ...options, projectId: issue.projectId, limit: RELATED_NOTES })
-          .catch(error => { if (error?.code === 'project_not_found') return []; throw error; }),
-        relatedNoteCandidates(caller, text, { ...options, limit: RELATED_NOTES * 2 }),
-      ]);
-    })();
-    lookup.catch(() => undefined);
-    const found = await Promise.race([lookup, new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), RELATED_NOTES_MS); })]);
-    if (found === 'timeout') return none('timeout');
-    const [local, wide] = found;
-    const urls = new Set<string>();
-    const relatedNotes = [...local, ...wide.filter(note => note.projectId === issue.projectId), ...wide.filter(note => note.projectId !== issue.projectId)]
-      .filter(note => !urls.has(note.url) && !!urls.add(note.url)).slice(0, RELATED_NOTES).map(note => ({ title: note.title, url: note.url }));
-    return { relatedNotes, relatedSearch: { mode: 'keyword', fallback: false, reason: null } };
-  } catch (error) {
-    // Search's own refusals (a missing scope, a retired seat, access that changed) name themselves; anything else is unavailable.
-    const code = (error as { code?: unknown; status?: unknown })?.code;
-    return none(typeof code === 'string' && typeof (error as { status?: unknown }).status === 'number' ? code : 'unavailable');
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
-}
-
 /**
  * What a fresh session needs to work an issue, in one read: the issue, the repository of its project (null when none is
  * worked out or the assignee's role needs none), the exit note of the last run that finished and
@@ -1051,8 +988,6 @@ export async function runContext(context: Caller, issueIdOrKey: string) {
       agentRuns: { orderBy: { startedAt: 'desc' }, take: 1, select: { outcome: true, endedAt: true } } } },
   } });
   if (!issue) throw new HandoffError('not_found', 'Issue not found', 404);
-  // Only now that the issue is readable are its words searched; the lookup runs while the rest is read.
-  const related = relatedNotesFor(context, issue);
   // The project's lead, or the workspace's Lead (CLB-952) while the project has no active lead seat of its own.
   const assigned = issue.assigneeId ? await prisma.agentSeat.findFirst({ where: { userId: issue.assigneeId, workspaceId: context.workspace.id, role: 'lead', retiredAt: null,
     OR: [{ projectId: issue.projectId }, { projectId: null }] }, select: { userId: true, projectId: true } }) : null;
@@ -1149,8 +1084,6 @@ export async function runContext(context: Caller, issueIdOrKey: string) {
     ...(lead && { lead: { cap: LEAD_CAP, seats: await Promise.all(seats.map(async seat => ({ userId: seat.userId, name: seat.name, role: seat.role,
       openFromLead: await prisma.issue.count({ where: fromLeads(seat, issue.projectId, lead.userId) }),
       ...(asLead && { owner: seat.owner, room: seat.room, openRuns: seat.openRuns }) }))) } }),
-    // Notes related to the issue, as titles and links, and how they were found (CLB-1567).
-    ...await related,
     // Where the rest is: the project's context, what was said before the last note, and the timeline, which holds a late exit note.
     commands: [`collab context get --project-id ${issue.projectId}`, `collab comments list ${key}`, `collab issues activity ${key}`,
       `collab seat request --from-issue ${key} --role review|release|security|developer --title TITLE --body-file FILE`,
