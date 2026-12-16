@@ -25,12 +25,13 @@ for (const [group, name] of Object.entries({
 
 // Test-only adapter. Patches describe differences from the validated baseline.
 function eligibleFallback({ route, fallback }, at) {
+  if (fallback === null) return null;
   const candidate = { ...defaults.fallback, ...fallback };
   const receipt = candidate.receipt && { ...defaults.fallback.receipt, ...candidate.receipt };
   return candidate.approved && !candidate.held && candidate.freshUntil > at &&
     receipt?.status === 'validated' && receipt.expires > at &&
     Object.keys(route).every(key => candidate[key] === route[key] && receipt[key] === route[key]) &&
-    Number.isFinite(candidate.capacity) && candidate.cost <= candidate.capacity
+    Number.isFinite(candidate.capacity)
     ? candidate.cost : null;
 }
 
@@ -67,8 +68,35 @@ function replay(id, input) {
     delete state.holds[sequence];
   }
 
-  function decide(step, lead, remaining) {
-    const { at, use = 'primary', runner = claim.runner, generation = claim.generation } = step;
+  // Check and debit both limits together. A rejected route and an
+  // unfunded route require different next checks.
+  function reserve(step, remaining, key) {
+    const { at } = step;
+    const fallback = step.use === 'fallback' || (input.fallback !== null &&
+      Number.isFinite(remaining.primary) && (remaining.primary < cost || available() < cost));
+    const route = fallback ? 'fallback' : 'primary';
+    if (at < state.cooldown[route]) return { cause: 'outage', next: state.cooldown[route] };
+    const bound = fallback ? eligibleFallback(input, at) : cost;
+    if (!Number.isSafeInteger(bound) || bound <= 0) return { cause: 'no-route', next: 'revalidate' };
+    if (!Number.isFinite(remaining[route]) || remaining[route] < bound || available() < bound) {
+      return { cause: 'quota', next: step.reset ?? input.reset ?? 'capacity update' };
+    }
+    remaining[route] -= bound;
+    state.holds[key] = bound;
+    assert.ok(available() >= 0);
+    return { route, bound };
+  }
+
+  function admissionBlock(step) {
+    const { at, runner = claim.runner, generation = claim.generation } = step;
+    if (step.held) return { cause: 'held', next: 'release' };
+    if (generation !== claim.generation || runner !== claim.runner || at >= claim.expires) {
+      return { cause: 'claim', next: 'checkout' };
+    }
+  }
+
+  function decide(step, lead, remaining, protectedTurns) {
+    const { at } = step;
     if (state.complete) return {};
     if (state.wait?.cause === 'uncertain') {
       if (step.receipt === 'applied') {
@@ -83,36 +111,26 @@ function replay(id, input) {
     if (state.wait &&
         (typeof state.wait.next !== 'number' || at < state.wait.next)) return state.wait;
     if (state.attempts >= 3) return { cause: 'exhausted', next: 'incident' };
-    if (step.held) return { cause: 'held', next: 'release' };
-    if (generation !== claim.generation || runner !== claim.runner || at >= claim.expires) {
-      return { cause: 'claim', next: 'checkout' };
-    }
+    const blocked = admissionBlock(step);
+    if (blocked) return blocked;
 
     if (state.quota) {
       if (typeof state.quota.next === 'number' && at < state.quota.next) return state.quota;
       if (!Number.isFinite(step.capacity)) return { cause: 'quota', next: 'capacity update' };
       state.quota = null;
     }
-    const fallback = use === 'fallback' || (input.primaryCapacity < cost);
-    const route = fallback ? 'fallback' : 'primary';
-    if (at < state.cooldown[route]) return { cause: 'outage', next: state.cooldown[route] };
-    const bound = fallback ? eligibleFallback(input, at) : cost;
-    if (!Number.isSafeInteger(bound) || bound <= 0 ||
-        (fallback && (bound > available() || remaining.fallback < bound))) {
-      return { cause: 'no-route', next: 'revalidate' };
+    const turn = protectedTurns.get(lead) ?? reserve(step, remaining, rows.length + 1);
+    if (turn.cause) {
+      if (turn.cause === 'quota' && candidates.length === 1) state.quota = turn;
+      return turn;
     }
-    if (!fallback && (!Number.isFinite(remaining.primary) || remaining.primary < bound || available() < bound)) {
-      const wait = { cause: 'quota', next: step.reset ?? input.reset ?? 'capacity update' };
-      if (candidates.length === 1) state.quota = wait;
-      return wait;
-    }
-
-    // The check and reservation form one synchronous admission. Holds
-    // survive dropped replies and are settled only by their own receipt.
+    const { route, bound } = turn;
     const sequence = rows.length + 1;
-    remaining[route] -= bound;
-    state.holds[sequence] = bound;
-    assert.ok(available() >= 0);
+    if (protectedTurns.has(lead)) {
+      // Transfer the Lead's reservation to its receipt without charging twice.
+      state.holds[sequence] = state.holds[lead];
+      delete state.holds[lead];
+    }
     state.attempts++;
     if (waitingSince) {
       if (Object.hasOwn(waitingSince, lead)) waitingSince[lead] = at;
@@ -131,14 +149,22 @@ function replay(id, input) {
   for (const step of input.steps) {
     if (step.restart) state = JSON.parse(JSON.stringify(state));
     for (const [sequence, actual] of step.settle ?? []) settle(sequence, actual);
-    // One batch is a simultaneous arrival. Developers have no protected
-    // place. Ties retain arrival order. Every batch requests fresh turns.
+    // Capacity is a fresh snapshot per batch. A queued Lead can arrive
+    // later, so protect its turn before any developer can draw funds.
     const { capacity = input.primaryCapacity ?? cap } = step;
     const remaining = { primary: capacity, fallback: (input.fallback ?? {}).capacity ?? defaults.fallback.capacity };
     const age = lead => waitingSince?.[lead] ?? Infinity;
-    for (const lead of [...candidates].sort((a, b) => age(a) - age(b))) {
+    const oldestFirst = (a, b) => age(a) - age(b);
+    const protectedTurns = new Map();
+    const queued = candidates.filter(name => Object.hasOwn(waitingSince ?? {}, name));
+    for (const lead of queued.sort(oldestFirst)) {
+      // Reprice an outstanding turn against the current route snapshot.
+      delete state.holds[lead];
+      if (!admissionBlock(step)) protectedTurns.set(lead, reserve(step, remaining, lead));
+    }
+    for (const lead of [...(step.arrivals ?? candidates)].sort(oldestFirst)) {
       if (candidates.length > 1) state.attempts = 0;
-      const decision = decide(step, lead, remaining);
+      const decision = decide(step, lead, remaining, protectedTurns);
       const { cause = null, next = null, starts = 0, effectCount = 0 } = decision;
       const sequence = rows.length + 1;
       const eventId = id + '-' + sequence;

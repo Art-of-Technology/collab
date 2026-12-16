@@ -354,7 +354,7 @@
         {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"quota","owner":"Stech Lead","nextCheck":"capacity update","attempts":0,"starts":0,"effectCount":0}
       ],
       "observations": [
-        {"version":1,"eventId":"exhausted-1","sourceProject":"Collab","issueId":"Collab-exhausted","runId":"exhausted","generation":1,"sequence":1,"observedUtc":"2030-01-01T23:00:00.000Z","evidenceRef":"fixture:exhausted-1","at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","causeId":"Collab-exhausted/Collab/no-route","failureClass":"no-route","eligibility":"waiting","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+        {"version":1,"eventId":"exhausted-1","sourceProject":"Collab","issueId":"Collab-exhausted","runId":"exhausted","generation":1,"sequence":1,"observedUtc":"2030-01-01T23:00:00.000Z","evidenceRef":"fixture:exhausted-1","at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"quota","causeId":"Collab-exhausted/Collab/quota","failureClass":"quota","eligibility":"waiting","owner":"Stech Lead","nextCheck":"capacity update","attempts":0,"starts":0,"effectCount":0}
       ]
     },
     {
@@ -373,7 +373,7 @@
         {"at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"quota","owner":"Stech Lead","nextCheck":"capacity update","attempts":0,"starts":0,"effectCount":0}
       ],
       "observations": [
-        {"version":1,"eventId":"unaffordable-1","sourceProject":"Collab","issueId":"Collab-unaffordable","runId":"unaffordable","generation":1,"sequence":1,"observedUtc":"2030-01-01T23:00:00.000Z","evidenceRef":"fixture:unaffordable-1","at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"no-route","causeId":"Collab-unaffordable/Collab/no-route","failureClass":"no-route","eligibility":"waiting","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+        {"version":1,"eventId":"unaffordable-1","sourceProject":"Collab","issueId":"Collab-unaffordable","runId":"unaffordable","generation":1,"sequence":1,"observedUtc":"2030-01-01T23:00:00.000Z","evidenceRef":"fixture:unaffordable-1","at":0,"lead":"Collab","route":null,"claim":"r1/1","cause":"quota","causeId":"Collab-unaffordable/Collab/quota","failureClass":"quota","eligibility":"waiting","owner":"Stech Lead","nextCheck":"capacity update","attempts":0,"starts":0,"effectCount":0}
       ]
     },
     {
@@ -703,7 +703,7 @@
       ],
       "observations": [
         {"version":1,"eventId":"shared-fallback-1","sourceProject":"Collab","issueId":"Collab-shared-fallback","runId":"shared-fallback-1","generation":1,"sequence":1,"observedUtc":"2030-01-01T23:00:00.000Z","evidenceRef":"fixture:shared-fallback-1","at":0,"lead":"Collab","route":"fallback","claim":"r1/1","cause":null,"causeId":null,"failureClass":null,"eligibility":"admitted","owner":null,"nextCheck":null,"attempts":1,"starts":1,"effectCount":1},
-        {"version":1,"eventId":"shared-fallback-2","sourceProject":"Stech","issueId":"Stech-shared-fallback","runId":"shared-fallback-2","generation":1,"sequence":2,"observedUtc":"2030-01-01T23:00:00.000Z","evidenceRef":"fixture:shared-fallback-2","at":0,"lead":"Stech","route":null,"claim":"r1/1","cause":"no-route","causeId":"Stech-shared-fallback/Stech/no-route","failureClass":"no-route","eligibility":"waiting","owner":"Stech Lead","nextCheck":"revalidate","attempts":0,"starts":0,"effectCount":0}
+        {"version":1,"eventId":"shared-fallback-2","sourceProject":"Stech","issueId":"Stech-shared-fallback","runId":"shared-fallback-2","generation":1,"sequence":2,"observedUtc":"2030-01-01T23:00:00.000Z","evidenceRef":"fixture:shared-fallback-2","at":0,"lead":"Stech","route":null,"claim":"r1/1","cause":"quota","causeId":"Stech-shared-fallback/Stech/quota","failureClass":"quota","eligibility":"waiting","owner":"Stech Lead","nextCheck":"2030-01-02T00:00:00.000Z","attempts":0,"starts":0,"effectCount":0}
       ],
       "ledger": [[0,2]]
     },
@@ -725,7 +725,7 @@
       ],
       "observations": [
         {"version":1,"eventId":"shared-primary-1","sourceProject":"Collab","issueId":"Collab-shared-primary","runId":"shared-primary-1","generation":1,"sequence":1,"observedUtc":"2030-01-01T23:00:00.000Z","evidenceRef":"fixture:shared-primary-1","at":0,"lead":"Collab","route":"primary","claim":"r1/1","cause":null,"causeId":null,"failureClass":null,"eligibility":"admitted","owner":null,"nextCheck":null,"attempts":1,"starts":1,"effectCount":1},
-        {"version":1,"eventId":"shared-primary-2","sourceProject":"Stech","issueId":"Stech-shared-primary","runId":"shared-primary-2","generation":1,"sequence":2,"observedUtc":"2030-01-01T23:00:00.000Z","evidenceRef":"fixture:shared-primary-2","at":0,"lead":"Stech","route":null,"claim":"r1/1","cause":"quota","causeId":"Stech-shared-primary/Stech/quota","failureClass":"quota","eligibility":"waiting","owner":"Stech Lead","nextCheck":"2030-01-02T00:00:00.000Z","attempts":0,"starts":0,"effectCount":0}
+        {"version":1,"eventId":"shared-primary-2","sourceProject":"Stech","issueId":"Stech-shared-primary","runId":"shared-primary-2","generation":1,"sequence":2,"observedUtc":"2030-01-01T23:00:00.000Z","evidenceRef":"fixture:shared-primary-2","at":0,"lead":"Stech","route":"fallback","claim":"r1/1","cause":null,"causeId":null,"failureClass":null,"eligibility":"admitted","owner":null,"nextCheck":null,"attempts":1,"starts":1,"effectCount":1}
       ],
       "ledger": [[0,4]]
     },
@@ -749,7 +749,12 @@
         {"at":1,"lead":"Stech","route":"primary","claim":"r1/1","cause":null,"owner":null,"nextCheck":null,"attempts":1,"starts":1,"effectCount":1},
         {"at":1,"lead":"Collab","route":"primary","claim":"r1/1","cause":null,"owner":null,"nextCheck":null,"attempts":1,"starts":1,"effectCount":1}
       ],
-      "observations": [],
+      "observations": [
+        {"version":1,"eventId":"developers-first-1","sourceProject":"Collab","issueId":"Collab-developers-first","runId":"developers-first-1","generation":1,"sequence":1,"observedUtc":"2030-01-01T23:00:00.000Z","evidenceRef":"fixture:developers-first-1","at":0,"lead":"Developer","route":"primary","claim":"r1/1","cause":null,"causeId":null,"failureClass":null,"eligibility":"admitted","owner":null,"nextCheck":null,"attempts":1,"starts":1,"effectCount":1},
+        {"version":1,"eventId":"developers-first-2","sourceProject":"Collab","issueId":"Collab-developers-first","runId":"developers-first-2","generation":1,"sequence":2,"observedUtc":"2030-01-01T23:00:00.000Z","evidenceRef":"fixture:developers-first-2","at":0,"lead":"Developer2","route":null,"claim":"r1/1","cause":"quota","causeId":"Collab-developers-first/Developer2/quota","failureClass":"quota","eligibility":"waiting","owner":"Stech Lead","nextCheck":"2030-01-02T00:00:00.000Z","attempts":0,"starts":0,"effectCount":0},
+        {"version":1,"eventId":"developers-first-3","sourceProject":"Stech","issueId":"Stech-developers-first","runId":"developers-first-3","generation":1,"sequence":3,"observedUtc":"2030-01-01T23:00:01.000Z","evidenceRef":"fixture:developers-first-3","at":1,"lead":"Stech","route":"primary","claim":"r1/1","cause":null,"causeId":null,"failureClass":null,"eligibility":"admitted","owner":null,"nextCheck":null,"attempts":1,"starts":1,"effectCount":1},
+        {"version":1,"eventId":"developers-first-4","sourceProject":"Collab","issueId":"Collab-developers-first","runId":"developers-first-4","generation":1,"sequence":4,"observedUtc":"2030-01-01T23:00:01.000Z","evidenceRef":"fixture:developers-first-4","at":1,"lead":"Collab","route":"primary","claim":"r1/1","cause":null,"causeId":null,"failureClass":null,"eligibility":"admitted","owner":null,"nextCheck":null,"attempts":1,"starts":1,"effectCount":1}
+      ],
       "ledger": [[0,7],[0,7]]
     }
   ]
