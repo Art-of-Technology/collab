@@ -1249,6 +1249,61 @@ test('context selects bounded project pipeline by default and keeps explicit leg
   }
 });
 
+test('search preserves ranked methods, links, fallback and nextOffset on a shortened page', async t => {
+  const response = {
+    query: 'Response', requestedMode: 'hybrid', mode: 'keyword',
+    results: [{ id: 'c1001', type: 'activity', sourceKind: 'reply', sourceId: 'c1001', issueId: 'i1', projectId: 'p1',
+      url: '/w/issues/CLB-500', title: 'Reply', excerpt: 'Response', updatedAt: '2026-01-01T00:00:00.000Z',
+      matchType: 'keyword', methods: ['keyword', 'fuzzy'], score: 0.032787 }],
+    pagination: { offset: 0, nextOffset: 1, hasMore: true },
+    metadata: {
+      fallback: { from: 'hybrid', to: 'keyword', reason: 'not_configured' },
+      vectorCoverage: { status: 'unavailable', reason: 'not_configured' },
+      budget: { maxTokens: 4000, truncated: true },
+    },
+  };
+  const f = await fixture(t, (_req, res) => res.end(JSON.stringify(response)));
+  const result = await f.run(['search', '--query', 'Response', '--mode', 'hybrid', '--limit', '5', '--max-tokens', '4000']);
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.data, response);
+  assert.match((await f.run(['--help'])).data.commands.search.description, /pagination\.nextOffset/);
+});
+
+test('run context preserves related note titles, links and retrieval status', async t => {
+  const response = {
+    issue: { issueKey: 'CLB-500' },
+    relatedNotes: [{ title: 'Orbit decision', url: '/w/notes/n1' }, { title: 'Orbit decision', url: '/w/notes/n4' }],
+    relatedSearch: { mode: 'keyword', fallback: false, reason: null },
+  };
+  const timeout = { ...response, relatedNotes: [], relatedSearch: { mode: 'keyword', fallback: true, reason: 'timeout' } };
+  const contexts = [response, timeout];
+  const f = await fixture(t, (_req, res) => res.end(JSON.stringify(contexts[f.calls.length - 1])));
+  for (const context of contexts) {
+    const result = await f.run(['run', 'context', 'CLB-500']);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(new URL(f.calls.at(-1).url, f.url).pathname, '/api/apps/auth/issues/CLB-500/run-context');
+    assert.deepEqual(result.data, context);
+  }
+  assert.match((await f.run(['--help'])).data.commands['run context'].description, /relatedNotes.*relatedSearch/);
+});
+
+test('semantic search fails explicitly with the semantic_unavailable diagnostic', async t => {
+  const f = await fixture(t, (_req, res) => {
+    res.writeHead(503);
+    res.end(JSON.stringify({ error: 'semantic_unavailable', error_description: 'PRIVATE_SENTINEL' }));
+  });
+  const result = await f.run(['search', '--query', 'Response', '--mode', 'semantic']);
+  assert.equal(result.code, 5);
+  assert.equal(result.stdout, '');
+  assert.equal(result.error.error, 'semantic_unavailable');
+  assert.equal(result.error.status, 503);
+  assert.match(result.error.message, /--mode keyword.*--mode hybrid/);
+  assert.ok(!result.stderr.includes('PRIVATE_SENTINEL'));
+  assert.equal(f.calls.length, 1);
+  assert.equal(new URL(f.calls[0].url, f.url).searchParams.get('mode'), 'semantic');
+  assert.match((await f.run(['--help'])).data.commands.search.description, /semantic_unavailable/);
+});
+
 test('search follows nextOffset beyond 50000', async t => {
   const f = await fixture(t, (req, res) => {
     const offset = new URL(req.url, 'http://localhost').searchParams.get('offset');
@@ -1347,7 +1402,7 @@ test('retrieval trims text bounds and accepts valid calendar dates and sibling c
 });
 
 test('retrieval errors retain safe machine codes without echoing provider or record details', async t => {
-  for (const [code, status] of [['semantic_unavailable', 503], ['scope_too_large', 422], ['budget_too_small', 422]]) {
+  for (const [code, status] of [['scope_too_large', 422], ['budget_too_small', 422]]) {
     const f = await fixture(t, (_req, res) => { res.writeHead(status); res.end(JSON.stringify({ error: code, error_description: 'PRIVATE_SENTINEL' })); });
     const result = await f.run(['search', '--query', 'x', '--mode', 'semantic']);
     assert.equal(result.code, 5); assert.equal(result.error.error, code); assert.equal(result.error.status, status);
