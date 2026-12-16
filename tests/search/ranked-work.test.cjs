@@ -1,6 +1,6 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
+const { readFileSync, statSync } = require('node:fs');
 const { resolve } = require('node:path');
 const { Prisma, PrismaClient } = require('@prisma/client');
 const { seed, services, queryCases, expectedIds, p95Ms, controlAfter, related } = require('./workspace-fixture.cjs');
@@ -23,7 +23,7 @@ function withProvider(raw, getCollection) {
   const service = load('src/lib/agent-search.ts', {
     ...deps, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'), '@/lib/html-sanitizer': load('src/lib/html-sanitizer.ts'),
     './agent-search-query': query, './agent-search-lexical': load('src/lib/agent-search-lexical.ts', deps), './agent-search-vectors': vectors,
-  }, { Buffer });
+  }, { Buffer, setTimeout, clearTimeout });
   return { service, query, search: request => service.searchProjectContent(context, query.searchQuerySchema.parse(request)) };
 }
 
@@ -323,4 +323,77 @@ test('Related words match whole words that begin or end with a non-ASCII letter 
   const find = async text => Array.from(await notes.relatedNoteCandidates(session, text, { preferredProjectId: 'p1', limit: 5 }), n => n.id);
   const found = [await find('kaydı or windward'), await find('ölçüm or windward'), await find('bilge or windward')];
   assert.deepEqual(found, [['turkish-title'], ['turkish-body'], ['snake']]);
+});
+
+// CLB-1716: production's app runs at its one-core limit, so each turn of the app between two statements costs
+// 30 to 90 ms. A lookup that needs the app between its reads cannot finish in the budget there.
+test('A related Note lookup finishes within 250 ms while the app takes 30 ms to answer each turn', async () => {
+  const { service, query } = provider(() => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  const lookup = () => notes.relatedNoteCandidates(session, related.query, { preferredProjectId: 'p1', limit: 5, deadline: Date.now() + 250 });
+  assert.equal((await lookup()).length, 5);
+  // Every timer turn holds the app for 30 ms, so every answer from the database waits for one.
+  const busy = setInterval(() => { const until = Date.now() + 30; while (Date.now() < until); }, 0);
+  try {
+    const outcomes = [];
+    for (let i = 0; i < 5; i++) outcomes.push(await lookup().then(found => found.length, error => error.code));
+    assert.ok(outcomes.filter(found => found === 5).length >= 4, `outcomes: ${outcomes.join(', ')}`);
+  } finally {
+    clearInterval(busy);
+  }
+});
+
+test('Related Note lookups waiting for a busy pool time out near their deadline, stay bounded, and never rank once expired', async t => {
+  // PostgreSQL's own statement log says what each connection ran; the cluster writes it beside its socket directory.
+  const log = resolve(new URL(db.url).searchParams.get('host'), 'server.log');
+  db.psql("ALTER SYSTEM SET log_statement = 'all'; SELECT pg_reload_conf();");
+  t.after(() => db.psql('ALTER SYSTEM RESET log_statement; SELECT pg_reload_conf();'));
+  const client = new PrismaClient({ datasourceUrl: db.url + '&connection_limit=1' });
+  t.after(() => client.$disconnect());
+  const { service, query } = withProvider(client, () => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  await sleep(100);
+  const from = statSync(log).size;
+  // The only connection is taken before any lookup asks for one.
+  let taken;
+  const holding = new Promise(resolve => { taken = resolve; });
+  const held = client.$transaction(async tx => { await tx.$queryRaw`SELECT 1`; taken(); await sleep(800); }, { timeout: 5000 });
+  await holding;
+  const started = Date.now();
+  const outcomes = await Promise.all(Array.from({ length: 6 }, () => notes.relatedNoteCandidates(session, related.query, { deadline: started + 250 })
+    .then(() => 'completed', error => `${error.code} after ${Date.now() - started >= 450 ? 'too long' : 'the deadline'}`)));
+  // Four wait for a connection and give up near the deadline; the rest are refused at once rather than queued.
+  assert.deepEqual(outcomes.sort(), [...Array(2).fill('busy after the deadline'), ...Array(4).fill('timeout after the deadline')]);
+  await held;
+  // Each of the four reaches the database late, stops at its first statement and releases the connection.
+  const written = () => readFileSync(log, 'utf8').slice(from);
+  for (let waited = 0; (written().match(/outside the valid range for parameter "statement_timeout"/g) ?? []).length < 4 && waited < 3000; waited += 50) await sleep(50);
+  assert.equal((written().match(/outside the valid range for parameter "statement_timeout"/g) ?? []).length, 4, written());
+  assert.ok(!/WITH links AS MATERIALIZED|"public"\."Workspace"/.test(written()), 'an expired lookup read or ranked');
+  // With the expired ones settled, a fresh lookup is admitted and answered.
+  assert.ok((await notes.relatedNoteCandidates(session, related.query, { deadline: Date.now() + 1000 })).length > 0);
+});
+
+test('A related Note whose expiry has passed stays hidden from a reader who did not write it, whatever the database session time zone', async t => {
+  // Prisma stores UTC in timestamp columns; a session west of UTC must not see an expired Note as current.
+  const client = new PrismaClient({ datasourceUrl: db.url + '&options=' + encodeURIComponent('-c TimeZone=America/Los_Angeles') });
+  t.after(() => client.$disconnect());
+  assert.deepEqual(await client.$queryRaw`SELECT current_setting('TimeZone') AS zone`, [{ zone: 'America/Los_Angeles' }]);
+  const { service, query } = withProvider(client, () => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  const hour = 60 * 60 * 1000;
+  await db.prisma.note.createMany({ data: [
+    { id: 'lapsed', title: 'Gangway lapsed', content: 'gangway', authorId: 'owner', workspaceId: 'w', projectId: 'p1', scope: 'PROJECT', expiresAt: new Date(Date.now() - 2 * hour) },
+    { id: 'current', title: 'Gangway current', content: 'gangway', authorId: 'owner', workspaceId: 'w', projectId: 'p1', scope: 'PROJECT', expiresAt: new Date(Date.now() + 2 * hour) },
+  ] });
+  t.after(() => db.prisma.note.deleteMany({ where: { id: { in: ['lapsed', 'current'] } } }));
+  const found = await notes.relatedNoteCandidates(session, 'gangway', { preferredProjectId: 'p1', limit: 5 });
+  assert.deepEqual(found.map(n => n.id), ['current']);
+  // The author still sees their own expired Note, as before.
+  const own = await notes.relatedNoteCandidates({ kind: 'session', userId: 'owner', workspaceId: 'w' }, 'gangway', { preferredProjectId: 'p1', limit: 5 });
+  assert.deepEqual(own.map(n => n.id).sort(), ['current', 'lapsed']);
 });

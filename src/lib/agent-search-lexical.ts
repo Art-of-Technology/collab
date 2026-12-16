@@ -41,7 +41,7 @@ function source(scope: SearchScope, kind: LexicalSource) {
     where: sql`${common}
       AND (d."projectId" IS NULL OR EXISTS (SELECT 1 FROM "Project" p WHERE p.id = d."projectId" AND p."workspaceId" = ${workspaceId}))
       AND NOT EXISTS (SELECT 1 FROM "ContextFolder" f WHERE f.id = d."folderId" AND f."deletedAt" IS NOT NULL)
-      AND (d."authorId" = ${userId} OR ((d."expiresAt" IS NULL OR d."expiresAt" >= CURRENT_TIMESTAMP)
+      AND (d."authorId" = ${userId} OR ((d."expiresAt" IS NULL OR d."expiresAt" >= ${new Date().toISOString()}::timestamp)
         AND (NOT d."isRestricted" OR EXISTS (SELECT 1 FROM "NoteShare" s WHERE s."noteId" = d.id AND s."userId" = ${userId}))))`,
     title: sql`d.title`, body: sql`regexp_replace(d.content, '<[^>]*>', ' ', 'g')`,
     prefixTitle: sql`left(d.title, 8192)`, prefixBody: sql`regexp_replace(left(d.content, 8192), '<[^>]*>', ' ', 'g')`,
@@ -366,11 +366,25 @@ function relatedWordMatches(query: SearchQuery, scope: SearchScope) {
   ) SELECT * FROM scored WHERE "exactIdentifier" OR score > 0`;
 }
 
-/** Prefer the issue's project before limiting, without filtering out other readable Notes or fetching excerpts. */
+/** Where the ranking leaves its IDs for `noteLinksRecheckQuery`: a transaction-local setting, gone at commit. */
+const RANKED_NOTES = 'collab.ranked_notes';
+
+/**
+ * Prefer the issue's project before limiting, without filtering out other readable Notes or fetching excerpts. The
+ * IDs are also kept in the transaction, so a later statement of the same batch can check them again (CLB-1716).
+ */
 export function rankedNoteLinksQuery(query: SearchQuery, scope: SearchScope, preferredProjectId?: string): Prisma.Sql {
   const matches = relatedWordMatches(query, scope) ?? lexicalQuery(query, scope, 0, null, 'noteLinks');
-  return sql`
+  return sql`WITH links AS MATERIALIZED (
     SELECT id, n."projectId", n.title, score FROM (${matches}) ranked JOIN "Note" n USING (id)
     ORDER BY (n."projectId" = ${preferredProjectId ?? null}) IS TRUE DESC, "exactIdentifier" DESC, score DESC, id
-    LIMIT ${query.limit}`;
+    LIMIT ${query.limit}
+  ) SELECT * FROM links WHERE (SELECT set_config(${RANKED_NOTES}, coalesce(json_agg(id), '[]')::text, true) FROM links) IS NOT NULL`;
+}
+
+/** The Notes `rankedNoteLinksQuery` kept that the caller may still read, from a snapshot taken after the ranking. */
+export function noteLinksRecheckQuery(scope: SearchScope): Prisma.Sql {
+  const s = source(scope, 'note');
+  return sql`SELECT d.id FROM "Note" d WHERE d.id IN (SELECT json_array_elements_text(current_setting(${RANKED_NOTES})::json))
+    AND ${s.eligible} AND ${s.where}`;
 }

@@ -1,12 +1,19 @@
 import type { AppAuthContext } from '@/lib/apps/auth-middleware';
 import { prisma } from '@/lib/prisma';
-import { resolveSearchScope, searchCallerFromAppContext, type SearchCaller, type SearchScope } from './agent-search-scope';
+import { noteSearchBatch, resolveSearchScope, searchCallerFromAppContext, type SearchCaller, type SearchScope } from './agent-search-scope';
 import { stripHtmlToPlainText } from '@/lib/html-sanitizer';
 import { documentKey, fuseSearchResults, rankedMethods, responseBytes, SearchError, type RankedDocument, type SearchMethod, type SearchQuery, type SearchType } from './agent-search-query';
-import { searchLexical, rankedNoteLinksQuery, vectorScope, type RankedNoteLink } from './agent-search-lexical';
+import { searchLexical, noteLinksRecheckQuery, rankedNoteLinksQuery, vectorScope, type RankedNoteLink } from './agent-search-lexical';
 import { searchVectors, vectorLimit } from './agent-search-vectors';
 import { hydrateWorkSources, issueUrl, searchSource, withoutCopiedNote } from './agent-search-sources';
 import type { SearchSourceKind } from './agent-search-scope';
+
+/** How long after its deadline a related Note lookup stops waiting for the database (CLB-1716). */
+const RELATED_CUTOFF_GRACE_MS = 100;
+/** At most this many related Note batches at once, each counted until it settles, so lookups whose callers gave up
+ * cannot pile up waiting for connections (CLB-1716). */
+const RELATED_BATCHES = 4;
+let relatedBatches = 0;
 
 export type SearchResult = {
   id: string; type: SearchType; sourceKind: SearchSourceKind; sourceId: string; title: string; excerpt: string; url: string; projectId: string | null;
@@ -53,34 +60,42 @@ export async function searchNoteLinks(caller: SearchCaller, query: SearchQuery,
 ): Promise<Array<RankedNoteLink & { url: string }>> {
   const notes = { ...query, type: 'note' as const, mode: 'keyword' as const };
   const timeout = () => new SearchError('timeout', 'Related Note lookup timed out', 503);
-  function remaining() {
-    if (deadline === undefined) return undefined;
-    const ms = deadline - Date.now();
-    if (ms <= 0) throw timeout(); // PostgreSQL treats zero as unlimited.
-    return ms;
-  }
-  // One connection, with a fresh snapshot for the access recheck. Charge pool wait and scope
-  // resolution to the same deadline as ranking. Local settings disappear on commit or rollback.
-  const { rows, allowed } = await prisma.$transaction(async tx => {
-    async function limitStatement() {
-      const ms = remaining();
-      if (ms !== undefined) await tx.$queryRaw`SELECT set_config('statement_timeout', ${String(ms)}, true)`;
-    }
-    await tx.$executeRaw`SET LOCAL jit = off`;
-    const scope = await resolveSearchScope(tx, caller, notes, deadline === undefined ? undefined : limitStatement);
-    const statement = rankedNoteLinksQuery(notes, scope, preferredProjectId);
-    await limitStatement();
-    const rows = await tx.$queryRaw<RankedNoteLink[]>(statement);
-    const allowed = await scope.recheck(rows.map(({ id }) => ({ type: 'note', id })));
-    return { rows, allowed };
-  }, { isolationLevel: 'ReadCommitted', maxWait: remaining() }).catch((error: unknown) => {
+  const budget = deadline === undefined ? undefined : deadline - Date.now();
+  if (budget !== undefined && budget <= 0) throw timeout(); // PostgreSQL treats zero as unlimited.
+  const { scope, reads, confirm } = noteSearchBatch(prisma, caller, notes);
+  // A busy app takes tens of milliseconds to send each next statement, so the access reads, the ranking and the
+  // recheck go to the database as one batch: one transaction on one connection, and the app is asked once (CLB-1716).
+  // Before each statement the database sets what is left of the deadline: by its own clock since the batch began, and
+  // by the app's deadline should the batch have waited for a connection. With nothing left, the setting is out of range
+  // and the batch stops there, so a lookup admitted late never ranks. Local settings disappear on commit or rollback.
+  const limit = () => budget === undefined ? prisma.$queryRaw`SELECT set_config('jit', 'off', true)`
+    : prisma.$queryRaw`SELECT set_config('jit', 'off', true), set_config('statement_timeout', (SELECT CASE WHEN left_ms > 0 THEN left_ms ELSE -1 END
+      FROM (SELECT least(${budget}::int - (extract(epoch FROM clock_timestamp() - transaction_timestamp()) * 1000)::int,
+        ${deadline}::bigint - (extract(epoch FROM clock_timestamp()) * 1000)::bigint) AS left_ms) remaining)::text, true)`;
+  if (relatedBatches >= RELATED_BATCHES) throw new SearchError('busy', 'Too many related Note lookups are waiting for the database', 503);
+  const batch = prisma.$transaction([
+    ...reads.flatMap(read => [limit(), read]),
+    limit(), prisma.$queryRaw<RankedNoteLink[]>(rankedNoteLinksQuery(notes, scope, preferredProjectId)),
+    // A fresh snapshot: access revoked while the ranking ran removes its Notes.
+    limit(), prisma.$queryRaw<{ id: string }[]>(noteLinksRecheckQuery(scope)),
+  ], { isolationLevel: 'ReadCommitted' });
+  relatedBatches++;
+  batch.catch(() => undefined).finally(() => { relatedBatches--; });
+  // The batch cannot give up its wait for a connection: stop waiting for it shortly after the deadline instead.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cutoff = budget === undefined ? null
+    : new Promise<never>((_, reject) => { timer = setTimeout(() => reject(timeout()), budget + RELATED_CUTOFF_GRACE_MS); });
+  const results = await (cutoff ? Promise.race([batch, cutoff]) : batch).catch((error: unknown) => {
     const db = error as { code?: string; meta?: { code?: string } };
-    if (deadline !== undefined && (db.meta?.code === '57014' || Date.now() >= deadline)) throw timeout();
+    if (deadline !== undefined && (db.meta?.code === '57014' || db.meta?.code === '22023' || Date.now() >= deadline)) throw timeout();
     throw error;
-  });
-  remaining();
+  }).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+  confirm(results.filter((_, i) => i % 2 === 1).slice(0, reads.length));
+  if (deadline !== undefined && Date.now() >= deadline) throw timeout();
+  const rows = results[results.length - 3] as RankedNoteLink[];
+  const allowed = new Set((results[results.length - 1] as { id: string }[]).map(row => row.id));
   const path = `/${encodeURIComponent(workspaceSlug || caller.workspaceId)}`;
-  return rows.filter(row => allowed.has(`note:${row.id}`)).map(row => ({
+  return rows.filter(row => allowed.has(row.id)).map(row => ({
     ...row, title: row.title.slice(0, 300), url: `${path}/notes/${encodeURIComponent(row.id)}`,
   }));
 }
