@@ -308,3 +308,19 @@ test('Related words find a decision at the end of a million-character Note withi
     assert.ok(times.filter(ms => ms < 250).length >= 3, `Million-character Note lookup in ms: ${times.join(', ')}`);
   }
 });
+
+test('Related words match whole words that begin or end with a non-ASCII letter or touch an underscore', async () => {
+  const { service, query } = provider(() => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  const data = [
+    ['turkish-title', 'Çözüm kaydı', '<p>sonuç</p>'],
+    ['turkish-body', 'Memo', '<p>ölçüm sonucu</p>'],
+    ['snake', 'Memo', '<p>bilge_pump</p>'],
+    ['longer', 'Memo', '<p>ölçümler kaydıyla bilges</p>'],
+  ].map(([id, title, content]) => ({ id, title, content, authorId: 'owner', workspaceId: 'w', projectId: 'p1', scope: 'PROJECT' }));
+  await db.prisma.note.createMany({ data });
+  const find = async text => Array.from(await notes.relatedNoteCandidates(session, text, { preferredProjectId: 'p1', limit: 5 }), n => n.id);
+  const found = [await find('kaydı or windward'), await find('ölçüm or windward'), await find('bilge or windward')];
+  assert.deepEqual(found, [['turkish-title'], ['turkish-body'], ['snake']]);
+});

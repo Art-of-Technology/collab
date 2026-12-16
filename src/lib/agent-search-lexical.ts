@@ -349,7 +349,10 @@ export type RankedNoteLink = { id: string; projectId: string | null; title: stri
 function relatedWordMatches(query: SearchQuery, scope: SearchScope) {
   const text = query.query;
   if (!/^[\p{L}\p{N}]{4,}(?: or [\p{L}\p{N}]{4,})*$/u.test(text) || identifierPattern(text)) return null;
-  const pattern = `\\m(?:${text.split(' or ').join('|')})\\M`;
+  // \m and \M need a word character at the edge, and under LC_CTYPE=C non-ASCII letters
+  // are not, so `kaydı` would never match. Check the neighbours instead; like the
+  // keyword parser, an underscore separates words.
+  const pattern = `(?<![[:alnum:]])(?:${text.split(' or ').join('|')})(?![[:alnum:]])`;
   const s = source(scope, 'note');
   return sql`WITH visible AS MATERIALIZED (
     SELECT d.id, d.title, d.content FROM "Note" d WHERE ${s.eligible} AND ${s.where}
