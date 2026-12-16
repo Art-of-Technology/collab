@@ -88,7 +88,8 @@ for run context (CLB-1567). It sends the workspace and seat reads and the rankin
 the database as one batch in one transaction, so a busy app is asked once rather than
 between statements; the ranking statement applies the same access predicates at its
 own snapshot, a last statement checks the ranked Notes again on a fresh snapshot, and
-each statement gets what is left of the deadline; a lookup admitted after it never ranks (CLB-1716).
+each statement gets what is left of the deadline; a lookup admitted after it never ranks.
+At most four lookups wait for the database at once; another is refused as `busy` (CLB-1716).
 
 Encrypted Notes, credential/environment/API-key Note types and personal/shared
 scope Notes are excluded from this collection endpoint. Project-only Notes use

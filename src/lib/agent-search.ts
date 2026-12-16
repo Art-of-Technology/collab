@@ -10,6 +10,10 @@ import type { SearchSourceKind } from './agent-search-scope';
 
 /** How long after its deadline a related Note lookup stops waiting for the database (CLB-1716). */
 const RELATED_CUTOFF_GRACE_MS = 100;
+/** At most this many related Note batches at once, each counted until it settles, so lookups whose callers gave up
+ * cannot pile up waiting for connections (CLB-1716). */
+const RELATED_BATCHES = 4;
+let relatedBatches = 0;
 
 export type SearchResult = {
   id: string; type: SearchType; sourceKind: SearchSourceKind; sourceId: string; title: string; excerpt: string; url: string; projectId: string | null;
@@ -68,13 +72,15 @@ export async function searchNoteLinks(caller: SearchCaller, query: SearchQuery,
     : prisma.$queryRaw`SELECT set_config('jit', 'off', true), set_config('statement_timeout', (SELECT CASE WHEN left_ms > 0 THEN left_ms ELSE -1 END
       FROM (SELECT least(${budget}::int - (extract(epoch FROM clock_timestamp() - transaction_timestamp()) * 1000)::int,
         ${deadline}::bigint - (extract(epoch FROM clock_timestamp()) * 1000)::bigint) AS left_ms) remaining)::text, true)`;
+  if (relatedBatches >= RELATED_BATCHES) throw new SearchError('busy', 'Too many related Note lookups are waiting for the database', 503);
   const batch = prisma.$transaction([
     ...reads.flatMap(read => [limit(), read]),
     limit(), prisma.$queryRaw<RankedNoteLink[]>(rankedNoteLinksQuery(notes, scope, preferredProjectId)),
     // A fresh snapshot: access revoked while the ranking ran removes its Notes.
     limit(), prisma.$queryRaw<{ id: string }[]>(noteLinksRecheckQuery(scope)),
   ], { isolationLevel: 'ReadCommitted' });
-  batch.catch(() => undefined);
+  relatedBatches++;
+  batch.catch(() => undefined).finally(() => { relatedBatches--; });
   // The batch cannot give up its wait for a connection: stop waiting for it shortly after the deadline instead.
   let timer: ReturnType<typeof setTimeout> | undefined;
   const cutoff = budget === undefined ? null

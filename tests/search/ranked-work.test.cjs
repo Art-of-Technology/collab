@@ -1,6 +1,6 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
+const { readFileSync, statSync } = require('node:fs');
 const { resolve } = require('node:path');
 const { Prisma, PrismaClient } = require('@prisma/client');
 const { seed, services, queryCases, expectedIds, p95Ms, controlAfter, related } = require('./workspace-fixture.cjs');
@@ -344,26 +344,35 @@ test('A related Note lookup finishes within 250 ms while the app takes 30 ms to 
   }
 });
 
-test('A related Note lookup waiting for a busy pool times out near its deadline and leaves nothing waiting', async t => {
+test('Related Note lookups waiting for a busy pool time out near their deadline, stay bounded, and never rank once expired', async t => {
+  // PostgreSQL's own statement log says what each connection ran; the cluster writes it beside its socket directory.
+  const log = resolve(new URL(db.url).searchParams.get('host'), 'server.log');
+  db.psql("ALTER SYSTEM SET log_statement = 'all'; SELECT pg_reload_conf();");
+  t.after(() => db.psql('ALTER SYSTEM RESET log_statement; SELECT pg_reload_conf();'));
   const client = new PrismaClient({ datasourceUrl: db.url + '&connection_limit=1' });
   t.after(() => client.$disconnect());
   const { service, query } = withProvider(client, () => {});
   const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
   const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-  // The ranking reads Notes: while Notes are locked, a ranking that ran after the deadline would be seen waiting.
-  await db.prisma.$transaction(async locker => {
-    await locker.$executeRaw`LOCK TABLE "Note" IN ACCESS EXCLUSIVE MODE`;
-    const held = client.$transaction(() => sleep(800), { timeout: 5000 });
-    await sleep(50);
-    const started = Date.now();
-    const outcome = await notes.relatedNoteCandidates(session, related.query, { deadline: started + 250 }).then(() => 'completed', error => error.code);
-    const took = Date.now() - started;
-    assert.equal(outcome, 'timeout');
-    assert.ok(took < 450, `lookup waited ${took} ms for a connection`);
-    await held;
-    await sleep(200);
-    const blocked = await locker.$queryRaw`SELECT pid FROM pg_locks WHERE relation = '"Note"'::regclass AND NOT granted`;
-    assert.deepEqual(blocked, []);
-  }, { timeout: 5000 });
+  await sleep(100);
+  const from = statSync(log).size;
+  // The only connection is taken before any lookup asks for one.
+  let taken;
+  const holding = new Promise(resolve => { taken = resolve; });
+  const held = client.$transaction(async tx => { await tx.$queryRaw`SELECT 1`; taken(); await sleep(800); }, { timeout: 5000 });
+  await holding;
+  const started = Date.now();
+  const outcomes = await Promise.all(Array.from({ length: 6 }, () => notes.relatedNoteCandidates(session, related.query, { deadline: started + 250 })
+    .then(() => 'completed', error => `${error.code} after ${Date.now() - started >= 450 ? 'too long' : 'the deadline'}`)));
+  // Four wait for a connection and give up near the deadline; the rest are refused at once rather than queued.
+  assert.deepEqual(outcomes.sort(), [...Array(2).fill('busy after the deadline'), ...Array(4).fill('timeout after the deadline')]);
+  await held;
+  // Each of the four reaches the database late, stops at its first statement and releases the connection.
+  const written = () => readFileSync(log, 'utf8').slice(from);
+  for (let waited = 0; (written().match(/outside the valid range for parameter "statement_timeout"/g) ?? []).length < 4 && waited < 3000; waited += 50) await sleep(50);
+  assert.equal((written().match(/outside the valid range for parameter "statement_timeout"/g) ?? []).length, 4, written());
+  assert.ok(!/WITH links AS MATERIALIZED|"public"\."Workspace"/.test(written()), 'an expired lookup read or ranked');
+  // With the expired ones settled, a fresh lookup is admitted and answered.
+  assert.ok((await notes.relatedNoteCandidates(session, related.query, { deadline: Date.now() + 1000 })).length > 0);
 });
