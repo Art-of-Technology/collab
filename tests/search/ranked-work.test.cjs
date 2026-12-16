@@ -23,7 +23,7 @@ function withProvider(raw, getCollection) {
   const service = load('src/lib/agent-search.ts', {
     ...deps, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'), '@/lib/html-sanitizer': load('src/lib/html-sanitizer.ts'),
     './agent-search-query': query, './agent-search-lexical': load('src/lib/agent-search-lexical.ts', deps), './agent-search-vectors': vectors,
-  }, { Buffer });
+  }, { Buffer, setTimeout, clearTimeout });
   return { service, query, search: request => service.searchProjectContent(context, query.searchQuerySchema.parse(request)) };
 }
 
@@ -342,4 +342,28 @@ test('A related Note lookup finishes within 250 ms while the app takes 30 ms to 
   } finally {
     clearInterval(busy);
   }
+});
+
+test('A related Note lookup waiting for a busy pool times out near its deadline and leaves nothing waiting', async t => {
+  const client = new PrismaClient({ datasourceUrl: db.url + '&connection_limit=1' });
+  t.after(() => client.$disconnect());
+  const { service, query } = withProvider(client, () => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  // The ranking reads Notes: while Notes are locked, a ranking that ran after the deadline would be seen waiting.
+  await db.prisma.$transaction(async locker => {
+    await locker.$executeRaw`LOCK TABLE "Note" IN ACCESS EXCLUSIVE MODE`;
+    const held = client.$transaction(() => sleep(800), { timeout: 5000 });
+    await sleep(50);
+    const started = Date.now();
+    const outcome = await notes.relatedNoteCandidates(session, related.query, { deadline: started + 250 }).then(() => 'completed', error => error.code);
+    const took = Date.now() - started;
+    assert.equal(outcome, 'timeout');
+    assert.ok(took < 450, `lookup waited ${took} ms for a connection`);
+    await held;
+    await sleep(200);
+    const blocked = await locker.$queryRaw`SELECT pid FROM pg_locks WHERE relation = '"Note"'::regclass AND NOT granted`;
+    assert.deepEqual(blocked, []);
+  }, { timeout: 5000 });
 });

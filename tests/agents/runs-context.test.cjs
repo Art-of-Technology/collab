@@ -52,7 +52,7 @@ test('run context: what a fresh session needs to work an issue, in one read', as
   const searchService = load('src/lib/agent-search.ts', { ...searchDeps, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'), '@/lib/html-sanitizer': load('src/lib/html-sanitizer.ts'),
     './agent-search-query': searchQuery, './agent-search-lexical': load('src/lib/agent-search-lexical.ts', searchDeps),
     './agent-search-vectors': load('src/lib/agent-search-vectors.ts', { '@qdrant/js-client-rest': {}, './embedding': {}, './qdrant-sync': {}, './agent-search-query': searchQuery },
-      { process: { env: {} }, setTimeout, clearTimeout }) }, { Buffer });
+      { process: { env: {} }, setTimeout, clearTimeout }) }, { Buffer, setTimeout, clearTimeout });
   const related = load('src/lib/agent-search-related.ts', { './agent-search': searchService, './agent-search-query': searchQuery });
   const runsWith = relatedModule => load('src/lib/agent-runs.ts', { zod, '@/lib/prisma': { prisma }, '@/lib/agent-seats': seats, '@/lib/permissions': {}, '@/lib/agent-tokens': tokens,
     '@/lib/agent-search-related': relatedModule }, { Date, setTimeout, clearTimeout });
