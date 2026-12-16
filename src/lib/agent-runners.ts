@@ -471,13 +471,14 @@ export async function fetchSeats(credential: string, have: string[],
     select: { id: true, userId: true, ownerId: true, name: true, role: true, project: { select: { id: true, name: true, issuePrefix: true } } } });
   let seats = await readSeats();
   const notStored: string[] = [], runsNotStored: string[] = [];
-  let issuedTrialTokenId: string | null = null;
-  const revokeTrialToken = async () => {
-    if (!issuedTrialTokenId) return;
+  const issued: string[] = [];
+  const revokeIssued = async (delivered?: Set<string | null>) => {
+    const ids = delivered ? issued.filter(id => !delivered.has(id)) : issued;
+    if (!ids.length) return;
     await prisma.appToken.updateMany({
-      where: { id: issuedTrialTokenId, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() },
+      where: { id: { in: ids }, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() },
     });
-    issuedTrialTokenId = null;
+    issued.length = 0;
   };
   const prepareSeats = async () => {
     const now = new Date();
@@ -555,29 +556,33 @@ export async function fetchSeats(credential: string, have: string[],
             if (trialSeatId && (seat.id !== trialSeatId || !(await trialDelivery(tx, runner.id, trialSeatId)).deliver)) {
               throw new HandoffError('runner_trial_used', 'This trial has finished', 409);
             }
-            return { original, checkedAt: trialSeatId && live.length ? checkedAt : undefined, latest: newest?.createdAt, pruned };
+            return { original, checkedAt: trialSeatId && live.length ? checkedAt : undefined,
+              latest: newest?.createdAt, expiredAt: expired?.tokenExpiresAt, pruned };
           },
-          checkRenewal: (result, issuedAt) => {
+          checkRenewal: (result, issuedAt, tokenId) => {
             // Ordinary runners use the issuer's clock. First use retires older tokens by this exact timestamp.
             if (!trialSeatId && result?.latest && result.latest >= issuedAt) {
               throw new HandoffError('handoff_unavailable', 'The renewal must follow the previous token', 503);
             }
             const deadline = result?.original?.tokenExpiresAt;
-            if (deadline && result?.pruned.length) {
+            if (deadline && (result?.expiredAt || result?.pruned.length)) {
               const now = new Date();
+              if (result.expiredAt && (result.expiredAt > issuedAt || result.expiredAt > now)) {
+                throw new HandoffError('handoff_unavailable', 'Two runner tokens are still usable', 503);
+              }
               // A delayed COMMIT can outlast the held token even after the last check.
               if (result.pruned.some(row => row.tokenExpiresAt && row.tokenExpiresAt > now && row.tokenExpiresAt > deadline)) {
                 throw new HandoffError('handoff_unavailable', 'Keep the pending renewal through commit', 503);
               }
             }
+            if (tokenId) issued.push(tokenId);
             return result?.checkedAt;
           } });
         // Expiry is set before the account lock, so a delayed renewal can have an earlier deadline.
         if (trialSeatId && !minted.error && minted.id) {
-          issuedTrialTokenId = minted.id;
           const { original } = minted.seat;
           if (original?.tokenExpiresAt && minted.expiresAt < original.tokenExpiresAt) {
-            await revokeTrialToken();
+            await revokeIssued();
             answer.push({ ...holding(have.includes(original.id) ? original : undefined), problem: 'shorter_renewal' });
             continue;
           }
@@ -677,18 +682,20 @@ export async function fetchSeats(credential: string, have: string[],
         break;
       }
       if (retries === 2) throw new HandoffError('handoff_unavailable', 'The trial seat changed during refresh', 503);
-      await revokeTrialToken();
+      await revokeIssued();
       if (!seats.length) seats = await readSeats();
       answer = await prepareSeats();
     }
+    const delivered = trial && !trial.deliver ? [] : answer;
+    if (issued.length && delivered.length < seats.length) {
+      await revokeIssued(new Set(delivered.map(row => row.tokenId)));
+    }
+    return { runner: { id: runner.id, name: runner.name, workspaceId, ownerId, ...(company && { kind: 'company' as const }),
+      ...(trial && { trial: { seatId: trialSeatId, usedAt: trial.usedAt } }) },
+      seats: delivered, ...(notStored.length > 0 && { refused: notStored }),
+      ...(runsNotStored.length > 0 && { refusedRuns: runsNotStored }) };
   } catch (error) {
-    await revokeTrialToken().catch(() => undefined);
+    await revokeIssued().catch(() => undefined);
     throw error;
   }
-  const delivered = trial && !trial.deliver ? [] : answer;
-  if (!delivered.length) await revokeTrialToken();
-  return { runner: { id: runner.id, name: runner.name, workspaceId, ownerId, ...(company && { kind: 'company' as const }),
-    ...(trial && { trial: { seatId: trialSeatId, usedAt: trial.usedAt } }) },
-    seats: delivered, ...(notStored.length > 0 && { refused: notStored }),
-    ...(runsNotStored.length > 0 && { refusedRuns: runsNotStored }) };
 }
