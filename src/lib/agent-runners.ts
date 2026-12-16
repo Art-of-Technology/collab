@@ -501,23 +501,22 @@ export async function fetchSeats(credential: string, have: string[],
             if (seat.project && !(await tx.$queryRaw<unknown[]>`SELECT 1 FROM "Project" WHERE "id" = ${seat.project.id} AND "isArchived" IS NOT TRUE FOR SHARE`).length) {
               throw new HandoffError('seat_changed', "The seat's project was archived while its token was made");
             }
-            // The token the runner says it holds keeps working beside the new one, so a renewal never takes away the
-            // token the seat is working with; when it holds none, the newest token so far keeps working, because its
-            // answer may still be on its way to the runner. Everything else ends.
             const live = await tx.appToken.findMany({ where: { runnerId: runner.id, userId: account.id, isRevoked: false }, orderBy: { createdAt: 'desc' }, select: { id: true, tokenExpiresAt: true } });
-            let spare = kept?.id ?? live[0]?.id;
-            if (trialSeatId && kept && kept.id !== live[0]?.id) {
+            let spare = kept?.id;
+            if (trialSeatId && kept && live.some(row => row.id !== kept.id)) {
               // The runner may have adopted the newer answer since the list was read.
               // Lock the claimed token before deciding whether the newer one can be pruned.
               const [current] = await tx.$queryRaw<{ id: string }[]>`
                 SELECT id FROM "AppToken" WHERE id = ${kept.id} AND "runnerId" = ${runner.id} AND "userId" = ${account.id}
                   AND NOT "isRevoked" AND "tokenExpiresAt" > ${new Date()} FOR UPDATE`;
-              // Adoption retires older tokens. A newer reply can still be withheld by another retry.
-              if (!current) {
-                const at = new Date();
-                spare = live.findLast(row => row.id !== kept.id && row.tokenExpiresAt && row.tokenExpiresAt > at)?.id ?? live[0]?.id;
-              }
+              spare = current?.id;
             }
+            // Adoption retires older tokens. A newer reply can still be withheld by another retry.
+            if (trialSeatId && !spare) {
+              const at = new Date();
+              spare = live.findLast(row => row.id !== kept?.id && row.tokenExpiresAt && row.tokenExpiresAt > at)?.id;
+            }
+            spare ??= live[0]?.id;
             const before = live.filter(token => token.id !== spare);
             if (before.length) await tx.appToken.updateMany({ where: { id: { in: before.map(token => token.id) }, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
             // A run may end while the seat, project or earlier tokens are locked. Roll back the renewal in that case.

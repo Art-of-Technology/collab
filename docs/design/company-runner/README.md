@@ -109,7 +109,9 @@ When a poll carries no state, room figures or ended runs, it updates the runner 
 
    A runner can retry a renewal with the old token ID in `have` while it starts using the replacement. If Collab accepts the replacement first, the retry keeps it. If the retry revokes the replacement first, the request using it gets `401 invalid_token` and leaves the old token usable.
 
-   For a one-seat trial, Collab declines a replacement that would expire before the current token. The original keeps its existing deadline and can still be revoked. A normal 30-day renewal retires the original on first use. Overlapping retries preserve that working connection even when neither retry delivers its reply.
+   For a one-seat trial, Collab declines a replacement that would expire before the current token. The original keeps its existing deadline and can still be revoked. A replacement with the same or a later deadline retires the original on first use. If a retry can no longer find the token named in `have`, it keeps the oldest usable token for that runner and seat. A newer reply may still be in transit. This keeps the adopted connection working even when neither retry delivers its reply.
+
+   Collab refuses the replacement at its deadline and returns `401 token_expired` after it. If Collab detects expiry during the retirement write, it rolls back the retirement. If retirement commits before Collab detects expiry, the original stays retired and returns `401 invalid_token`. With equal deadlines, neither token can be used once that deadline arrives.
 
    If a refresh issues a token but omits the seat from its reply, Collab revokes only the token issued by that request. If reporting or the final check fails, Collab attempts the same cleanup and preserves the original error. See `tests/agents/runners.test.cjs`.
 
