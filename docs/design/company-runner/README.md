@@ -113,9 +113,11 @@ When a poll carries no state, room figures or ended runs, it updates the runner 
 
    For a one-seat trial, Collab skips held replacements that expire before the working token and rejects their first use with `401 invalid_token`. If an overlapping renewal creates a shorter token, Collab revokes it before replying with `problem: "shorter_renewal"`. The reply names the working token only if the runner listed it in `have`. Otherwise `tokenId` and `expiresAt` are null. The original keeps its deadline. A replacement with the same or a later deadline retires the original on first use. If retirement fails while the replacement is still valid, Collab returns a server error. Keep the original and retry.
 
-   If the server clock has not advanced past the latest live token's creation time, Collab returns `shorter_renewal` without issuing or revoking a token. The runner can retry on its next poll. Otherwise, the issuer saves the creation time checked under the seat account lock. A clock change before insertion cannot reorder overlapping trial renewals or change their deadlines.
+   A trial uses the creation time checked under the seat account lock. If that time is at or before the newest live token's creation time, Collab returns `shorter_renewal` without issuing or revoking a token. Retry on the next poll.
 
-   Personal and ordinary company runners keep their usual issuance times. If retirement cannot start or rolls back, Collab rechecks the runner, seat account and replacement token. A valid, unexpired replacement can still be used. The next request retries retirement.
+   Personal and ordinary company runners keep the issuer's clock and 30-day schedule. If the time is tied or earlier, Collab keeps the current connection. After saving the report, Collab checks held connections again. If a connection expired or a replacement retired it, the seat returns `handoff_unavailable` with no token ID or deadline. The next poll can retry. A retry with a longer-lived renewal pending makes no new token or audit entry.
+
+   If retirement cannot start or rolls back, Collab rechecks the runner, seat account and replacement token. A valid, unexpired replacement can still be used. The next request retries retirement.
 
    When no usable token matches `have`, a trial keeps the oldest usable token for that runner and seat. A newer reply may still be in transit. Personal and ordinary company runners do the same for a stale token ID, but keep the newest usable token when no ID in `have` belongs to that seat and runner.
 

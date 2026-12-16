@@ -132,7 +132,7 @@ export async function createAgentToken<S = undefined>(input: {
   mint?: boolean;
   /** The runner this token is fetched by (src/lib/agent-runners.ts). */
   runnerId?: string;
-  checkRenewal?: (seat: S | undefined, afterWrite?: boolean) => Date | undefined;
+  checkRenewal?: (seat: S | undefined, issuedAt: Date) => Date | undefined;
   /** With `seat`: the person a seat made here belongs to, decided on with the account's live seat's. */
   seatOwnerId?: string | null;
 }) {
@@ -192,10 +192,11 @@ export async function createAgentToken<S = undefined>(input: {
     });
     const seat = await input.seat?.(tx, account, () => serviceAccounts(tx, app.id, input.workspaceId), owners);
     if (input.mint === false) return { id: null, name: account.name ?? wanted, seat };
+    const issuedAt = new Date();
+    const createdAt = input.checkRenewal?.(seat, issuedAt) ?? issuedAt;
     const row = await tx.appToken.create({
       data: { appId: app.id, workspaceId: input.workspaceId, userId: account.id, installationId: null, accessToken, tokenHash: createHash('sha256').update(token).digest('hex'), tokenExpiresAt: expiresAt, scopes,
-        // Reuse the time checked under lock for trial renewals so a clock change before insertion cannot reorder them.
-        runnerId: input.runnerId ?? null, createdAt: input.checkRenewal?.(seat) ?? new Date() },
+        runnerId: input.runnerId ?? null, createdAt },
       select: { id: true },
     });
     // The audit row is the only record of who minted the token.
@@ -203,7 +204,7 @@ export async function createAgentToken<S = undefined>(input: {
       workspaceId: input.workspaceId, actorId: input.actorId, action: 'agent_token.created',
       details: { tokenId: row.id, serviceUserId: account.id, name: account.name, scopes, expiresAt: expiresAt.toISOString(), ...(input.runnerId && { runnerId: input.runnerId }) },
     } });
-    input.checkRenewal?.(seat, true);
+    input.checkRenewal?.(seat, createdAt);
     return { id: row.id, name: account.name ?? wanted, seat };
   });
   if (created.error) return { error: created.error };

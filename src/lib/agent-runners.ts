@@ -553,14 +553,18 @@ export async function fetchSeats(credential: string, have: string[],
             if (trialSeatId && (seat.id !== trialSeatId || !(await trialDelivery(tx, runner.id, trialSeatId)).deliver)) {
               throw new HandoffError('runner_trial_used', 'This trial has finished', 409);
             }
-            return { original, checkedAt: trialSeatId && live.length ? checkedAt : undefined, pruned };
+            return { original, checkedAt: trialSeatId && live.length ? checkedAt : undefined, latest: usable[0]?.createdAt, pruned };
           },
-          checkRenewal: (result, afterWrite) => {
+          checkRenewal: (result, issuedAt) => {
+            // Ordinary runners use the issuer's clock. First use retires older tokens by this exact timestamp.
+            if (!trialSeatId && result?.latest && result.latest >= issuedAt) {
+              throw new HandoffError('handoff_unavailable', 'The renewal must follow the previous token', 503);
+            }
             const deadline = result?.original?.tokenExpiresAt;
             if (deadline && result?.pruned.length) {
               const now = new Date();
               // A delayed COMMIT can outlast the held token even after the last check.
-              if (((afterWrite && kept) || deadline <= now) && result.pruned.some(row =>
+              if ((kept || deadline <= now) && result.pruned.some(row =>
                 row.tokenExpiresAt && row.tokenExpiresAt > now && row.tokenExpiresAt > deadline)) {
                 if (kept) kept.tokenExpiresAt = deadline;
                 throw new HandoffError('handoff_unavailable', 'Keep the pending renewal through commit', 503);
@@ -649,6 +653,18 @@ export async function fetchSeats(credential: string, have: string[],
         return seat && seat.ownerId === row.ownerId && seat.userId === row.userId;
       }).map(row => row.id));
       answer = answer.filter(row => eligible.has(row.id));
+    }
+    // Adoption or expiry can retire a held connection while the report is being saved.
+    if (!trialSeatId) {
+      const ids = answer.flatMap(row => !('token' in row) && row.tokenId ? [row.tokenId] : []);
+      if (ids.length) {
+        const held = await prisma.appToken.findMany({ where: { runnerId: runner.id, id: { in: ids }, isRevoked: false },
+          select: { id: true, tokenExpiresAt: true } });
+        const now = new Date();
+        const current = new Set(held.filter(row => row.tokenExpiresAt && row.tokenExpiresAt > now).map(row => row.id));
+        answer = answer.map(row => 'token' in row || !row.tokenId || current.has(row.tokenId) ? row
+          : { ...row, tokenId: null, expiresAt: null, problem: ('problem' in row && row.problem) || 'handoff_unavailable' });
+      }
     }
     // A renewal can commit after the earlier lease checks. Recover the seat without replaying the report.
     for (let retries = 0; trialSeatId; retries++) {
