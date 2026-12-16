@@ -544,8 +544,10 @@ export async function fetchSeats(credential: string, have: string[],
             if (trialSeatId && usable.length && usable[0].createdAt >= checkedAt) {
               throw new HandoffError('shorter_renewal', 'The renewal must follow the previous token', 409);
             }
-            const retained = original ?? live.find(token => token.tokenExpiresAt !== null);
-            const before = live.filter(token => token.id !== retained?.id).map(token => token.id);
+            const newest = live.find(token => token.tokenExpiresAt !== null);
+            const expired = !trialSeatId && newest?.tokenExpiresAt && newest.tokenExpiresAt <= checkedAt ? newest : undefined;
+            const retained = original ?? newest;
+            const before = live.filter(token => token.id !== retained?.id && token.id !== expired?.id).map(token => token.id);
             const pruned = before.length ? await tx.appToken.updateManyAndReturn({
               where: { id: { in: before }, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() }, select: { tokenExpiresAt: true },
             }) : [];
@@ -553,7 +555,7 @@ export async function fetchSeats(credential: string, have: string[],
             if (trialSeatId && (seat.id !== trialSeatId || !(await trialDelivery(tx, runner.id, trialSeatId)).deliver)) {
               throw new HandoffError('runner_trial_used', 'This trial has finished', 409);
             }
-            return { original, checkedAt: trialSeatId && live.length ? checkedAt : undefined, latest: usable[0]?.createdAt, pruned };
+            return { original, checkedAt: trialSeatId && live.length ? checkedAt : undefined, latest: newest?.createdAt, pruned };
           },
           checkRenewal: (result, issuedAt) => {
             // Ordinary runners use the issuer's clock. First use retires older tokens by this exact timestamp.
@@ -564,8 +566,7 @@ export async function fetchSeats(credential: string, have: string[],
             if (deadline && result?.pruned.length) {
               const now = new Date();
               // A delayed COMMIT can outlast the held token even after the last check.
-              if ((kept || deadline <= now) && result.pruned.some(row =>
-                row.tokenExpiresAt && row.tokenExpiresAt > now && row.tokenExpiresAt > deadline)) {
+              if (result.pruned.some(row => row.tokenExpiresAt && row.tokenExpiresAt > now && row.tokenExpiresAt > deadline)) {
                 throw new HandoffError('handoff_unavailable', 'Keep the pending renewal through commit', 503);
               }
             }
