@@ -597,7 +597,18 @@ export async function fetchSeats(credential: string, have: string[],
               latest: newest?.createdAt, expiredAt: expired?.unavailable ? null : expired?.tokenExpiresAt,
               pruned: pruned.filter(row => !live.some(token => token.id === row.id && token.unavailable)) };
           },
-          checkRenewal: (result, issuedAt, tokenId) => {
+          checkRenewal: async (result, issuedAt, written) => {
+            if (written && result?.original) {
+              // First use changes updatedAt. Link the unused replacement to its predecessor before the final expiry check.
+              const renewal = { tokenId: result.original.id, held: !!kept };
+              const recorded = await written.tx.$executeRaw`
+                WITH pending AS (
+                  UPDATE "AppToken" SET "updatedAt" = "createdAt" WHERE id = ${written.tokenId} RETURNING id
+                )
+                UPDATE "AppAuditLog" a SET details = a.details || ${JSON.stringify({ renewal })}::jsonb
+                FROM pending WHERE a.id = ${written.auditId} AND a.details->>'tokenId' = pending.id`;
+              if (recorded !== 1) throw new HandoffError('handoff_unavailable', 'Could not record the renewal', 503);
+            }
             // Ordinary runners use the issuer's clock. First use retires older tokens by this exact timestamp.
             if (!trialSeatId && result?.latest && result.latest >= issuedAt) {
               throw new HandoffError('handoff_unavailable', 'The renewal must follow the previous token', 503);
@@ -613,8 +624,8 @@ export async function fetchSeats(credential: string, have: string[],
                 throw new HandoffError('handoff_unavailable', 'Keep the pending renewal through commit', 503);
               }
             }
-            if (tokenId) issued.add(tokenId);
-            return { checkedAt: result?.checkedAt, renewal: result?.original && { tokenId: result.original.id, held: !!kept } };
+            if (written) issued.add(written.tokenId);
+            return result?.checkedAt;
           } });
         // Expiry is set before the account lock, so a delayed renewal can have an earlier deadline.
         if (trialSeatId && !minted.error && minted.id) {
