@@ -149,8 +149,11 @@ module.exports = async function runnerRenewalCases(t, {
         { id: expired.tokenId, tokenExpiresAt: past },
         { id: fresh.tokenId, tokenExpiresAt: new Date(fresh.expiresAt) },
       ]);
-      const next = retire === 'first use' ? fresh : await fetchAda(box);
-      if (next !== fresh) {
+      let next = fresh;
+      if (retire === 'second replacement') {
+        assert.equal((await fetchAda(box)).problem, 'handoff_unavailable');
+        const clock = renewalClock(deadline);
+        next = (await loadRunners(clock, loadTokens(clock)).fetchSeats(box.credential, [])).seats.find(row => row.id === ada.id);
         assert.ok(next.token && next.tokenId !== fresh.tokenId);
         assert.equal(await delayedError(expired.token), 'invalid_token');
         assert.equal(await me(fresh.token), 200);
@@ -496,6 +499,32 @@ module.exports = async function runnerRenewalCases(t, {
   };
 
   for (const kind of ['personal', 'company']) {
+    await t.test(`${kind} runner: an empty retry protects the first connection in use until replacement adoption`, async t => {
+      const box = kind === 'personal' ? await personalBox() : await company('initial adoption');
+      t.after(() => post(goodbyeRoute.POST, box.credential, {}));
+      const start = Date.now();
+      const poll = async (offset, client) => {
+        const clock = renewalClock(start + offset);
+        const result = await loadRunners(clock, loadTokens(clock), client).fetchSeats(box.credential, [], client ? { state: 'working' } : {});
+        return result.seats.find(row => row.id === ada.id);
+      };
+      const first = await poll(0);
+      assert.equal(await me(first.token), 200);
+      const pending = await poll(100);
+      assert.ok(pending.expiresAt > first.expiresAt);
+      const interrupted = new Error('report failed');
+      const client = prisma.$extends({ query: { agentRunner: { update() { throw interrupted; } } } });
+      await assert.rejects(poll(200, client), error => error === interrupted);
+      const retry = await poll(300);
+      assert.deepEqual([retry.tokenId, retry.expiresAt, retry.problem], [null, null, 'handoff_unavailable']);
+      assert.deepEqual(await prisma.appToken.findMany({ where: { id: { in: [first.tokenId, pending.tokenId] }, isRevoked: false },
+        orderBy: { createdAt: 'asc' }, select: { id: true, tokenExpiresAt: true } }),
+        [first, pending].map(row => ({ id: row.tokenId, tokenExpiresAt: new Date(row.expiresAt) })));
+      assert.equal(await me(first.token), 200);
+      assert.equal(await me(pending.token), 200);
+      assert.equal(await me(first.token), 401);
+    });
+
     await t.test(`${kind} runner: empty polls before expiry keep the newest unused reply`, async t => {
       const { box, deadline } = await ordinaryRenewal(t, kind);
       const poll = async at => {
@@ -1108,8 +1137,8 @@ module.exports = async function runnerRenewalCases(t, {
     const active = status => prisma.workspaceMember.update({ where: { userId_workspaceId: { workspaceId, userId: ownerId } }, data: { status } });
     t.after(async () => {
       if (outcome === 'omitted') await active(true);
-      await runners.runnerGoodbye(pool.credential);
       await runners.runnerGoodbye(personal.credential);
+      await runners.runnerGoodbye(pool.credential);
       await prisma.agentSeat.update({ where: { id: seat.id }, data: { retiredAt: new Date() } });
     });
     const report = (room, program) => ({ state: 'working', rooms: [{ seat: seat.id, room, program }] });
