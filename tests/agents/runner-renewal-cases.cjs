@@ -1152,8 +1152,50 @@ module.exports = async function runnerRenewalCases(t, {
     });
   }
 
+  await t.test('adopting a renewal while a quiet peer polls preserves eight minutes of both waits', async t => {
+    const workspaceId = 'paused-peer', ownerId = ada.ownerId;
+    await prisma.workspace.create({ data: { id: workspaceId, name: workspaceId, slug: workspaceId, ownerId } });
+    t.after(() => prisma.workspace.delete({ where: { id: workspaceId } }));
+    await prisma.project.create({ data: { id: workspaceId, workspaceId, name: workspaceId, slug: workspaceId, issuePrefix: 'P' } });
+    const { seat } = await seats.createSeat({ workspaceId, actorId: ownerId, projectId: workspaceId, ownerId, role: 'developer',
+      name: 'paused during adoption', byRunner: true, expiresInDays: 30 });
+    const admit = async (name, kind) => {
+      const { credential, code } = await runners.startPairing(name);
+      await runners.admitRunner({ workspaceId, actorId: ownerId, code, kind });
+      return { credential };
+    };
+    const personal = await admit('paused owner', 'person'), pool = await admit('paused pool', 'company');
+    const peer = await admit('silent peer', 'company');
+    const warmup = await runners.fetchSeats(pool.credential, []);
+    const paused = { state: 'paused' };
+    await runners.fetchSeats(personal.credential, [], { ...paused, rooms: [{ seat: seat.id, room: 0, program: 'personal' }] });
+    const first = await runners.fetchSeats(pool.credential, warmup.seats.map(row => row.tokenId), paused);
+    const held = first.seats.find(row => row.id === seat.id);
+    const have = first.seats.map(row => row.tokenId);
+    const pending = (await runners.fetchSeats(pool.credential, have.filter(id => id !== held.tokenId))).seats.find(row => row.id === seat.id);
+    const history = () => prisma.appAuditLog.findMany({ where: { actorId: seat.userId,
+      action: { in: ['agent_seat.no_room', 'agent_seat.room_back'] } }, select: { action: true, createdAt: true } });
+    const events = await history();
+    assert.deepEqual(events.map(row => row.action), ['agent_seat.no_room']);
+    const since = events[0].createdAt.getTime(), now = since + 8 * 60_000;
+    const clock = renewalClock(now), service = loadRunners(clock, loadTokens(clock));
+    const transact = prisma.$transaction;
+    const reply = await afterRead(prisma, '$transaction', async () => {
+      prisma.$transaction = transact;
+      await service.fetchSeats(peer.credential, []);
+      assert.equal(await me(pending.token), 200);
+      assert.equal(await me(held.token), 401);
+    }, () => service.fetchSeats(pool.credential, have, paused));
+    assert.equal(reply.seats.find(row => row.id === seat.id).problem, 'handoff_unavailable');
+    assert.deepEqual(await history(), events);
+    await service.runnerGoodbye(peer.credential);
+    assert.deepEqual(await history(), events);
+    assert.deepEqual(await seats.noRoomDue(prisma, seat, new Date(now)), new Date(since + 10 * 60_000));
+    assert.deepEqual(await seats.noRoomDue(prisma, seat, new Date(now), seats.STARTED_MOVE_MS), new Date(since + 30 * 60_000));
+  });
+
   for (const [outcome, failRead = 0, separate = '', connection = 'new'] of [['delivered'], ['failed delivery'], ['state only'], ['omitted'], ['omitted', 1],
-    ['failed delivery', 1], ['failed delivery', 2], ['failed delivery', 0, 'revoked'], ['failed delivery', 1, 'revoked'],
+    ['failed delivery', 1], ['failed delivery', 2], ['failed delivery', [1, 2]], ['failed delivery', 0, 'revoked'], ['failed delivery', 1, 'revoked'],
     ['failed delivery', 0, 'mixed batch'], ['failed delivery', 0, 'newer reading'], ['state only', 0, 'revoked'],
     ['omitted', 0, 'revoked'], ['unavailable', 0, 'revoked'], ['unavailable', 0, 'revoked', 'held'],
     ['unavailable', 0, 'revoked', 'fallback'], ['unavailable', 0, 'revoked', 'unclaimed'],
@@ -1228,11 +1270,12 @@ module.exports = async function runnerRenewalCases(t, {
       },
     } });
     const service = loadRunners(class extends Date { constructor(value = at) { super(value); } }, undefined, client);
+    const failures = Array.isArray(failRead) ? failRead : [failRead];
     const poll = afterRead(seats, 'runnerRooms', () => {
       if (!committed) return;
       reads++;
-      at = withdrawal.getTime() - (reads <= failRead ? 500 : 0);
-      if (reads === failRead) throw lookupFailure;
+      at = withdrawal.getTime() - (reads <= failures.at(-1) ? 500 : 0);
+      if (failures.includes(reads)) throw lookupFailure;
     }, () => service.fetchSeats(pool.credential, have, stateOnly ? { state: 'working' } : report(80, 'pool')));
     if (outcome === 'failed delivery' || stateOnly) await assert.rejects(poll, error => error === interrupted);
     else if (failRead) await assert.rejects(poll, error => error === lookupFailure);
@@ -1247,7 +1290,7 @@ module.exports = async function runnerRenewalCases(t, {
     }
     assert.deepEqual([reports, committed], [1, true]);
     const retained = outcome === 'delivered' || (connection === 'held' && !separate) || separate === 'renewal survives';
-    if (failRead) assert.equal(reads, failRead + 2);
+    if (failRead) assert.equal(reads, failures.at(-1) + 2);
     const room = retained ? 80 : newer ? 35 : 0;
     const winner = await reading(retained ? pool.id : own.runner.id);
     const now = new Date();
