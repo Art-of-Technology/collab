@@ -135,19 +135,24 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
   const spells = [];
   for (const seat of seats) {
     const prior = before.get(seat.id)!, current = rows.get(seat.id)!;
-    if (!reporting && current.some(row => row.id === change.runnerId && row.usable)) continue;
-    const holder = reporting ? undefined : prior.find(row => row.id === change.runnerId && row.usable);
     const loss = reporting ? undefined : change.withdrawals?.get(seat.id);
+    const connected = !reporting && current.some(row => row.id === change.runnerId && row.usable);
+    if (connected && !loss) continue;
+    const departing = !reporting && !connected;
+    const holder = departing ? prior.find(row => row.id === change.runnerId && row.usable) : undefined;
     const previous = loss && !holder ? loss.before : bestRoom(prior, loss?.at ?? at);
     const { figure: best, saysNoRoom } = bestRoom(current, at);
-    const figure = !reporting && !best && saysNoRoom
+    const figure = departing && !best && saysNoRoom
       ? current.find(row => row.usable && row.room === 0 && (row.state === 'paused' || row.state === 'disk_full')) : best;
     const matches = (reading: typeof figure, stored?: Pick<typeof seat, 'room' | 'roomAt' | 'roomProgram'>) =>
       (reading?.room ?? null) === (stored?.room ?? null) && (reading?.roomProgram ?? null) === (stored?.roomProgram ?? null)
         && reading?.roomAt?.getTime() === stored?.roomAt?.getTime();
-    if (loss && !holder && !matches(previous.figure, seat)) continue;
     const unchanged = matches(figure, seat);
-    if (!reporting && previous.saysNoRoom === saysNoRoom) {
+    if (departing && loss && !holder && !matches(previous.figure, seat)) {
+      if (seat.room === null || !seat.roomAt || !await tx.agentSeatRoom.count({ where: {
+        seatId: seat.id, runnerId: change.runnerId, room: seat.room, at: seat.roomAt, program: seat.roomProgram,
+      } })) continue;
+    } else if (departing && previous.saysNoRoom === saysNoRoom) {
       if (unchanged && (!saysNoRoom || change.withdrawals)) continue;
       const lostFigure = holder?.room != null && matches(holder, seat);
       if (!lostFigure && matches(best, previous.figure) && (change.withdrawals || (holder && best?.room == null))) continue;
@@ -157,7 +162,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
       await tx.agentSeat.update({ where: { id: seat.id }, data: { room, roomProgram, roomAt } });
     }
     const spell = { id: seat.id, userId: seat.userId, before: !reporting || previous.saysNoRoom, after: saysNoRoom };
-    if (loss && loss.at.getTime() !== at.getTime()) await markNoRoom(tx, workspaceId, [spell], loss.at);
+    if (departing && loss && loss.at.getTime() !== at.getTime()) await markNoRoom(tx, workspaceId, [spell], loss.at);
     else spells.push(spell);
   }
   await markNoRoom(tx, workspaceId, spells, at);
@@ -199,7 +204,6 @@ async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: s
     return company || (rows.some(row => row.id === runnerId) && rows.some(row => row.kind === 'company'));
   }).map(row => row.id);
   const seats = await tx.agentSeat.findMany({ where: { id: { in: ids }, workspaceId, retiredAt: null, byRunner: true,
-    ...(!seatIds && { AND: eligibleSeats(workspaceId, null) }),
     OR: [{ id: { in: shared } }, { rooms: { some: { runnerId } }, AND: { rooms: { some: { runner: { kind: 'company' } } } } }],
   }, select: roomFields });
   if (!seats.length) return;
@@ -533,8 +537,8 @@ export async function fetchSeats(credential: string, have: string[],
     select: { id: true, userId: true, ownerId: true, name: true, role: true, project: { select: { id: true, name: true, issuePrefix: true } } } });
   let seats = await readSeats();
   const notStored: string[] = [], runsNotStored: string[] = [];
-  const readClaims = (db: DB, ids: string[]) => ids.length ? db.$queryRaw<(RunnerToken & { isRevoked: boolean })[]>`
-    SELECT ${runnerTokenFields}, t."isRevoked" FROM "AppToken" t WHERE t."runnerId" = ${runner.id}
+  const readClaims = (db: DB, ids: string[]) => ids.length ? db.$queryRaw<(RunnerToken & { revokedAt: Date | null })[]>`
+    SELECT ${runnerTokenFields}, t."revokedAt" FROM "AppToken" t WHERE t."runnerId" = ${runner.id} AND t."workspaceId" = ${workspaceId}
       AND t."userId" = ANY(${seats.map(seat => seat.userId)}) AND t.id = ANY(${ids}) ORDER BY t."createdAt" DESC` : [];
   const issued = new Map<string, string>();
   const waitForIssuer = (db: DB) => db.$executeRaw`SELECT 1 FROM "AgentRunner" WHERE id = ${runner.id} FOR UPDATE`;
@@ -543,12 +547,11 @@ export async function fetchSeats(credential: string, have: string[],
   });
   const contributions = new Map<string, { seatId: string; before: RoomLoss['before'] }>();
   let withdrawing = false;
-  const cleanup = async (delivered?: Set<string | null>, recovering = false) => {
-    const ids = [...issued.keys()].filter(id => !delivered?.has(id));
-    const claims = recovering ? [] : [...contributions.keys()].filter(id => !delivered?.has(id));
+  const cleanup = async (ids = [...issued.keys()], claims = [...contributions.keys()]) => {
     if (!ids.length && !claims.length) return false;
-    const seatIds = new Set(ids.map(id => issued.get(id)!));
-    for (const id of claims) seatIds.add(contributions.get(id)!.seatId);
+    const seatIds = new Set(claims.map(id => contributions.get(id)!.seatId));
+    const related = [...contributions.keys()].filter(id => seatIds.has(contributions.get(id)!.seatId));
+    for (const id of ids) seatIds.add(issued.get(id)!);
     withdrawing = true;
     await prisma.$transaction(async tx => {
       await waitForIssuer(tx);
@@ -556,13 +559,12 @@ export async function fetchSeats(credential: string, have: string[],
       const now = new Date();
       const count = ids.length && (await withdraw(tx, ids, now)).count;
       const withdrawals = new Map<string, RoomLoss>();
-      if (claims.length) {
-        const tokens = await tx.appToken.findMany({ where: { workspaceId, runnerId: runner.id, id: { in: claims }, isRevoked: true },
-          orderBy: { revokedAt: 'asc' }, select: { id: true, revokedAt: true, tokenExpiresAt: true } });
-        for (const { id, revokedAt, tokenExpiresAt } of tokens) {
-          const { seatId, before } = contributions.get(id)!;
-          if (revokedAt && tokenExpiresAt && revokedAt < tokenExpiresAt) withdrawals.set(seatId, { at: revokedAt, before });
-        }
+      for (const token of await readClaims(tx, related)) {
+        if (!token.tokenExpiresAt || usableAt(token, now)) continue;
+        const { seatId, before } = contributions.get(token.id)!;
+        const at = token.revokedAt && token.revokedAt < token.tokenExpiresAt ? token.revokedAt : token.tokenExpiresAt;
+        const last = withdrawals.get(seatId);
+        if (!last || at > last.at) withdrawals.set(seatId, { at, before });
       }
       if (count || withdrawals.size) await refresh?.(now, withdrawals);
     });
@@ -720,7 +722,7 @@ export async function fetchSeats(credential: string, have: string[],
         if (trialSeatId && !minted.error && minted.id) {
           const { original } = minted.seat;
           if (original?.tokenExpiresAt && minted.expiresAt < original.tokenExpiresAt) {
-            await cleanup(undefined, true);
+            await cleanup(undefined, []);
             answer.push({ ...holding(have.includes(original.id) ? original : undefined), problem: 'shorter_renewal' });
             continue;
           }
@@ -823,18 +825,19 @@ export async function fetchSeats(credential: string, have: string[],
           }).map(row => row.id));
           if (eligible.size < answer.length) {
             answer = answer.filter(row => eligible.has(row.id));
-            const kept = new Set(answer.map(row => row.tokenId));
-            for (const [id, { seatId }] of contributions) if (eligible.has(seatId)) kept.add(id);
-            if (await cleanup(kept)) continue;
+            const omitted = [...issued.keys()].filter(id => !eligible.has(issued.get(id)!));
+            const claims = [...contributions.keys()].filter(id => !eligible.has(contributions.get(id)!.seatId));
+            if (await cleanup(omitted, claims)) continue;
           }
         }
         if (ids.length) {
-          if (tokens.some(row => row.isRevoked && contributions.has(row.id))) {
-            await cleanup(new Set(tokens.filter(row => !row.isRevoked).map(row => row.id)));
-            continue;
-          }
           const now = new Date();
           const usable = new Set(tokens.filter(row => usableAt(row, now)).map(row => row.id));
+          const lost = [...contributions.keys()].filter(id => !usable.has(id));
+          if (lost.length) {
+            await cleanup([], lost);
+            continue;
+          }
           answer = answer.map(row => {
             if (!row.tokenId || usable.has(row.tokenId)) return row;
             if ('token' in row) delete row.token;
@@ -858,9 +861,15 @@ export async function fetchSeats(credential: string, have: string[],
         break;
       }
       if (retries === 2) throw new HandoffError('handoff_unavailable', 'The trial seat changed during refresh', 503);
-      await cleanup(undefined, true);
+      await cleanup(undefined, []);
       if (!seats.length) seats = await readSeats();
       answer = await prepareSeats();
+      const recovered = answer[0]?.tokenId;
+      const [contribution] = contributions.values();
+      if (recovered && contribution) {
+        contributions.set(recovered, contribution);
+        await cleanup([], [...contributions.keys()].filter(id => id !== recovered));
+      }
     }
     const delivered = trial && !trial.deliver ? [] : answer;
     if (!delivered.length) await cleanup();
