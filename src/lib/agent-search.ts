@@ -70,19 +70,25 @@ export async function searchNoteLinks(caller: SearchCaller, query: SearchQuery,
   // by the app's deadline should the batch have waited for a connection. With nothing left, the setting is out of range
   // and the batch stops there, so a lookup admitted late never ranks. Local settings disappear on commit or rollback.
   // Whole-word ranking reads in full only the Notes the trigram indexes name; reading every readable body instead made
-  // a caller who can see many Notes time out (CLB-1716). These settings also end with the transaction.
-  const indexed = rankedByWords(notes)
+  // a caller who can see many Notes time out (CLB-1716). The first statement keeps the session's own scan settings and
+  // the recheck plans with them again. These settings also end with the transaction.
+  const words = rankedByWords(notes);
+  const kept = words ? Prisma.sql`, set_config('collab.seqscan', current_setting('enable_seqscan'), true),
+    set_config('collab.indexscan', current_setting('enable_indexscan'), true)` : Prisma.empty;
+  const indexed = words
     ? Prisma.sql`, set_config('enable_seqscan', 'off', true), set_config('enable_indexscan', 'off', true)` : Prisma.empty;
+  const restored = words ? Prisma.sql`, set_config('enable_seqscan', current_setting('collab.seqscan'), true),
+    set_config('enable_indexscan', current_setting('collab.indexscan'), true)` : Prisma.empty;
   const limit = (plan = Prisma.empty) => budget === undefined ? prisma.$queryRaw`SELECT set_config('jit', 'off', true) ${plan}`
     : prisma.$queryRaw`SELECT set_config('jit', 'off', true) ${plan}, set_config('statement_timeout', (SELECT CASE WHEN left_ms > 0 THEN left_ms ELSE -1 END
       FROM (SELECT least(${budget}::int - (extract(epoch FROM clock_timestamp() - transaction_timestamp()) * 1000)::int,
         ${deadline}::bigint - (extract(epoch FROM clock_timestamp()) * 1000)::bigint) AS left_ms) remaining)::text, true)`;
   if (relatedBatches >= RELATED_BATCHES) throw new SearchError('busy', 'Too many related Note lookups are waiting for the database', 503);
   const batch = prisma.$transaction([
-    ...reads.flatMap(read => [limit(), read]),
+    ...reads.flatMap((read, i) => [limit(i ? Prisma.empty : kept), read]),
     limit(indexed), prisma.$queryRaw<RankedNoteLink[]>(rankedNoteLinksQuery(notes, scope, preferredProjectId)),
     // A fresh snapshot: access revoked while the ranking ran removes its Notes.
-    limit(), prisma.$queryRaw<{ id: string }[]>(noteLinksRecheckQuery(scope)),
+    limit(restored), prisma.$queryRaw<{ id: string }[]>(noteLinksRecheckQuery(scope)),
   ], { isolationLevel: 'ReadCommitted' });
   relatedBatches++;
   batch.catch(() => undefined).finally(() => { relatedBatches--; });

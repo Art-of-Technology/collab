@@ -432,3 +432,30 @@ test('A reader of many long Notes that do not match gets the related ones within
   // Production's app adds 30 to 90 ms to each lookup, so the database must answer well inside the 250 ms budget.
   assert.ok(times.filter(ms => ms < 100).length >= 3, `Related Note lookup over 4000 readable Notes in ms: ${times.join(', ')}`);
 });
+
+// The scan settings that keep the whole-word ranking on its indexes are for that statement only: the access recheck
+// after it plans with the session's own settings, whatever they are (CLB-1716).
+test('Only the whole-word ranking is planned without sequential and plain index scans', async t => {
+  const log = resolve(new URL(db.url).searchParams.get('host'), 'server.log');
+  const settingsOf = async session => {
+    // auto_explain logs each plan with the planner settings that differ from their defaults.
+    const options = '-c session_preload_libraries=auto_explain -c auto_explain.log_min_duration=0 -c auto_explain.log_settings=on ' + session;
+    const client = new PrismaClient({ datasourceUrl: db.url + '&connection_limit=1&options=' + encodeURIComponent(options) });
+    t.after(() => client.$disconnect());
+    const { service, query } = withProvider(client, () => {});
+    const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+    const from = statSync(log).size;
+    await notes.relatedNoteCandidates({ kind: 'session', userId: 'reader', workspaceId: 'w' }, 'orbit or decision', { deadline: Date.now() + 5000 });
+    await client.$disconnect();
+    const plans = readFileSync(log, 'utf8').slice(from).split(/LOG: {2}duration: /).slice(1);
+    const settings = marker => {
+      const plan = plans.find(text => text.includes(marker));
+      assert.ok(plan, `no plan for ${marker}`);
+      return Array.from(plan.match(/enable_(?:seqscan|indexscan) = '\w+'/g) ?? []).sort();
+    };
+    return { ranking: settings('WITH links AS MATERIALIZED'), recheck: settings('json_array_elements_text') };
+  };
+  const off = ["enable_indexscan = 'off'", "enable_seqscan = 'off'"];
+  assert.deepEqual(await settingsOf(''), { ranking: off, recheck: [] });
+  assert.deepEqual(await settingsOf('-c enable_seqscan=off'), { ranking: off, recheck: ["enable_seqscan = 'off'"] });
+});
