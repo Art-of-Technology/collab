@@ -135,11 +135,13 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
     const room = figure?.room ?? null, roomAt = figure?.roomAt ?? null, roomProgram = figure?.roomProgram ?? null;
     const matches = (stored?: Pick<typeof seat, 'room' | 'roomAt' | 'roomProgram'>) =>
       room === (stored?.room ?? null) && roomProgram === (stored?.roomProgram ?? null) && roomAt?.getTime() === stored?.roomAt?.getTime();
-    if (change === 'withdrawal' && previous.saysNoRoom === saysNoRoom && matches(previous.figure)) continue;
-    if (!matches(seat)) {
+    const unchanged = matches(seat);
+    if (change === 'withdrawal' && previous.saysNoRoom === saysNoRoom && (unchanged || matches(previous.figure))) continue;
+    if (!unchanged) {
       await tx.agentSeat.update({ where: { id: seat.id }, data: { room, roomProgram, roomAt } });
     }
-    spells.push({ id: seat.id, userId: seat.userId, before: previous.saysNoRoom, after: saysNoRoom });
+    const hadNoRoom = previous.saysNoRoom || (change === 'withdrawal' && unchanged && saysNoRoom);
+    spells.push({ id: seat.id, userId: seat.userId, before: hadNoRoom, after: saysNoRoom });
   }
   await markNoRoom(tx, workspaceId, spells, at);
 }
@@ -161,15 +163,16 @@ async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: s
       )`).map(row => row.id);
   if (!ids.length) return;
   await lockSeats(tx, ids);
-  const at = new Date();
-  const sources = await runnerRooms(tx, ids, at);
+  const sources = await runnerRooms(tx, ids, new Date());
   const shared = seatIds ?? ids.filter(id => {
     const rows = sources.get(id)!;
     return rows.some(row => row.id === runnerId) && rows.some(row => row.kind === 'company');
   });
-  if (!shared.length) return;
-  const seats = await tx.agentSeat.findMany({ where: { id: { in: shared }, workspaceId, retiredAt: null, byRunner: true }, select: roomFields });
-  return () => refreshRoom(tx, workspaceId, seats, at, sources, seatIds ? 'withdrawal' : 'disconnect');
+  const seats = await tx.agentSeat.findMany({ where: { id: { in: ids }, workspaceId, retiredAt: null, byRunner: true,
+    OR: [{ id: { in: shared } }, { rooms: { some: { runnerId } }, AND: { rooms: { some: { runner: { kind: 'company' } } } } }],
+  }, select: roomFields });
+  if (!seats.length) return;
+  return (at: Date) => refreshRoom(tx, workspaceId, seats, at, sources, seatIds ? 'withdrawal' : 'disconnect');
 }
 
 /** End a runner inside a transaction: its credential is refused from now on and the tokens it fetched are revoked. */
@@ -180,7 +183,7 @@ async function end(tx: Prisma.TransactionClient, workspaceId: string, actorId: s
   const now = new Date();
   if (!(await tx.agentRunner.updateMany({ where: { id: runner.id, removedAt: null }, data: { removedAt: now } })).count) return 0;
   const revoked = await tx.appToken.updateManyAndReturn({ where: { runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: now }, select: { id: true } });
-  await refresh?.();
+  await refresh?.(now);
   await tx.appAuditLog.create({ data: { workspaceId, actorId, action: 'agent_runner.removed',
     details: { runnerId: runner.id, name: runner.name, kind: runner.kind, reason, revokedTokens: revoked.map(token => token.id) } } });
   return revoked.length;
@@ -283,7 +286,7 @@ export async function renewRunnerTokens(input: RunnerAction) {
     const refresh = await prepareSharedRefresh(tx, input.workspaceId, found.id);
     const now = new Date();
     const revoked = await tx.appToken.updateManyAndReturn({ where: { runnerId: found.id, isRevoked: false }, data: { isRevoked: true, revokedAt: now }, select: { id: true } });
-    await refresh?.();
+    await refresh?.(now);
     await tx.appAuditLog.create({ data: { workspaceId: input.workspaceId, actorId: input.actorId, action: 'agent_runner.renewed',
       details: { runnerId: found.id, name: found.name, kind: found.kind, revokedTokens: revoked.map(token => token.id) } } });
     return { revokedTokens: revoked.length };
@@ -508,18 +511,19 @@ export async function fetchSeats(credential: string, have: string[],
     if (!ids.length) return false;
     const seatIds = ids.map(id => issued.get(id)!);
     const waitForIssuer = (db: DB) => db.$executeRaw`SELECT 1 FROM "AgentRunner" WHERE id = ${runner.id} FOR UPDATE`;
-    const withdraw = (db: DB) => db.appToken.updateMany({
-      where: { id: { in: ids }, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() },
+    const withdraw = (db: DB, revokedAt: Date) => db.appToken.updateMany({
+      where: { id: { in: ids }, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt },
     });
     try {
       await prisma.$transaction(async tx => {
         await waitForIssuer(tx);
         const refresh = await prepareSharedRefresh(tx, workspaceId, runner.id, seatIds);
-        if ((await withdraw(tx)).count) await refresh?.();
+        const now = new Date();
+        if ((await withdraw(tx, now)).count) await refresh?.(now);
       });
     } catch (error) {
       await waitForIssuer(prisma);
-      await withdraw(prisma);
+      await withdraw(prisma, new Date());
       throw error;
     }
     for (const id of ids) issued.delete(id);
@@ -595,9 +599,11 @@ export async function fetchSeats(credential: string, have: string[],
             const newerExpiresFirst = usable.length === 2 && later.tokenExpiresAt && earlier.tokenExpiresAt && later.tokenExpiresAt < earlier.tokenExpiresAt;
             if (usable.length === 2 && (kept || later.tokenExpiresAt?.getTime() === earlier.tokenExpiresAt?.getTime())) {
               const pair = await tx.$queryRaw<{ id: string; used: boolean }[]>`
-                SELECT id, "updatedAt" <> "createdAt" AS used FROM "AppToken"
-                WHERE id IN (${earlier.id}, ${later.id}) AND NOT "isRevoked"
-                ORDER BY "createdAt" DESC, id FOR UPDATE`;
+                SELECT t.id, t."updatedAt" <> t."createdAt" AS used FROM "AppToken" t
+                JOIN "AppAuditLog" e ON e."workspaceId" = t."workspaceId" AND e.action = 'agent_token.created'
+                  AND e.details->>'runnerId' = t."runnerId" AND e.details->>'tokenId' = t.id AND e.details ? 'renewal'
+                WHERE t.id IN (${earlier.id}, ${later.id}) AND NOT t."isRevoked"
+                ORDER BY t."createdAt" DESC, t.id FOR UPDATE OF t`;
               const used = pair.filter(row => row.used);
               if (pair.length !== 2 || used.length > 1 || (kept && used.length && kept.id !== used[0].id)) {
                 throw new HandoffError('handoff_unavailable', 'Keep both runner connections', 503);
@@ -617,9 +623,9 @@ export async function fetchSeats(credential: string, have: string[],
                 LEFT JOIN "AppAuditLog" n ON n."workspaceId" = t."workspaceId" AND n.action = 'agent_token.created'
                   AND n.details->>'runnerId' = t."runnerId" AND n.details->>'tokenId' = ${later.id} AND n.details->'renewal'->>'tokenId' = ${earlier.id}
                 WHERE t.id = ${shorter.id} AND NOT t."isRevoked"
-                  AND (e.id IS NULL OR n.details->'renewal'->>'held' IS DISTINCT FROM 'false'
+                  AND (n.details->'renewal'->>'held' IS DISTINCT FROM 'false'
                     OR p."tokenExpiresAt" <= ${later.createdAt}
-                    OR t."updatedAt" <> t."createdAt" OR (e.details ? 'renewal' AND p."tokenExpiresAt" IS NULL))
+                    OR t."updatedAt" <> t."createdAt" OR (e.details->'renewal' IS DISTINCT FROM 'null'::jsonb AND p."tokenExpiresAt" IS NULL))
                 FOR UPDATE OF t`;
               if (prior || newerExpiresFirst) original = prior?.pending ? longer : shorter;
             }
@@ -639,9 +645,9 @@ export async function fetchSeats(credential: string, have: string[],
               pruned: pruned.filter(row => !live.some(token => token.id === row.id && token.unavailable)) };
           },
           checkRenewal: async (result, issuedAt, written) => {
-            if (written && result?.predecessorId) {
+            if (written) {
               // First use changes updatedAt. Link the unused replacement to its predecessor before the final expiry check.
-              const renewal = { tokenId: result.predecessorId, held: !!kept };
+              const renewal = result?.predecessorId ? { tokenId: result.predecessorId, held: !!kept } : null;
               const recorded = await written.tx.$executeRaw`
                 WITH pending AS (
                   UPDATE "AppToken" SET "updatedAt" = "createdAt" WHERE id = ${written.tokenId} RETURNING id
@@ -649,8 +655,6 @@ export async function fetchSeats(credential: string, have: string[],
                 UPDATE "AppAuditLog" a SET details = a.details || ${JSON.stringify({ renewal })}::jsonb
                 FROM pending WHERE a.id = ${written.auditId} AND a.details->>'tokenId' = pending.id`;
               if (recorded !== 1) throw new HandoffError('handoff_unavailable', 'Could not record the renewal', 503);
-            } else if (written) {
-              await written.tx.appToken.update({ where: { id: written.tokenId }, data: { updatedAt: issuedAt }, select: { id: true } });
             }
             // Ordinary runners use the issuer's clock. First use retires older tokens by this exact timestamp.
             if (!trialSeatId && result?.latest && result.latest >= issuedAt) {

@@ -499,6 +499,30 @@ module.exports = async function runnerRenewalCases(t, {
   };
 
   for (const kind of ['personal', 'company']) {
+    for (const retry of ['empty', 'tied', 'newer held']) await t.test(
+      `${kind} runner: a connection used before the upgrade survives a retry (${retry})`, async t => {
+      const { box, held, have, deadline, runnerId } = await ordinaryRenewal(t, kind);
+      assert.equal((await authenticateToken(loadMiddleware(Date), held.token)).success, true);
+      await prisma.$executeRaw`UPDATE "AppToken" SET "updatedAt" = "createdAt" WHERE id = ${held.tokenId}`;
+      assert.equal(await prisma.$executeRaw`UPDATE "AppAuditLog" SET details = details - 'renewal'
+        WHERE action = 'agent_token.created' AND details->>'tokenId' = ${held.tokenId}`, 1);
+      const ids = have.filter(id => id !== held.tokenId);
+      const pending = await fetchAda(box, ids);
+      const expiresAt = retry === 'empty' ? new Date(pending.expiresAt) : new Date(retry === 'tied' ? deadline : deadline + 500);
+      if (retry !== 'empty') await setPendingDeadline(pending.tokenId, expiresAt);
+      if (retry === 'newer held') ids.push(pending.tokenId);
+      const reply = await fetchAda(box, ids);
+      assert.deepEqual([reply.tokenId, reply.expiresAt, reply.problem, 'token' in reply], retry === 'newer held'
+        ? [pending.tokenId, expiresAt.toISOString(), undefined, false] : [null, null, 'handoff_unavailable', false]);
+      assert.deepEqual(await prisma.appToken.findMany({ where: { runnerId, userId: ada.userId, isRevoked: false },
+        orderBy: { createdAt: 'asc' }, select: { id: true, tokenExpiresAt: true } }), [
+        { id: held.tokenId, tokenExpiresAt: new Date(deadline) }, { id: pending.tokenId, tokenExpiresAt: expiresAt },
+      ]);
+      assert.equal(await me(held.token), 200);
+      assert.equal(await me(pending.token), 200);
+      assert.equal(await me(held.token), 401);
+    });
+
     await t.test(`${kind} runner: an empty retry protects the first connection in use until replacement adoption`, async t => {
       const box = kind === 'personal' ? await personalBox() : await company('initial adoption');
       t.after(() => post(goodbyeRoute.POST, box.credential, {}));
@@ -1169,8 +1193,11 @@ module.exports = async function runnerRenewalCases(t, {
         return query(args);
       },
     } });
-    const poll = loadRunners(Date, undefined, client).fetchSeats(pool.credential, initial.seats.map(row => row.tokenId),
-      stateOnly ? { state: 'working' } : report(80, 'pool'));
+    let at = Date.now();
+    const withdrawal = new Date(at + 750);
+    const service = loadRunners(class extends Date { constructor(value = at) { super(value); } }, undefined, client);
+    const poll = afterRead(seats, 'runnerRooms', () => { if (committed) at = withdrawal.getTime(); }, () =>
+      service.fetchSeats(pool.credential, initial.seats.map(row => row.tokenId), stateOnly ? { state: 'working' } : report(80, 'pool')));
     if (outcome === 'failed delivery' || stateOnly) await assert.rejects(poll, error => error === interrupted);
     else {
       const result = await poll;
@@ -1187,6 +1214,12 @@ module.exports = async function runnerRenewalCases(t, {
     assert.deepEqual(await cached(), { room, roomAt: winner.at, roomProgram: delivered ? 'pool' : 'personal' });
     const last = await spell();
     assert.equal(last.action, delivered ? 'agent_seat.room_back' : 'agent_seat.no_room');
+    if (!delivered) {
+      const replacement = await prisma.appToken.findFirstOrThrow({ where: { runnerId: pool.id, userId: seat.userId, id: { not: held.tokenId } },
+        select: { revokedAt: true } });
+      assert.deepEqual(replacement.revokedAt, withdrawal);
+      assert.deepEqual(last.createdAt, withdrawal);
+    }
     assert.deepEqual(await seats.noRoomDue(prisma, seat), delivered ? null : new Date(last.createdAt.getTime() + seats.NO_ROOM_MOVE_MS));
     if (stateOnly) assert.equal(await prisma.agentSeatRoom.count({ where: { runnerId: pool.id } }), 0);
     else assert.equal((await reading(pool.id)).room, 80);
