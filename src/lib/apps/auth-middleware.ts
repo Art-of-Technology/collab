@@ -352,11 +352,6 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
     if (!await prisma.appToken.findUnique({ where: eligible, select: current.select })) return 'invalid';
     if (await expiredBeforeRenewal(prisma)) return 'expiredBeforeRenewal';
     if (!unused) return 'retry';
-    const [renewal] = await prisma.$queryRaw<{ id: string }[]>`
-      SELECT id FROM "AppAuditLog" WHERE "workspaceId" = ${workspaceId} AND action = 'agent_token.created'
-        AND details->>'runnerId' = ${runnerId} AND details->>'serviceUserId' = ${userId}
-        AND details->>'tokenId' = ${id} AND details->'renewal'->>'tokenId' IS NOT NULL LIMIT 1`;
-    if (!renewal) return 'retry';
     if (expired()) return 'expired';
     return await recordFirstUse(prisma, eligible) ? 'retry' : 'invalid';
   }).catch(error => ({ error }));
