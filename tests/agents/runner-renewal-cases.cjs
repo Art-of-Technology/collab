@@ -1152,18 +1152,22 @@ module.exports = async function runnerRenewalCases(t, {
     });
   }
 
-  for (const [outcome, failRead = 0, separate = ''] of [['delivered'], ['failed delivery'], ['state only'], ['omitted'], ['omitted', 1],
+  for (const [outcome, failRead = 0, separate = '', connection = 'new'] of [['delivered'], ['failed delivery'], ['state only'], ['omitted'], ['omitted', 1],
     ['failed delivery', 1], ['failed delivery', 2], ['failed delivery', 0, 'revoked'], ['failed delivery', 1, 'revoked'],
     ['failed delivery', 0, 'mixed batch'], ['failed delivery', 0, 'newer reading'], ['state only', 0, 'revoked'],
-    ['omitted', 0, 'revoked'], ['unavailable', 0, 'revoked']]) await t.test(
-    `company runner: shared room follows the surviving tokens after a committed report (${outcome}${separate && ', ' + separate}${failRead ? ' with failed room lookup ' + failRead : ''})`, async t => {
+    ['omitted', 0, 'revoked'], ['unavailable', 0, 'revoked'], ['unavailable', 0, 'revoked', 'held'],
+    ['unavailable', 0, 'revoked', 'fallback'], ['unavailable', 0, 'revoked', 'unclaimed'],
+    ['unavailable', 0, 'both revoked', 'held'], ['unavailable', 0, 'renewal survives', 'held'],
+    ['omitted', 0, 'revoked', 'held'], ['failed delivery', 1, 'revoked', 'held'], ['failed delivery', 0, 'newer reading', 'held'],
+    ['state only', 0, 'revoked', 'held'], ['failed delivery', 0, 'mixed batch', 'held'], ['failed delivery', 0, '', 'held'], ['omitted', 0, '', 'held']]) await t.test(
+    `company runner: shared room follows the surviving tokens after a committed report (${connection}, ${outcome}${separate && ', ' + separate}${failRead ? ' with failed room lookup ' + failRead : ''})`, async t => {
     const { workspaceId, ownerId, projectId } = ada;
     const lookupFailure = new Error('room lookup failed');
     const omitted = outcome === 'omitted';
     const { seat } = await seats.createSeat({ workspaceId, actorId: ownerId, projectId, ownerId, role: 'developer',
-      name: 'room after ' + outcome + (failRead || '') + separate, byRunner: true, expiresInDays: 30 });
+      name: 'room after ' + connection + outcome + (failRead || '') + separate, byRunner: true, expiresInDays: 30 });
     const personal = await personalBox(), pool = await company('report before delivery');
-    const active = status => prisma.workspaceMember.update({ where: { userId_workspaceId: { workspaceId, userId: ownerId } }, data: { status } });
+    const active = (status, userId = ownerId) => prisma.workspaceMember.update({ where: { userId_workspaceId: { workspaceId, userId } }, data: { status } });
     t.after(async () => {
       if (omitted) await active(true);
       await runners.runnerGoodbye(personal.credential);
@@ -1176,9 +1180,16 @@ module.exports = async function runnerRenewalCases(t, {
     const initial = await runners.fetchSeats(pool.credential, []);
     const held = initial.seats.find(row => row.id === seat.id);
     const unaffected = initial.seats.find(row => row.id === ben.id);
+    const renewal = separate === 'both revoked' || separate === 'renewal survives'
+      ? (await runners.fetchSeats(pool.credential, initial.seats.filter(row => row.id !== seat.id).map(row => row.tokenId))).seats.find(row => row.id === seat.id)
+      : null;
+    if (renewal) assert.ok(renewal.token && renewal.tokenId !== held.tokenId);
     const stateOnly = outcome === 'state only';
     if (stateOnly) await prisma.agentRunner.update({ where: { id: own.runner.id }, data: { state: 'paused' } });
-    await prisma.appToken.update({ where: { id: held.tokenId }, data: { tokenExpiresAt: new Date(0) } });
+    if (connection === 'new') await prisma.appToken.update({ where: { id: held.tokenId }, data: { tokenExpiresAt: new Date(0) } });
+    const paused = connection === 'fallback' || connection === 'unclaimed';
+    if (connection === 'fallback') await setPendingDeadline(held.tokenId, new Date(Date.now() + 86_400_000));
+    if (paused) await active(false, seat.userId);
     const reading = runnerId => prisma.agentSeatRoom.findUniqueOrThrow({ where: { seatId_runnerId: { seatId: seat.id, runnerId } } });
     const cached = () => prisma.agentSeat.findUniqueOrThrow({ where: { id: seat.id }, select: { room: true, roomAt: true, roomProgram: true } });
     const spell = () => prisma.appAuditLog.findFirstOrThrow({ where: { actorId: seat.userId,
@@ -1189,7 +1200,8 @@ module.exports = async function runnerRenewalCases(t, {
     let at = Date.now();
     const withdrawal = new Date(at + 750), loss = separate ? new Date(at + 250) : withdrawal;
     const newer = separate === 'newer reading';
-    const have = initial.seats.filter(row => separate !== 'mixed batch' || row.id !== ben.id).map(row => row.tokenId);
+    const have = initial.seats.filter(row => (separate !== 'mixed batch' || row.id !== ben.id)
+      && (connection !== 'unclaimed' || row.id !== seat.id)).map(row => row.tokenId);
     let newerSpell;
     const client = prisma.$extends({ query: {
       agentRunner: { update({ args, query }) { reports++; return query(args); } },
@@ -1198,10 +1210,11 @@ module.exports = async function runnerRenewalCases(t, {
           committed = true;
           assert.equal((await spell()).action, 'agent_seat.room_back');
           if (separate) {
-            const { id: tokenId } = await prisma.appToken.findFirstOrThrow({ where: { runnerId: pool.id, userId: seat.userId,
-              id: { not: held.tokenId }, isRevoked: false }, select: { id: true } });
-            const manager = loadTokens(renewalClock(loss.getTime()));
-            assert.equal(await manager.revokeAgentToken({ workspaceId, actorId: ownerId, tokenId }), true);
+            const tokenId = connection === 'new' ? (await prisma.appToken.findFirstOrThrow({ where: { runnerId: pool.id, userId: seat.userId,
+              id: { not: held.tokenId }, isRevoked: false }, select: { id: true } })).id : held.tokenId;
+            const revoke = (tokenId, at) => loadTokens(renewalClock(at)).revokeAgentToken({ workspaceId, actorId: ownerId, tokenId });
+            assert.equal(await revoke(tokenId, loss.getTime() - (renewal ? 100 : 0)), true);
+            if (separate === 'both revoked') assert.equal(await revoke(renewal.tokenId, loss.getTime()), true);
             if (newer) {
               await loadRunners(renewalClock(loss.getTime() + 100)).fetchSeats(personal.credential, own.seats.map(row => row.tokenId), report(35, 'personal'));
               newerSpell = await spell();
@@ -1227,26 +1240,27 @@ module.exports = async function runnerRenewalCases(t, {
       const result = await poll;
       if (outcome === 'unavailable') {
         const missing = result.seats.find(row => row.id === seat.id);
-        assert.deepEqual([missing.tokenId, missing.expiresAt, missing.problem, 'token' in missing], [null, null, 'handoff_unavailable', false]);
+        assert.deepEqual([missing.tokenId, missing.expiresAt, missing.problem, 'token' in missing],
+          [null, null, paused ? 'paused' : 'handoff_unavailable', false]);
       } else assert.equal(result.seats.some(row => row.id === seat.id), outcome === 'delivered');
       assert.equal(result.seats.find(row => row.id === ben.id).tokenId, unaffected.tokenId);
     }
     assert.deepEqual([reports, committed], [1, true]);
-    const delivered = outcome === 'delivered';
+    const retained = outcome === 'delivered' || (connection === 'held' && !separate) || separate === 'renewal survives';
     if (failRead) assert.equal(reads, failRead + 2);
-    const room = delivered ? 80 : newer ? 35 : 0;
-    const winner = await reading(delivered ? pool.id : own.runner.id);
+    const room = retained ? 80 : newer ? 35 : 0;
+    const winner = await reading(retained ? pool.id : own.runner.id);
     const now = new Date();
     const sources = await seats.runnerRooms(prisma, [seat.id], now);
     assert.equal(seats.bestRoom(sources.get(seat.id), now).figure.room, room);
-    assert.deepEqual(await cached(), { room, roomAt: winner.at, roomProgram: delivered ? 'pool' : 'personal' });
+    assert.deepEqual(await cached(), { room, roomAt: winner.at, roomProgram: retained ? 'pool' : 'personal' });
     const last = await spell();
-    assert.equal(last.action, delivered || newer ? 'agent_seat.room_back' : 'agent_seat.no_room');
+    assert.equal(last.action, retained || newer ? 'agent_seat.room_back' : 'agent_seat.no_room');
     if (newer) assert.deepEqual(last, newerSpell);
-    if (!delivered) {
-      const replacements = await prisma.appToken.findMany({ where: { runnerId: pool.id, userId: seat.userId, id: { not: held.tokenId } },
+    if (!retained) {
+      const withdrawn = await prisma.appToken.findMany({ where: { runnerId: pool.id, userId: seat.userId, id: connection === 'new' ? { not: held.tokenId } : renewal?.tokenId ?? held.tokenId },
         select: { revokedAt: true } });
-      assert.deepEqual(replacements, [{ revokedAt: loss }]);
+      assert.deepEqual(withdrawn, [{ revokedAt: loss }]);
       if (separate === 'mixed batch') assert.deepEqual(await prisma.appToken.findMany({
         where: { runnerId: pool.id, userId: ben.userId, id: { not: unaffected.tokenId } }, select: { revokedAt: true },
       }), [{ revokedAt: withdrawal }]);
@@ -1256,12 +1270,15 @@ module.exports = async function runnerRenewalCases(t, {
         assert.deepEqual(await seats.noRoomDue(prisma, seat, withdrawal, seats.STARTED_MOVE_MS), new Date(loss.getTime() + 30 * 60_000));
       }
     }
-    assert.deepEqual(await seats.noRoomDue(prisma, seat), delivered || newer ? null : new Date(last.createdAt.getTime() + seats.NO_ROOM_MOVE_MS));
+    assert.deepEqual(await seats.noRoomDue(prisma, seat), retained || newer ? null : new Date(last.createdAt.getTime() + seats.NO_ROOM_MOVE_MS));
     if (stateOnly) assert.equal(await prisma.agentSeatRoom.count({ where: { runnerId: pool.id } }), 0);
     else assert.equal((await reading(pool.id)).room, 80);
     assert.equal(await prisma.appToken.count({ where: { runnerId: pool.id, userId: seat.userId, isRevoked: false,
-      tokenExpiresAt: { gt: now } } }), Number(delivered));
+      tokenExpiresAt: { gt: now } } }), Number(retained));
     if (omitted) await active(true);
+    if (paused) await active(true, seat.userId);
+    if (connection === 'held') assert.equal(await me(held.token), separate ? 401 : 200);
+    if (renewal) assert.equal(await me(renewal.token), retained ? 200 : 401);
     assert.equal(await me(local.token), 200);
     assert.equal(await me(unaffected.token), 200);
   });
