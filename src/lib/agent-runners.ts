@@ -563,6 +563,18 @@ export async function fetchSeats(credential: string, have: string[],
               throw new HandoffError('shorter_renewal', 'The renewal must follow the previous token', 409);
             }
             const [later, earlier] = usable;
+            // Overlapping renewals can have the same deadline. A completed first use wins the tie.
+            if (usable.length === 2 && later.tokenExpiresAt?.getTime() === earlier.tokenExpiresAt?.getTime()) {
+              const pair = await tx.$queryRaw<{ id: string; used: boolean }[]>`
+                SELECT id, "updatedAt" <> "createdAt" AS used FROM "AppToken"
+                WHERE id IN (${earlier.id}, ${later.id}) AND NOT "isRevoked"
+                ORDER BY "createdAt" DESC, id FOR UPDATE`;
+              const used = pair.filter(row => row.used);
+              if (pair.length !== 2 || used.length > 1 || (kept && used.length && kept.id !== used[0].id)) {
+                throw new HandoffError('handoff_unavailable', 'Keep both runner connections', 503);
+              }
+              if (used.length) original = used[0].id === earlier.id ? earlier : later;
+            }
             if (!kept && usable.length === 2 && later.tokenExpiresAt && earlier.tokenExpiresAt && later.tokenExpiresAt > earlier.tokenExpiresAt) {
               const [prior] = await tx.$queryRaw<{ pending: boolean }[]>`
                 SELECT (t."updatedAt" = t."createdAt" AND p."revokedAt" >= p."tokenExpiresAt"
@@ -593,14 +605,14 @@ export async function fetchSeats(credential: string, have: string[],
             if (trialSeatId && (seat.id !== trialSeatId || !(await trialDelivery(tx, runner.id, trialSeatId)).deliver)) {
               throw new HandoffError('runner_trial_used', 'This trial has finished', 409);
             }
-            return { original, checkedAt: trialSeatId && live.length ? checkedAt : undefined,
+            return { original, predecessorId: retained?.id, checkedAt: trialSeatId && live.length ? checkedAt : undefined,
               latest: newest?.createdAt, expiredAt: expired?.unavailable ? null : expired?.tokenExpiresAt,
               pruned: pruned.filter(row => !live.some(token => token.id === row.id && token.unavailable)) };
           },
           checkRenewal: async (result, issuedAt, written) => {
-            if (written && result?.original) {
+            if (written && result?.predecessorId) {
               // First use changes updatedAt. Link the unused replacement to its predecessor before the final expiry check.
-              const renewal = { tokenId: result.original.id, held: !!kept };
+              const renewal = { tokenId: result.predecessorId, held: !!kept };
               const recorded = await written.tx.$executeRaw`
                 WITH pending AS (
                   UPDATE "AppToken" SET "updatedAt" = "createdAt" WHERE id = ${written.tokenId} RETURNING id
