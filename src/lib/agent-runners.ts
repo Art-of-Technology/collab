@@ -137,6 +137,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
       room === (stored?.room ?? null) && roomProgram === (stored?.roomProgram ?? null) && roomAt?.getTime() === stored?.roomAt?.getTime();
     const unchanged = matches(seat);
     if (change === 'withdrawal' && previous.saysNoRoom === saysNoRoom && (unchanged || matches(previous.figure))) continue;
+    if (change === 'disconnect' && unchanged && !previous.saysNoRoom && !saysNoRoom) continue;
     if (!unchanged) {
       await tx.agentSeat.update({ where: { id: seat.id }, data: { room, roomProgram, roomAt } });
     }
@@ -151,29 +152,35 @@ const roomFields = { id: true, userId: true, room: true, roomAt: true, roomProgr
 /** Capture the spell before removal or revocation. A paused runner can have no
  * cached figure even while the seat has an open spell. */
 async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: string, runnerId: string, seatIds?: string[]) {
-  const linked = seatIds ? [] : await tx.$queryRaw<{ id: string; companyState: boolean }[]>`
-    SELECT s.id, r.kind = 'company' AND r.state IS NOT NULL AND s."ownerId" IS NOT NULL AS "companyState"
+  const linked = seatIds ? [] : await tx.$queryRaw<{ id: string; company: boolean }[]>`
+    SELECT s.id, r.kind = 'company' AS company
     FROM "AgentSeat" s JOIN "AgentRunner" r ON r."workspaceId" = s."workspaceId"
+    LEFT JOIN "AgentSeatRoom" f ON f."seatId" = s.id AND f."runnerId" = r.id
     WHERE r.id = ${runnerId} AND s."workspaceId" = ${workspaceId} AND s."byRunner" AND s."retiredAt" IS NULL
-      AND (r.kind = 'company' OR r."ownerId" = s."ownerId") AND (r."trialSeatId" IS NULL OR r."trialSeatId" = s.id)
-      AND s.id IN (
-        SELECT "seatId" FROM "AgentSeatRoom" WHERE "runnerId" = ${runnerId}
-        UNION ALL
-        SELECT a.id FROM "AppToken" t JOIN "AgentSeat" a ON a."userId" = t."userId"
-        WHERE t."runnerId" = ${runnerId} AND t."workspaceId" = ${workspaceId}
-          AND (NOT t."isRevoked" OR (r.kind = 'company' AND r.state IS NOT NULL AND a.room IS NULL
-            AND a."ownerId" IS NOT NULL AND (r."trialSeatId" IS NULL OR NOT ${retiredTrial()})
-            AND (EXISTS (SELECT 1 FROM "AgentSeatRoom" f WHERE f."seatId" = a.id)
-              OR EXISTS (SELECT 1 FROM "AppAuditLog" e WHERE e."workspaceId" = t."workspaceId" AND e."actorId" = t."userId"
-                AND e.action IN ('agent_seat.no_room', 'agent_seat.room_back') AND e."createdAt" >= t."createdAt"))))
-      )`;
+      AND s."ownerId" IS NOT NULL AND (r.kind = 'company' OR r."ownerId" = s."ownerId")
+      AND (r."trialSeatId" IS NULL OR (r."trialSeatId" = s.id AND NOT ${retiredTrial()}))
+      AND ((r.kind = 'person' AND f."seatId" IS NOT NULL)
+        OR (s.room = f.room AND s."roomAt" = f.at AND s."roomProgram" IS NOT DISTINCT FROM f.program)
+        OR EXISTS (
+          SELECT 1 FROM "AppToken" t
+          WHERE t."runnerId" = r.id AND t."workspaceId" = s."workspaceId" AND t."userId" = s."userId"
+            AND (NOT t."isRevoked" OR (r.kind = 'company' AND s.room IS NULL
+              AND (r."trialSeatId" IS NULL OR r.state IS NOT NULL OR f."seatId" IS NOT NULL)
+              AND (EXISTS (SELECT 1 FROM "AgentSeatRoom" x WHERE x."seatId" = s.id AND x."runnerId" <> r.id
+                    AND x.at BETWEEN t."createdAt" AND t."revokedAt")
+                OR (SELECT e.action = 'agent_seat.room_back' AND e."createdAt" BETWEEN t."createdAt" AND t."revokedAt"
+                    FROM "AppAuditLog" e WHERE e."workspaceId" = s."workspaceId" AND e."actorId" = s."userId"
+                      AND e.action IN ('agent_seat.no_room', 'agent_seat.room_back')
+                    ORDER BY e."createdAt" DESC, e.id DESC LIMIT 1))
+            ))
+        ))`;
   const ids = seatIds ?? linked.map(row => row.id);
   if (!ids.length) return;
   await lockSeats(tx, ids);
   const sources = await runnerRooms(tx, ids, new Date());
-  const shared = seatIds ?? linked.filter(({ id, companyState }) => {
+  const shared = seatIds ?? linked.filter(({ id, company }) => {
     const rows = sources.get(id)!;
-    return companyState || (rows.some(row => row.id === runnerId) && rows.some(row => row.kind === 'company'));
+    return company || (rows.some(row => row.id === runnerId) && rows.some(row => row.kind === 'company'));
   }).map(row => row.id);
   const seats = await tx.agentSeat.findMany({ where: { id: { in: ids }, workspaceId, retiredAt: null, byRunner: true,
     OR: [{ id: { in: shared } }, { rooms: { some: { runnerId } }, AND: { rooms: { some: { runner: { kind: 'company' } } } } }],
@@ -517,16 +524,19 @@ export async function fetchSeats(credential: string, have: string[],
   const withdraw = (db: DB, ids: string[], revokedAt: Date) => db.appToken.updateMany({
     where: { id: { in: ids }, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt },
   });
+  let withdrawing = false;
   const revokeIssued = async (delivered?: Set<string | null>) => {
     const ids = [...issued.keys()].filter(id => !delivered?.has(id));
     if (!ids.length) return false;
     const seatIds = ids.map(id => issued.get(id)!);
+    withdrawing = true;
     await prisma.$transaction(async tx => {
       await waitForIssuer(tx);
       const refresh = await prepareSharedRefresh(tx, workspaceId, runner.id, seatIds);
       const now = new Date();
       if ((await withdraw(tx, ids, now)).count) await refresh?.(now);
     });
+    withdrawing = false;
     for (const id of ids) issued.delete(id);
     return true;
   };
@@ -809,7 +819,8 @@ export async function fetchSeats(credential: string, have: string[],
       seats: delivered, ...(notStored.length > 0 && { refused: notStored }),
       ...(runsNotStored.length > 0 && { refusedRuns: runsNotStored }) };
   } catch (error) {
-    await revokeIssued().catch(async () => {
+    if (!withdrawing) await revokeIssued().catch(() => undefined);
+    if (issued.size) await revokeIssued().catch(async () => {
       await waitForIssuer(prisma);
       await withdraw(prisma, [...issued.keys()], new Date());
     }).catch(() => undefined);
