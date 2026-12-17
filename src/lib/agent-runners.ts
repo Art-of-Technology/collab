@@ -161,22 +161,30 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
   const reporting = event instanceof Set;
   const changes = reporting ? undefined : event.changes;
   const rows = await runnerRooms(tx, seats.map(seat => seat.id), at, reporting ? event : undefined);
-  const history = new Map(changes?.size ? (await tx.$queryRaw<{ actorId: string; action: string; createdAt: Date }[]>`
+  const quiet = new Set([...before.values()].flat()
+    .filter(row => row.kind === 'company' && row.state === null && row.room === null).map(row => row.id));
+  const silentTrials = new Set(quiet.size ? (await tx.agentRunner.findMany({
+    where: { workspaceId, id: { in: [...quiet] }, trialSeatId: { not: null } }, select: { id: true },
+  })).map(row => row.id) : []);
+  if (!seats.length || (!reporting && silentTrials.has(event.runnerId))) return rows;
+  const history = new Map(reporting || changes?.size ? (await tx.$queryRaw<{ actorId: string; action: string; createdAt: Date }[]>`
     SELECT DISTINCT ON ("actorId") "actorId", action, "createdAt" FROM "AppAuditLog"
     WHERE "workspaceId" = ${workspaceId} AND "actorId" = ANY(${seats.map(seat => seat.userId)})
       AND action IN ('agent_seat.no_room', 'agent_seat.room_back')
     ORDER BY "actorId", "createdAt" DESC, id DESC`).map(row => [row.actorId, row] as const) : []);
   const spells = [];
   for (const seat of seats) {
-    const prior = before.get(seat.id)!, current = rows.get(seat.id)!;
+    const prior = before.get(seat.id)!.filter(row => !silentTrials.has(row.id));
+    const current = rows.get(seat.id)!.filter(row => row.state !== null || row.room !== null || !silentTrials.has(row.id));
     const change = changes?.get(seat.id);
     const loss = change === 'lost';
-    const connected = !reporting && current.some(row => row.id === event.runnerId && row.usable);
+    const connected = !reporting && current.find(row => row.id === event.runnerId && row.usable);
     if (connected && change !== 'recovered') continue;
     const departing = !reporting && !connected;
     const holder = departing ? prior.find(row => row.id === event.runnerId && row.usable) : undefined;
     const previous = bestRoom(prior, at);
     const { figure: best, saysNoRoom } = bestRoom(current, at);
+    if (connected && !saysNoRoom && runnerRoom(connected, at).kind === 'no_room') continue;
     const figure = departing && !best && saysNoRoom
       ? current.find(row => row.usable && row.room === 0 && (row.state === 'paused' || row.state === 'disk_full')) : best;
     const matches = (reading: typeof figure, stored?: Pick<typeof seat, 'room' | 'roomAt' | 'roomProgram'>) =>
@@ -194,9 +202,10 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
       await tx.agentSeat.update({ where: { id: seat.id }, data: { room, roomProgram, roomAt } });
     }
     const latest = history.get(seat.userId);
-    if (change && (departing || saysNoRoom) && saysNoRoom === (latest?.action === 'agent_seat.no_room')) continue;
+    const waiting = latest?.action === 'agent_seat.no_room';
+    if (change && (departing || saysNoRoom) && saysNoRoom === waiting) continue;
     const spell = { id: seat.id, userId: seat.userId, before: !reporting || previous.saysNoRoom, after: saysNoRoom };
-    if (departing && loss && saysNoRoom) {
+    if (saysNoRoom && (loss || (reporting && previous.saysNoRoom && !waiting))) {
       const paused = !best || best.state === 'paused' || best.state === 'disk_full';
       await markNoRoom(tx, workspaceId, [spell], await lastRoomLoss(tx, seat.id, latest?.createdAt ?? null, at, paused));
     } else spells.push(spell);
@@ -242,7 +251,7 @@ async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: s
     LEFT JOIN "AgentSeatRoom" f ON f."seatId" = s.id AND f."runnerId" = r.id
     WHERE r.id = ${runnerId} AND s."workspaceId" = ${workspaceId} AND s."byRunner" AND s."retiredAt" IS NULL
       AND s."ownerId" IS NOT NULL AND (r.kind = 'company' OR r."ownerId" = s."ownerId")
-      AND (r."trialSeatId" IS NULL OR r."trialSeatId" = s.id)
+      AND (r."trialSeatId" IS NULL OR (r."trialSeatId" = s.id AND (r.state IS NOT NULL OR f.room IS NOT NULL)))
       AND ((s.room = f.room AND s."roomAt" = f.at AND s."roomProgram" IS NOT DISTINCT FROM f.program)
         OR EXISTS (
           SELECT 1 FROM "AppToken" t

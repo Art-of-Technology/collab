@@ -288,8 +288,15 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
 
   const expiredDuringWrite = new Error('Runner renewal expired during adoption');
   const current = { where: { id, runnerId, workspaceId, userId, accessToken, tokenExpiresAt, createdAt: token.createdAt, isRevoked: false }, select: { id: true } };
-  const firstUse = () => ({ updatedAt: new Date(Math.max(Date.now(), token.createdAt.getTime() + 1)) });
   const unused = token.updatedAt.getTime() === token.createdAt.getTime();
+  const recordFirstUse = async (db: Pick<typeof prisma, 'appToken'>, where = current.where) => {
+    const now = new Date();
+    const recorded = await db.appToken.updateMany({
+      where: { ...where, updatedAt: token.createdAt, tokenExpiresAt: tokenExpiresAt && { equals: tokenExpiresAt, gt: now } },
+      data: { updatedAt: new Date(Math.max(now.getTime(), token.createdAt.getTime() + 1)) },
+    });
+    return recorded.count > 0 || !!await db.appToken.findUnique({ where: { ...where, updatedAt: { not: token.createdAt } }, select: current.select });
+  };
   const older = { runnerId, userId, isRevoked: false, createdAt: { lt: token.createdAt } };
   let validating = false;
   const result = await prisma.$transaction(async tx => {
@@ -319,7 +326,7 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
       await tx.appToken.updateMany({ where: { id, runnerId, userId, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
       return 'shorter';
     }
-    if (unused && !(await tx.appToken.updateMany({ where: current.where, data: firstUse() })).count) return 'invalid';
+    if (unused && !await recordFirstUse(tx)) return 'invalid';
     validating = false;
     if (replacing) {
       await tx.appToken.updateMany({
@@ -344,16 +351,14 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
     const eligible = { ...current.where, workspace: { agentSeats: { some: seat }, agentRunners: { some: runner } } };
     if (!await prisma.appToken.findUnique({ where: eligible, select: current.select })) return 'invalid';
     if (await expiredBeforeRenewal(prisma)) return 'expiredBeforeRenewal';
-    if (!unused || !await prisma.appToken.findFirst({ where: older, select: current.select })) return 'retry';
-    // Only an ordinary replacement may record first use separately. A concurrent use wins.
+    if (!unused) return 'retry';
+    const [renewal] = await prisma.$queryRaw<{ id: string }[]>`
+      SELECT id FROM "AppAuditLog" WHERE "workspaceId" = ${workspaceId} AND action = 'agent_token.created'
+        AND details->>'runnerId' = ${runnerId} AND details->>'serviceUserId' = ${userId}
+        AND details->>'tokenId' = ${id} AND details->'renewal'->>'tokenId' IS NOT NULL LIMIT 1`;
+    if (!renewal) return 'retry';
     if (expired()) return 'expired';
-    const recorded = await prisma.appToken.updateMany({
-      where: { ...eligible, updatedAt: token.createdAt, tokenExpiresAt: { equals: tokenExpiresAt, gt: new Date() } },
-      data: firstUse(),
-    });
-    if (recorded.count) return 'retry';
-    return await prisma.appToken.findUnique({ where: { ...eligible, updatedAt: { not: token.createdAt } }, select: current.select })
-      ? 'retry' : 'invalid';
+    return await recordFirstUse(prisma, eligible) ? 'retry' : 'invalid';
   }).catch(error => ({ error }));
   if (result === 'expired' || expired()) return 'expired';
   if (result === 'expiredBeforeRenewal') return result;
