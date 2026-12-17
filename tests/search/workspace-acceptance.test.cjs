@@ -110,7 +110,7 @@ const vectorTotal = recordCounts.issue + recordCounts.note + recordCounts.issueA
 const ids = page => Array.from(page.results, row => row.id);
 const noteUrl = id => '/w/notes/' + id;
 
-test('Given the CLB-1561 workload, when repeating all measured cases, then supported lexical and fallback pages meet the frozen p95 target with no scope errors (1)', async () => {
+test('Given the CLB-1561 workload, each mode, Web All and run context return the expected first response', async () => {
   for (const request of workload) {
     if (request.mode === 'semantic') {
       await assert.rejects(app.search(request), { status: 503, code: 'semantic_unavailable' });
@@ -120,7 +120,11 @@ test('Given the CLB-1561 workload, when repeating all measured cases, then suppo
   }
   assert.equal((await app.run()).relatedNotes.length, 5);
   assert.equal((await app.web()).work.results[0].id, 'i1');
-  if (process.env.WORKSPACE_BENCHMARK !== '1') return;
+});
+
+test('Given the CLB-1561 workload, when repeating all measured cases, then supported lexical and fallback pages meet the frozen p95 target with no scope errors (1)', {
+  skip: process.env.WORKSPACE_BENCHMARK !== '1' && 'Set WORKSPACE_BENCHMARK=1 to measure all 100 samples per cell',
+}, async () => {
   const reset = () => db.prisma.$disconnect();
   const failures = [];
   for (const scope of ['control', 'workspace']) {
