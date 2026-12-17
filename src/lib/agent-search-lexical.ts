@@ -346,16 +346,32 @@ export type RankedNoteLink = { id: string; projectId: string | null; title: stri
 // Run context supplies individual words joined by OR. Count whole-word hits with the
 // same title/body weights without building vectors or positioning unrelated words in
 // very long Notes. Keep websearch syntax and complete identifiers on the full path.
+const byWords = (text: string) => /^[\p{L}\p{N}]{4,}(?: or [\p{L}\p{N}]{4,})*$/u.test(text) && !identifierPattern(text);
+
+/**
+ * Whether `rankedNoteLinksQuery` counts whole words. Its candidates then come from the trigram indexes, but PostgreSQL
+ * prices stripping tags from a body like any cheap operator and would rather read every Note, so the caller plans that
+ * statement without sequential or plain index scans (CLB-1716).
+ */
+export const rankedByWords = (query: SearchQuery) => byWords(query.query);
+
 function relatedWordMatches(query: SearchQuery, scope: SearchScope) {
   const text = query.query;
-  if (!/^[\p{L}\p{N}]{4,}(?: or [\p{L}\p{N}]{4,})*$/u.test(text) || identifierPattern(text)) return null;
+  if (!byWords(text)) return null;
   // \m and \M need a word character at the edge, and under LC_CTYPE=C non-ASCII letters
   // are not, so `kaydı` would never match. Check the neighbours instead; like the
   // keyword parser, an underscore separates words.
-  const pattern = `(?<![[:alnum:]])(?:${text.split(' or ').join('|')})(?![[:alnum:]])`;
+  const words = `(?:${text.split(' or ').join('|')})`;
+  const pattern = `(?<![[:alnum:]])${words}(?![[:alnum:]])`;
   const s = source(scope, 'note');
-  return sql`WITH visible AS MATERIALIZED (
-    SELECT d.id, d.title, d.content FROM "Note" d WHERE ${s.eligible} AND ${s.where}
+  // Read in full only the Notes whose indexed prefix holds one of the words, and every Note longer than that prefix:
+  // a caller who can read many Notes otherwise pays for every body on every lookup (CLB-1716).
+  return sql`WITH candidates AS MATERIALIZED (
+    SELECT d.id FROM "Note" d WHERE ${s.eligible}
+      AND (lower(d.id) = lower(${text}) OR lower(${s.prefixTitle}) ~* ${words} OR lower(${s.prefixBody}) ~* ${words})
+    UNION SELECT d.id FROM "Note" d WHERE ${s.eligible} AND (${s.overflow})
+  ), visible AS MATERIALIZED (
+    SELECT d.id, d.title, d.content FROM "Note" d WHERE d.id IN (SELECT id FROM candidates) AND ${s.eligible} AND ${s.where}
   ), scored AS MATERIALIZED (
     SELECT id, lower(id) = lower(${text}) AS "exactIdentifier",
       regexp_count(title, ${pattern}, 1, 'i') + 0.4::float *

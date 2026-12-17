@@ -1,9 +1,10 @@
+import { Prisma } from '@prisma/client';
 import type { AppAuthContext } from '@/lib/apps/auth-middleware';
 import { prisma } from '@/lib/prisma';
 import { noteSearchBatch, resolveSearchScope, searchCallerFromAppContext, type SearchCaller, type SearchScope } from './agent-search-scope';
 import { stripHtmlToPlainText } from '@/lib/html-sanitizer';
 import { documentKey, fuseSearchResults, rankedMethods, responseBytes, SearchError, type RankedDocument, type SearchMethod, type SearchQuery, type SearchType } from './agent-search-query';
-import { searchLexical, noteLinksRecheckQuery, rankedNoteLinksQuery, vectorScope, type RankedNoteLink } from './agent-search-lexical';
+import { searchLexical, noteLinksRecheckQuery, rankedByWords, rankedNoteLinksQuery, vectorScope, type RankedNoteLink } from './agent-search-lexical';
 import { searchVectors, vectorLimit } from './agent-search-vectors';
 import { hydrateWorkSources, issueUrl, searchSource, withoutCopiedNote } from './agent-search-sources';
 import type { SearchSourceKind } from './agent-search-scope';
@@ -68,14 +69,18 @@ export async function searchNoteLinks(caller: SearchCaller, query: SearchQuery,
   // Before each statement the database sets what is left of the deadline: by its own clock since the batch began, and
   // by the app's deadline should the batch have waited for a connection. With nothing left, the setting is out of range
   // and the batch stops there, so a lookup admitted late never ranks. Local settings disappear on commit or rollback.
-  const limit = () => budget === undefined ? prisma.$queryRaw`SELECT set_config('jit', 'off', true)`
-    : prisma.$queryRaw`SELECT set_config('jit', 'off', true), set_config('statement_timeout', (SELECT CASE WHEN left_ms > 0 THEN left_ms ELSE -1 END
+  // Whole-word ranking reads in full only the Notes the trigram indexes name; reading every readable body instead made
+  // a caller who can see many Notes time out (CLB-1716). These settings also end with the transaction.
+  const indexed = rankedByWords(notes)
+    ? Prisma.sql`, set_config('enable_seqscan', 'off', true), set_config('enable_indexscan', 'off', true)` : Prisma.empty;
+  const limit = (plan = Prisma.empty) => budget === undefined ? prisma.$queryRaw`SELECT set_config('jit', 'off', true) ${plan}`
+    : prisma.$queryRaw`SELECT set_config('jit', 'off', true) ${plan}, set_config('statement_timeout', (SELECT CASE WHEN left_ms > 0 THEN left_ms ELSE -1 END
       FROM (SELECT least(${budget}::int - (extract(epoch FROM clock_timestamp() - transaction_timestamp()) * 1000)::int,
         ${deadline}::bigint - (extract(epoch FROM clock_timestamp()) * 1000)::bigint) AS left_ms) remaining)::text, true)`;
   if (relatedBatches >= RELATED_BATCHES) throw new SearchError('busy', 'Too many related Note lookups are waiting for the database', 503);
   const batch = prisma.$transaction([
     ...reads.flatMap(read => [limit(), read]),
-    limit(), prisma.$queryRaw<RankedNoteLink[]>(rankedNoteLinksQuery(notes, scope, preferredProjectId)),
+    limit(indexed), prisma.$queryRaw<RankedNoteLink[]>(rankedNoteLinksQuery(notes, scope, preferredProjectId)),
     // A fresh snapshot: access revoked while the ranking ran removes its Notes.
     limit(), prisma.$queryRaw<{ id: string }[]>(noteLinksRecheckQuery(scope)),
   ], { isolationLevel: 'ReadCommitted' });

@@ -397,3 +397,38 @@ test('A related Note whose expiry has passed stays hidden from a reader who did 
   const own = await notes.relatedNoteCandidates({ kind: 'session', userId: 'owner', workspaceId: 'w' }, 'gangway', { preferredProjectId: 'p1', limit: 5 });
   assert.deepEqual(own.map(n => n.id).sort(), ['current', 'lapsed']);
 });
+
+// CLB-1716: after release, seats got their Notes in time but a person who can read every project of the workspace
+// timed out on the same issue. The cost grew with the Notes the caller can read, not with the query: each lookup read
+// every visible body. Only Notes that can hold a word should be read in full.
+test('A reader of many long Notes that do not match gets the related ones within the run context budget', async t => {
+  const { service, query } = provider(() => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  // Thousands of readable Notes across projects, each with a long body just inside the indexed prefix.
+  db.psql(`INSERT INTO "Note" (id, title, content, "authorId", "workspaceId", "projectId", scope, "updatedAt")
+    SELECT 'ballast'||n, 'Routine memo '||n, repeat('<p>ordinary paragraph about routine operations '||n||'.</p>', 140),
+      'owner', 'w', 'p'||(1+n%3), 'PROJECT', now()
+    FROM generate_series(1, 4000) n;
+    INSERT INTO "Note" (id, title, content, "authorId", "workspaceId", "projectId", scope, "updatedAt") VALUES
+      ('hawser-title', 'Hawser decision', '<p>Memo</p>', 'owner', 'w', 'p2', 'PROJECT', now()),
+      ('hawser-body', 'Memo', '<p>We chose the <b>capstan</b> route.</p>', 'owner', 'w', 'p1', 'PROJECT', now()),
+      ('hawser-tail', 'Memo', repeat('<p>ordinary paragraph.</p>', 500) || '<p>Bollard</p>', 'owner', 'w', 'p3', 'PROJECT', now()),
+      ('hawser-near', 'Memo', '<p>capstans and bollards</p>', 'owner', 'w', 'p1', 'PROJECT', now());
+    -- As autovacuum leaves a table that is written a few Notes at a time: bulk rows out of the indexes' pending lists.
+    VACUUM ANALYZE "Note";`);
+  t.after(() => db.psql(`DELETE FROM "Note" WHERE id LIKE 'ballast%' OR id LIKE 'hawser-%'`));
+  const text = 'hawser or capstan or bollard or gunwale or bowsprit or halyard or forestay or yardarm or transom or scupper or taffrail or binnacle';
+  const lookup = () => notes.relatedNoteCandidates(session, text, { preferredProjectId: 'p1', limit: 5 });
+  const times = [];
+  for (let i = 0; i < 5; i++) {
+    const start = performance.now();
+    const found = await lookup();
+    times.push(Math.round(performance.now() - start));
+    // Whole words only, in titles, bodies and past the indexed prefix; the project's own Note first.
+    assert.deepEqual(Array.from(found, n => n.id), ['hawser-body', 'hawser-title', 'hawser-tail']);
+  }
+  t.diagnostic(`Related Note lookup over 4000 readable Notes in ms: ${times.join(', ')}`);
+  // Production's app adds 30 to 90 ms to each lookup, so the database must answer well inside the 250 ms budget.
+  assert.ok(times.filter(ms => ms < 100).length >= 3, `Related Note lookup over 4000 readable Notes in ms: ${times.join(', ')}`);
+});
