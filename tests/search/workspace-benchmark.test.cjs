@@ -120,7 +120,7 @@ test('Given a simulated timeout and the CLB-500 phrase, when recording results, 
     }
     const page = await checkedSearch(search, request, 'timeout');
     assert.equal(page.mode, 'keyword');
-    assert.equal(page.metadata.fallback.reason, 'provider_unavailable');
+    assert.equal(page.metadata.fallback.reason, 'provider_timeout');
     assert.equal(page.results[0].id, 'i1');
     await assert.rejects(search({ ...request, mode: 'semantic' }), { status: 503, code: 'semantic_unavailable' });
     const fallback = await search(request);
@@ -154,27 +154,4 @@ test('failed warm-up leaves both the timed samples and later measurements intact
     assert.equal(stats.samples, 100);
     assert.equal(stats.errors, 0);
   }
-});
-
-// Opt in to the full local timing run. CI exercises the protocol without thousands of large scans.
-if (process.env.WORKSPACE_BENCHMARK === '1') test('record local workspace baseline', async () => {
-  const db = await seed();
-  try {
-    const { search, web, run } = services(db.prisma);
-    const reset = () => db.prisma.$disconnect();
-    for (const [mode, request] of Object.entries({ web, run, providerTimeout: () => checkedSearch(search, {
-      ...workload.find(w => w.mode === 'hybrid'), after: controlAfter,
-    }, 'timeout') })) {
-      console.log(JSON.stringify({ mode, width: 1, phase: 'warm', ...await measureWarm(request) }));
-    }
-    for (const scope of ['control', 'workspace']) {
-      for (const request of workload) {
-        const page = scope === 'control' ? { ...request, after: controlAfter } : request;
-        for (const width of concurrency) for (const phase of ['cold', 'warm']) {
-          const stats = await measure(width, phase, reset, () => checkedSearch(search, page));
-          console.log(JSON.stringify({ scope, mode: request.mode, width, phase, ...stats }));
-        }
-      }
-    }
-  } finally { await db.stop(); }
 });

@@ -26,7 +26,7 @@ flowchart LR
 
 ## Set it up
 
-1. [Create a seat](/docs/agents/create-a-seat) with the role **Lead** in the project.
+1. [Create a seat](/docs/agents/create-a-seat) with the role **Lead** in the project, or run `collab seat setup PREFIX --yes`: setup's default seats include the project's lead.
 2. Write the epic. List its child issues in the order to work them.
 3. Create the child issues with the epic as their parent. Leave them unassigned.
 4. Assign the epic to the lead seat.
@@ -69,6 +69,7 @@ It does not lead a project when:
 
 - The project has an active lead seat. Assigning one of its issues to the workspace Lead is refused with `project_has_lead`, and the refusal names the project's lead. A project never has two leads that assign.
 - The project gets a lead of its own later. From then on the workspace Lead places nothing there (`project_has_lead`). Assign the project's open epics to its new lead yourself.
+- The project was set up with `collab seat setup`, or by the rule **New projects get their seats**. Setup's default seats include a lead, so the project is led by its own lead and the workspace Lead no longer leads it. Running `collab seat setup PREFIX --yes` again on a project already on seats gives it this lead.
 
 The workspace Lead gets `unassigned_ready` only for projects without their own lead. It never gets `child_no_room`, and Collab does not move its children off a seat with no room.
 

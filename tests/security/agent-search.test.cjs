@@ -60,6 +60,8 @@ function harness() {
     static now() { return state.now; }
   }
   const db = {
+    agentSeat: { findUnique: async () => null },
+    $queryRaw: async () => [], // No replies in this fixture.
     workspace: { findFirst: async ({ where }) => workspaces.find(row => matches(row, where)) || null },
     app: { findUnique: async () => ({ isSystemApp: state.isSystemApp }) },
     project: { findFirst: async ({ where }) => projects.find(p => matches(p, where)) || null },
@@ -78,16 +80,35 @@ function harness() {
     '@qdrant/js-client-rest': { QdrantClient: class { constructor() { throw new Error('Unexpected network request'); } } },
     './embedding': {}, './qdrant-sync': {}, './agent-search-query': queryModule,
   }, { process: { env: {} } });
+  // Model the SQL boundary with the real scope predicates. The PostgreSQL
+  // suite exercises the corresponding SQL and its pagination directly.
+  function candidates(scope) {
+    const { issue, note, parent } = scope.where;
+    const parents = new Map(parent ? rows.issue.filter(r => matches(r, parent)).map(r => [r.id, r]) : []);
+    const activity = rows.issueActivity.filter(r => parents.has(r.itemId) && matches(r, scope.activityWhere([parents.get(r.itemId)])));
+    return [
+      ...(issue ? rows.issue.filter(r => matches(r, issue)).map(r => ({ ...r, type: 'issue' })) : []),
+      ...(note ? rows.note.filter(r => matches(r, note)).map(r => ({ ...r, type: 'note' })) : []),
+      ...activity.map(r => ({ ...r, type: 'activity', updatedAt: r.createdAt })),
+    ];
+  }
   const service = load('src/lib/agent-search.ts', {
     '@/lib/prisma': { prisma: db }, '@/lib/issue-finder': finder, '@/lib/secrets/access': access, '@/lib/oauth-scopes': scopes,
     '@/lib/html-sanitizer': load('src/lib/html-sanitizer.ts'),
     './agent-search-query': queryModule,
-    './agent-search-lexical': { searchLexical: async (query, documents) => {
-      state.lexicalReads++; state.corpus = documents;
-      if (state.beforeHydrate) state.beforeHydrate();
-      return documents.map((d, i) => ({ id: d.id, type: d.type, score: 1 / (i + 1), exactIdentifier: d.id === query.query, matchType: 'keyword' }));
-    } },
-    './agent-search-vectors': { searchVectors: (...args) => state.vectorResult || noVectors.searchVectors(...args) },
+    './agent-search-lexical': {
+      vectorScope: async (scope, limit) => {
+        const documents = candidates(scope);
+        return { total: documents.length, documents: documents.length <= limit ? documents : [] };
+      },
+      searchLexical: async (query, scope, offset, take) => {
+        const documents = candidates(scope).slice(offset, offset + take);
+        state.lexicalReads++; state.corpus = documents;
+        if (state.beforeHydrate) state.beforeHydrate();
+        return documents.map((d, i) => ({ id: d.id, type: d.type, score: 1 / (i + 1), exactIdentifier: d.id === query.query, matchType: 'keyword' }));
+      },
+    },
+    './agent-search-vectors': { vectorLimit: () => state.vectorResult ? 1024 : 0, searchVectors: (...args) => state.vectorResult || noVectors.searchVectors(...args) },
   }, { Buffer });
   const auth = load('src/lib/apps/auth-middleware.ts', {
     'next/server': { NextResponse: Response }, '@/lib/prisma': { prisma: db }, '@/lib/oauth-scopes': scopes,
@@ -99,7 +120,7 @@ function harness() {
   }, { URL, console });
   const time = new Date('2026-10-01T12:00:00Z');
   function issue(id, fields = {}) {
-    const row = { id, title: id, description: 'Issue details', issueKey: `APP-${rows.issue.length + 1}`, workspaceId: 'w', workspace,
+    const row = { id, deletedAt: null, title: id, description: 'Issue details', issueKey: `APP-${rows.issue.length + 1}`, workspaceId: 'w', workspace,
       projectId: 'p', project: projects[0], statusId: null, status: 'TODO', statusValue: null, projectStatus: null,
       assigneeId: 'alice', assignee: { id: 'alice', name: 'Alice' }, updatedAt: time, ...fields };
     rows.issue.push(row); return row;
@@ -199,6 +220,15 @@ test('agent search: deletion, sharing revocation and parent filter changes are r
   assert.deepEqual((await h.call({ status: 'TODO' })).body.results, []);
 });
 
+test('agent search: a revoked Note outside the ranked page contributes no coverage count', async () => {
+  const h = harness(); h.issue('visible');
+  const note = h.note('revoked');
+  h.state.beforeHydrate = () => { note.isRestricted = true; };
+  const { body } = await h.call({ limit: '1' });
+  assert.deepEqual(body.results.map(r => r.id), ['visible']);
+  assert.equal(body.metadata.vectorCoverage.total, 1);
+});
+
 test('agent search: workspace revocation during retrieval denies the entire response', async () => {
   const h = harness(); h.issue('allowed');
   h.state.beforeHydrate = () => { h.workspace.members[0].status = false; };
@@ -291,12 +321,14 @@ test('agent search: Note expiry is refreshed at hydration without dropping corpu
   ];
   const changing = mutations.map((_, i) => h.note(`changed-${i}`, { ...fields, expiresAt: null }));
   h.state.beforeHydrate = () => {
+    if (h.state.lexicalReads === 1) assert.ok(h.state.corpus.some(row => row.id === 'expires-during-search'));
     h.state.now++;
     changing.forEach((row, i) => Object.assign(row, mutations[i]));
   };
   const response = await h.call({ type: 'note', projectId: 'p', after: '2026-10-01T00:00:00Z', mode: 'hybrid' });
   assert.equal(response.status, 200);
-  assert.ok(h.state.corpus.some(row => row.id === 'expires-during-search'));
+  assert.equal(h.state.lexicalReads, 2);
+  assert.deepEqual(h.state.corpus.map(row => row.id), ['author', 'valid']);
   assert.deepEqual(response.body.results.map(row => row.id), ['author', 'valid']);
 });
 
@@ -340,10 +372,32 @@ test('agent search: dates limit requested records rather than all activity paren
     assert.equal(response.status, 200);
     assert.deepEqual(response.body.results.map(row => row.id), expected);
   }
-  assert.equal((await h.call({ type: 'issue', mode: 'keyword' })).body.error, 'scope_too_large');
+  assert.equal((await h.call({ type: 'issue', mode: 'keyword', offset: '50001' })).body.results[0].id, 'recent');
   for (const row of h.rows.issue) row.updatedAt = new Date('2030-01-01');
   h.rows.issue[0].updatedAt = new Date('2026-10-01T12:00:00Z');
   assert.deepEqual((await h.call({ type: 'issue', before: '2026-10-01T12:00:00Z', mode: 'keyword' })).body.results.map(row => row.id), ['old-0']);
   for (const row of h.rows.issueActivity) row.projectId = 'p';
-  assert.equal((await h.call({ ...params, type: 'activity' })).body.error, 'scope_too_large');
+  assert.equal((await h.call({ ...params, type: 'activity', offset: '50002' })).body.results[0].id, 'mismatched-50000');
+});
+
+test('revoked selected hit does not skip the next readable result', async () => {
+  for (const mode of ['keyword', 'hybrid']) {
+    const h = harness(); const first = h.issue('a'); h.issue('b'); h.issue('c');
+    h.state.beforeHydrate = () => { first.deletedAt = new Date(); };
+    const { body } = await h.call({ mode, limit: '1' });
+    assert.deepEqual(body.results.map(row => row.id), ['b']);
+    assert.equal(body.pagination.nextOffset, 1);
+    const next = await h.call({ mode, offset: String(body.pagination.nextOffset), limit: '1' });
+    assert.deepEqual(next.body.results.map(row => row.id), ['c']);
+  }
+});
+
+test('revoked lookahead still offers a continuation to the next readable hit', async () => {
+  const h = harness(); h.issue('a'); const note = h.note('b'); h.activity('c', 'a');
+  h.state.beforeHydrate = () => { note.isRestricted = true; };
+  const { body } = await h.call({ limit: '1' });
+  assert.deepEqual(body.results.map(row => row.id), ['a']);
+  assert.equal(body.pagination.hasMore, true);
+  const next = await h.call({ offset: String(body.pagination.nextOffset), limit: '1' });
+  assert.deepEqual(next.body.results.map(row => row.id), ['c']);
 });

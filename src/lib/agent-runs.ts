@@ -8,6 +8,7 @@ import { ROLE_CATALOGUE } from '@/lib/agent-role-catalogue';
 import { earlyAnswers, isStopIssueDone, lastAssigned } from '@/lib/agent-stop-boundary';
 import { emailDeclaredStop } from '@/lib/agent-stop-email';
 import type { AppAuthContext } from '@/lib/apps/auth-middleware';
+import type { SearchCaller } from '@/lib/agent-search-scope';
 import { assertLegacyIssueWriteAllowed, ForgeProjectWriteError } from '@/lib/forge/legacy-write-guard';
 import { AGENT_APP_SLUG } from '@/lib/agent-tokens';
 import { recordCommentAcks } from '@/lib/issue-comment-acks';
@@ -23,7 +24,7 @@ export const LEASE_MS = 60_000;
 export const CHILD_IDLE_MS = 2 * 60 * 60_000;
 /** The states of a run whose session is taken to be alive. */
 const LIVE = ['running', 'waiting'];
-type Caller = Pick<AppAuthContext, 'user' | 'workspace'>;
+type Caller = Pick<AppAuthContext, 'user' | 'workspace'> & Partial<Pick<AppAuthContext, 'token' | 'installation'>>;
 type DB = Prisma.TransactionClient | typeof prisma;
 const PRIORITIES = ['urgent', 'high', 'medium', 'low'];
 /** Inbox order: issues to resume, in review with something new, blocked with something new, then the rest. */
@@ -426,16 +427,37 @@ async function markLost(workspaceId: string) {
   }
 }
 
+const trialScope = () => new HandoffError('runner_trial_scope', 'This trial allows one run for the selected seat only', 403);
+
+// Admission fixes the scope for life, so only trial runners need a lock here.
+// Token renewal locks the account before the runner. Runner reports lock the runner before the seat.
+// Take the project advisory lock before the issue to match mode switches that carry over claims.
+async function lockRunnerTrial(tx: Prisma.TransactionClient, context: Caller, projectId: string) {
+  const runnerId = context.token?.runnerId;
+  if (!runnerId) return;
+  const trial = await tx.agentRunner.findUnique({ where: { id: runnerId }, select: { id: true, workspaceId: true, trialSeatId: true } });
+  if (!trial?.trialSeatId) return;
+  if (trial.workspaceId !== context.workspace.id) throw trialScope();
+  await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${context.user.id} FOR KEY SHARE`;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext(${`agent-seat:${projectId}`}))`;
+  const [state] = await tx.$queryRaw<{ trialUsedAt: Date | null; removedAt: Date | null }[]>`
+    SELECT "trialUsedAt", "removedAt" FROM "AgentRunner" WHERE "id" = ${runnerId} FOR UPDATE`;
+  if (!state || state.removedAt) throw trialScope();
+  if (state.trialUsedAt) throw new HandoffError('runner_trial_used', 'This runner has already started its trial run', 409);
+  return trial;
+}
+
 /**
  * Rule 4: take an issue. One run is open per issue, and only its assignee starts one: a seat on an issue of its
  * project, with a 60 second lease, or a person, with none. An agent token that is not a seat starts none. The issue
  * moves to its project's first "in progress" status unless it is in one or the project has none. The reply names the
  * repository of the issue's project, so the runner needs none of its own, or null where Collab works none out.
+ * The runner identified by the token spends its trial only when the run commits. A lost lease never restores it.
  */
 export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 'token'>, input: z.infer<typeof checkoutSchema>) {
   const me = context.user.id;
   await markLost(context.workspace.id);
-  const found = await prisma.issue.findFirst({ where: { workspaceId: context.workspace.id, OR: [{ id: input.issue }, { issueKey: input.issue }] }, select: { id: true } });
+  const found = await prisma.issue.findFirst({ where: { workspaceId: context.workspace.id, OR: [{ id: input.issue }, { issueKey: input.issue }] }, select: { id: true, projectId: true } });
   if (!found) throw new HandoffError('not_found', 'Issue not found', 404);
   // As on every other issue write: a Forge-connected project's issues change through its Forge board.
   await forgeGuard(found.id);
@@ -447,16 +469,54 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
     const started = await prisma.$transaction(async tx => {
       seatStarted = false;
       moved = null;
+      const trial = await lockRunnerTrial(tx, context, found.projectId);
+      let trialExpiresAt: Date | undefined;
       // The seat's row, then the issue: the order retiring a seat takes them in. Held to the end, so a seat is not
       // retired and an issue is not reassigned between these checks and the run.
       await tx.$queryRaw`SELECT "id" FROM "AgentSeat" WHERE "userId" = ${me} FOR SHARE`;
-      await tx.$queryRaw`SELECT "id" FROM "Issue" WHERE "id" = ${found.id} FOR UPDATE`;
-      const issue = await tx.issue.findFirst({ where: { id: found.id },
+      // Child creation may hold the project while referencing this parent. Keep that
+      // key share compatible while preventing reassignment of the issue under checkout.
+      if (trial) await tx.$queryRaw`SELECT "id" FROM "Issue" WHERE "id" = ${found.id} FOR NO KEY UPDATE`;
+      else await tx.$queryRaw`SELECT "id" FROM "Issue" WHERE "id" = ${found.id} FOR UPDATE`;
+      const issue = await tx.issue.findFirst({ where: { id: found.id, workspaceId: context.workspace.id },
         select: { id: true, projectId: true, assigneeId: true, statusId: true, firstStartedAt: true, projectStatus: { select: { name: true, ...statusSelect.select } } } });
       if (!issue) throw new HandoffError('not_found', 'Issue not found', 404);
+      if (trial && issue.projectId !== found.projectId) throw trialScope();
       await seatWriteGuard(tx, context, issue.projectId);
       if (issue.assigneeId !== me) throw new HandoffError('not_assigned', 'Only the assignee of an issue starts a run on it', 403);
       const seat = await seatFor(tx, context);
+      if (trial) {
+        if (!seat?.byRunner || !seat.ownerId || seat.id !== trial.trialSeatId || seat.workspaceId !== trial.workspaceId) throw trialScope();
+        // A seat token can outlive a change in eligibility. Keep the project and the owner's
+        // authority stable through the insert, including for seats of the whole workspace.
+        const [workspace] = await tx.$queryRaw<{ ownerId: string }[]>`
+          SELECT w."ownerId" FROM "Project" p JOIN "Workspace" w ON p."workspaceId" = w.id
+          WHERE p.id = ${issue.projectId} AND w.id = ${trial.workspaceId} AND p."isArchived" IS NOT TRUE
+          FOR SHARE OF p, w`;
+        if (!workspace) throw trialScope();
+        if (workspace.ownerId !== seat.ownerId) {
+          // A transfer can create the outgoing owner's membership while we wait for the workspace lock.
+          // Read it in a separate statement so that commit is visible.
+          const [member] = await tx.$queryRaw<{ id: string }[]>`
+            SELECT id FROM "WorkspaceMember" WHERE "workspaceId" = ${trial.workspaceId}
+              AND "userId" = ${seat.ownerId} AND status FOR SHARE`;
+          if (!member) throw trialScope();
+        }
+        // The virtual installation identifies the presented AppToken. The app's system status,
+        // the token and the seat account's membership can all change while checkout waits.
+        const installation = context.installation?.id;
+        if (context.app.slug !== AGENT_APP_SLUG || !installation?.startsWith('system_')) throw trialScope();
+        const [access] = await tx.$queryRaw<{ tokenExpiresAt: Date | null }[]>`
+          SELECT a."tokenExpiresAt" FROM "App" app
+          JOIN "AppToken" a ON a."appId" = app.id
+          JOIN "WorkspaceMember" m ON m."workspaceId" = a."workspaceId" AND m."userId" = a."userId"
+          WHERE app.id = ${context.app.id} AND app.slug = ${context.app.slug} AND app."isSystemApp" AND app.status = 'PUBLISHED'
+            AND a.id = ${installation.slice('system_'.length)} AND a."installationId" IS NULL
+            AND a."workspaceId" = ${trial.workspaceId} AND a."runnerId" = ${trial.id} AND a."userId" = ${me}
+            AND NOT a."isRevoked" AND m.status FOR SHARE OF app, a, m`;
+        if (!access?.tokenExpiresAt || access.tokenExpiresAt <= new Date()) throw trialScope();
+        trialExpiresAt = access.tokenExpiresAt;
+      }
       // Runs are for seats and people; an agent without a seat would hold a run without a lease.
       if (!seat && context.app.slug === AGENT_APP_SLUG) throw new HandoffError('seat_required', 'An agent token takes an issue only as a seat', 403);
       const open = await tx.agentRun.findFirst({ where: { issueId: issue.id, endedAt: null }, select: { ...RUN, userId: true } });
@@ -481,6 +541,10 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
       const reason = items[0]?.reason;
       if (!reason && capped(issue.id)) throw new HandoffError('automatic_run_limit', 'Three automatic runs already started in the last 24 hours', 409);
       const now = new Date();
+      if (trial) {
+        if (!trialExpiresAt || trialExpiresAt <= now) throw trialScope();
+        await tx.agentRunner.update({ where: { id: trial.id }, data: { trialUsedAt: now } });
+      }
       const run = await tx.agentRun.create({ data: { workspaceId: context.workspace.id, issueId: issue.id, seatId: seat?.id, userId: me, reason,
         runner: input.runner, runnerId: context.token?.runnerId ?? null, account: input.account, generation: input.generation,
         leaseUntil: seat ? new Date(now.getTime() + LEASE_MS) : null }, select: RUN });
@@ -523,7 +587,7 @@ export async function checkout(context: Caller & Pick<AppAuthContext, 'app' | 't
     }
     return started;
   } catch (error) {
-    // Different issues lock different rows, so two checkouts can pass the seat check together.
+    // The trial lock serializes one runner's checkouts. Different runners can still race for the same seat on different issues.
     const { code, meta } = error as Prisma.PrismaClientKnownRequestError;
     if (code === 'P2002') {
       if (Array.isArray(meta?.target) && meta.target.includes('seatId')) throw seatRunning();
@@ -557,7 +621,7 @@ export async function actOnRun(context: Caller, runId: string, input: z.infer<ty
   const me = context.user.id;
   const own = { id: runId, workspaceId: context.workspace.id, userId: me };
   await markLost(context.workspace.id);
-  const run = await prisma.agentRun.findFirst({ where: own, select: { issueId: true, seatId: true, runner: true, leaseUntil: true, seat: { select: { role: true } } } });
+  const run = await prisma.agentRun.findFirst({ where: own, select: { issueId: true, seatId: true, runner: true, runnerId: true, leaseUntil: true, seat: { select: { role: true } } } });
   if (!run) throw new HandoffError('not_found', 'Run not found', 404);
   const live = { ...own, generation: input.generation, endedAt: null };
   if (input.event === 'ask') return askOnRun(context, { ...live, issueId: run.issueId, seatId: run.seatId }, input.ask);
@@ -730,7 +794,7 @@ const ISSUE = { id: true, issueKey: true, projectId: true, assigneeId: true, sta
  * written to the request's timeline and to that of the issue it was filed for.
  * Returns whether the project had no status to move the issue to.
  */
-async function finish(context: Caller, run: { id: string; issueId: string; seatId: string | null; runner: string; seat: { role: string } | null }, input: Finish) {
+async function finish(context: Caller, run: { id: string; issueId: string; seatId: string | null; runner: string; runnerId: string | null; seat: { role: string } | null }, input: Finish) {
   const me = context.user.id, workspaceId = context.workspace.id;
   const absent = NOTE_HEADINGS.filter(heading => !new RegExp(`^## ${heading}[ \\t]*$`, 'm').test(input.note));
   if (absent.length) throw incomplete('exit_note_required', `The exit note needs each of these as a heading on its own line: ${absent.map(heading => `## ${heading}`).join(', ')}`, absent);
@@ -748,6 +812,14 @@ async function finish(context: Caller, run: { id: string; issueId: string; seatI
   if (input.alsoFinish && input.outcome !== 'done') throw incomplete('exit_state_required', 'Other issues are finished with a run only when it is done', ['alsoFinish']);
 
   const also = input.alsoFinish ?? [];
+  // Each extra issue creates another run. Keep both runner identities even if the
+  // original issue moves through Trash between the two reads.
+  if (also.length) {
+    const ids = [run.runnerId, context.token?.runnerId].filter((id): id is string => !!id);
+    if (ids.length && await prisma.agentRunner.findFirst({
+      where: { id: { in: ids }, trialSeatId: { not: null } }, select: { id: true },
+    })) throw trialScope();
+  }
   const extras = also.length ? await prisma.issue.findMany({ where: { workspaceId, OR: [{ id: { in: also } }, { issueKey: { in: also } }] }, select: { id: true } }) : [];
   if (extras.length !== also.length) throw new HandoffError('not_found', 'alsoFinish names an issue that is not in this workspace, or one issue twice', 404);
   const issueIds = [run.issueId, ...extras.map(extra => extra.id)];
@@ -887,6 +959,75 @@ type Ref = { id: string; issueKey: string | null; title: string; projectId: stri
 const toRef = (issue: Ref) => ({ id: issue.id, issueKey: issue.issueKey, title: issue.title, projectId: issue.projectId, status: issue.projectStatus?.name ?? null,
   category: categoryOf(issue.projectStatus), ...(issue.agentRequestRole && { requestRole: issue.agentRequestRole }) });
 
+/** How long run context waits for related Notes, and how many it lists (CLB-1567, docs/agent-search.md § Ranking and handoffs). */
+export const RELATED_NOTES_MS = 250;
+const RELATED_NOTES = 5;
+/** The words of an issue a related Note is searched by: any of them, the title's first. Common words say nothing of the work. */
+const RELATED_TERMS = 12;
+const RELATED_TERM_LENGTH = 64; // Allow a full SHA-256 digest, skip longer blobs.
+const RELATED_QUERY_LENGTH = 500; // searchQuerySchema
+const COMMON_WORDS = new Set(['about', 'after', 'also', 'before', 'from', 'have', 'into', 'only', 'that', 'than', 'their', 'them', 'then', 'there',
+  'these', 'they', 'this', 'what', 'when', 'where', 'which', 'with', 'will', 'would', 'should', 'could', 'each', 'given']);
+export type RelatedSearch = { mode: 'keyword'; fallback: boolean; reason: string | null };
+
+/** Enough of a description for its first words; the rest is never read, so a long one costs nothing. */
+const RELATED_TEXT = 4000;
+
+function relatedQuery(title: string, description: string | null) {
+  // Tags are dropped so markup is never a search word; the text itself is only searched, never shown. A tag holds no
+  // `<`, so unclosed markup is read once.
+  const words = `${title} ${(description ?? '').slice(0, RELATED_TEXT).replace(/<[^<>]*>/g, ' ')}`.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? [];
+  const terms = new Set<string>();
+  const separator = ' or ';
+  let remaining = RELATED_QUERY_LENGTH;
+  for (const word of words) {
+    if (word.length > RELATED_TERM_LENGTH || COMMON_WORDS.has(word) || terms.has(word)) continue;
+    const cost = word.length + (terms.size ? separator.length : 0);
+    if (cost > remaining) continue;
+    terms.add(word);
+    remaining -= cost;
+    if (terms.size === RELATED_TERMS) break;
+  }
+  return [...terms].join(separator);
+}
+
+/**
+ * Up to five Notes related to an issue the caller has just been allowed to read: titles and links, no snippet. Read
+ * through the one search service as the caller, so its token's scopes, its seat's project and its current Note access
+ * apply. The issue's project comes first in one ranking of readable Notes. A lookup that fails or takes more
+ * than 250 ms leaves the list empty and says why: the rest of the handoff never waits for it.
+ */
+async function relatedNotesFor(context: Caller, issue: { projectId: string; title: string; description: string | null }):
+  Promise<{ relatedNotes: { title: string; url: string }[]; relatedSearch: RelatedSearch }> {
+  const none = (reason: string | null) => ({ relatedNotes: [], relatedSearch: { mode: 'keyword' as const, fallback: reason !== null, reason } });
+  const deadline = Date.now() + RELATED_NOTES_MS;
+  const text = relatedQuery(issue.title, issue.description);
+  if (!text) return none(null);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const lookup = (async () => {
+      // Loaded here, so the search stack is read only by run context.
+      const { relatedNoteCandidates } = await import('@/lib/agent-search-related');
+      const caller: SearchCaller = context.token ? { kind: 'token', userId: context.user.id, workspaceId: context.workspace.id, scopes: [...context.token.scopes] }
+        : { kind: 'session', userId: context.user.id, workspaceId: context.workspace.id };
+      return relatedNoteCandidates(caller, text, {
+        workspaceSlug: context.workspace.slug, preferredProjectId: issue.projectId, limit: RELATED_NOTES, deadline,
+      });
+    })();
+    lookup.catch(() => undefined);
+    const found = await Promise.race([lookup, new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), Math.max(0, deadline - Date.now())); })]);
+    if (found === 'timeout') return none('timeout');
+    const relatedNotes = found.map(({ title, url }) => ({ title, url }));
+    return { relatedNotes, relatedSearch: { mode: 'keyword', fallback: false, reason: null } };
+  } catch (error) {
+    // Search's own refusals (a missing scope, a retired seat, access that changed) name themselves; anything else is unavailable.
+    const code = (error as { code?: unknown; status?: unknown })?.code;
+    return none(typeof code === 'string' && typeof (error as { status?: unknown }).status === 'number' ? code : 'unavailable');
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 /**
  * What a fresh session needs to work an issue, in one read: the issue, the repository of its project (null when none is
  * worked out or the assignee's role needs none), the exit note of the last run that finished and
@@ -917,6 +1058,8 @@ export async function runContext(context: Caller, issueIdOrKey: string) {
       agentRuns: { orderBy: { startedAt: 'desc' }, take: 1, select: { outcome: true, endedAt: true } } } },
   } });
   if (!issue) throw new HandoffError('not_found', 'Issue not found', 404);
+  // Only now that the issue is readable are its words searched; the lookup runs while the rest is read.
+  const related = relatedNotesFor(context, issue);
   // The project's lead, or the workspace's Lead (CLB-952) while the project has no active lead seat of its own.
   const assigned = issue.assigneeId ? await prisma.agentSeat.findFirst({ where: { userId: issue.assigneeId, workspaceId: context.workspace.id, role: 'lead', retiredAt: null,
     OR: [{ projectId: issue.projectId }, { projectId: null }] }, select: { userId: true, projectId: true } }) : null;
@@ -1013,6 +1156,8 @@ export async function runContext(context: Caller, issueIdOrKey: string) {
     ...(lead && { lead: { cap: LEAD_CAP, seats: await Promise.all(seats.map(async seat => ({ userId: seat.userId, name: seat.name, role: seat.role,
       openFromLead: await prisma.issue.count({ where: fromLeads(seat, issue.projectId, lead.userId) }),
       ...(asLead && { owner: seat.owner, room: seat.room, openRuns: seat.openRuns }) }))) } }),
+    // Notes related to the issue, as titles and links, and how they were found (CLB-1567).
+    ...await related,
     // Where the rest is: the project's context, what was said before the last note, and the timeline, which holds a late exit note.
     commands: [`collab context get --project-id ${issue.projectId}`, `collab comments list ${key}`, `collab issues activity ${key}`,
       `collab seat request --from-issue ${key} --role review|release|security|developer --title TITLE --body-file FILE`,

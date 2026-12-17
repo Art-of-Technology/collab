@@ -3,40 +3,29 @@
 import { getServerSession } from '@/lib/request-session';
 import { authOptions } from '@/lib/auth-options';
 import { prisma } from '@/lib/prisma';
-import { getWorkspaceId } from '@/lib/workspace-helpers';
+import { postWorkspaceAccessWhere } from '@/lib/post-access';
+import { userSelectFields } from '@/lib/user-utils';
+import { searchWork } from '@/lib/agent-search';
+import { searchQuerySchema } from '@/lib/agent-search-query';
 
 /**
  * Search for content based on query
  */
-export async function searchContent(query: string, tab: string = 'all') {
+export async function searchContent(query: string, tab: string, route: string, offset = 0) {
   const session = await getServerSession(authOptions);
-  
-  if (!session?.user?.email) {
-    throw new Error('Unauthorized');
-  }
-  
-  // Get the user
-  const user = await prisma.user.findUnique({
-    where: {
-      email: session.user.email
-    },
-    select: {
-      id: true
-    }
+  const userId = session?.user?.id;
+  if (!userId || typeof route !== 'string' || !route.trim()) return null;
+
+  const request = searchQuerySchema.parse({ query, limit: 5, offset });
+  query = request.query;
+  const workspace = await prisma.workspace.findFirst({
+    where: postWorkspaceAccessWhere(userId, route),
+    select: { id: true, slug: true },
   });
-  
-  if (!user) {
-    throw new Error('User not found');
-  }
-  
-  if (!query.trim()) {
-    throw new Error('Empty search query');
-  }
-  
+  if (!workspace) return null;
+  const workspaceId = workspace.id;
+
   try {
-    // Get a valid workspace ID
-    const workspaceId = await getWorkspaceId({id: user.id});
-    
     // Results containers
     let posts: any[] = [];
     let users: any[] = [];
@@ -56,11 +45,11 @@ export async function searchContent(query: string, tab: string = 'all') {
           createdAt: "desc",
         },
         include: {
-          author: true,
+          author: { select: userSelectFields },
           tags: true,
           comments: {
             include: {
-              author: true,
+              author: { select: userSelectFields },
             },
             orderBy: {
               createdAt: "asc",
@@ -116,7 +105,7 @@ export async function searchContent(query: string, tab: string = 'all') {
             {
               OR: [
                 { ownedWorkspaces: { some: { id: workspaceId } } },
-                { workspaceMemberships: { some: { workspaceId: workspaceId } } }
+                { workspaceMemberships: { some: { workspaceId, status: true } } }
               ]
             }
           ]
@@ -165,18 +154,23 @@ export async function searchContent(query: string, tab: string = 'all') {
       });
     }
     
-    return { 
+    const work = tab === 'all'
+      ? await searchWork({ kind: 'session', userId, workspaceId }, request, workspace.slug)
+      : null;
+
+    return {
+      work,
       query, 
       tab, 
       posts, 
       users, 
       tags, 
-      totalResults: posts.length + users.length + tags.length,
-      currentUserId: user.id,
+      totalResults: posts.length + users.length + tags.length + (work?.results.length ?? 0),
+      currentUserId: userId,
       workspaceId
     };
   } catch (error) {
     console.error('Search error:', error);
     throw error;
   }
-} 
+}

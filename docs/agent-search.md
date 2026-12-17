@@ -13,7 +13,7 @@ before retrieval and again before returning content.
 
 | `mode` | Behavior |
 | --- | --- |
-| `hybrid` (default) | Fuse keyword and verified semantic rankings using reciprocal rank fusion; exact IDs and issue keys come first. |
+| `hybrid` (default) | Fuse keyword, fuzzy title (typo) and verified semantic rankings using reciprocal rank fusion; complete identifiers come first. |
 | `exact` | Case-insensitive ID/key lookup and literal phrase matching in titles and content. |
 | `keyword` | PostgreSQL full-text search with the `simple` dictionary. Supports quoted phrases, `OR` and excluded terms. Titles have more weight than body text. |
 | `semantic` | Rank verified vectors by cosine similarity; prioritize exact IDs/keys. Returns `503 semantic_unavailable` if query embeddings or verified index entries are unavailable. |
@@ -22,6 +22,29 @@ before retrieval and again before returning content.
 Hybrid returns `mode: "keyword"` and an explicit `metadata.fallback` reason when
 semantic retrieval is unavailable. It never labels lexical or zero-vector results
 as semantic. Exact, keyword and fuzzy modes make no embedding or Qdrant requests.
+
+Complete identifiers rank first in every mode: a record ID, an issue key, and a
+commit hash (7 to 64 hexadecimal characters with a digit and a letter) or a path
+typed whole. A hash or path is complete in a title or body when no letter, digit,
+`_`, `.`, `/` or `-` adjoins it; a sentence's full stop may follow. Their
+`matchType` is `exact`.
+
+Hybrid's lexical half fuses the keyword ranking with a fuzzy (typo) ranking of
+issue and Note titles in PostgreSQL over every match, adding
+`1 / (60 + one-based rank)` per ranking, so any offset pages one order. Ties keep
+type, source kind and ID. Verified semantic results add their own rank term. The
+typo ranking reads titles only: fuzzy ranking of whole sources reads every body
+and took 15 to 27 seconds for some queries over the workspace fixture, while
+titles are short and indexed, so every page completes and ranks the same way.
+Fuzzy mode still reads whole sources, without a time limit.
+
+| `metadata.fallback.reason` | Meaning |
+| --- | --- |
+| `not_configured` | `QDRANT_URL` or `EMBEDDING_API_URL` is not set. |
+| `vector_scope_too_large` | The authorized scope exceeds the 1,024 records one search can verify. Never sampled. |
+| `provider_timeout` | The provider did not answer within the 600 ms provider budget. |
+| `provider_unavailable` | The provider failed. |
+| others | Index state: `empty_scope`, `scope_changed`, `index_configuration_mismatch`, `invalid_embedding_configuration`, `no_verified_embeddings`, `coverage_check_time_limit`, `invalid_query_embedding`. |
 
 ## Filters and limits
 
@@ -45,15 +68,28 @@ is capped using UTF-8 bytes as a conservative token upper bound for byte-based
 model tokenizers. `metadata.budget` reports this estimator and truncation. An
 insufficient budget returns `422 budget_too_small` instead of silently losing the
 first result. Titles and excerpts are capped at 300 and 1200 characters; fetch the
-source record for full content. Scopes over 50,000 candidate records across the
-requested types return `422 scope_too_large`; narrow by project, type or date.
-Dates apply before this limit. For activity, the limit counts matching events,
-not the authorized parent issues checked to find them.
+source record for full content. Lexical search accepts scopes above 50,000
+records. Follow the returned offset even when it exceeds 50,000.
 
 Results contain source `id`, `type`, `projectId`, workspace-relative `url`,
-`updatedAt`, `title`, `excerpt`, `matchType` and `score`. Issues also include their
-key, status and assignee; activity includes the parent issue ID. Scores are
-mode-specific, not calibrated confidence probabilities.
+`updatedAt`, `title`, `excerpt`, `matchType`, `methods` and `score`. Issues also include their
+key, status and assignee; activity includes the parent issue ID. `methods` lists
+each contributing ranking once, in the order `exact`, `keyword`, `fuzzy`,
+`semantic`. `matchType` is `exact` for a complete identifier, `hybrid` when
+semantic and another ranking contributed, and otherwise the single family that did.
+Scores are mode-specific, not calibrated confidence probabilities.
+
+`searchWork(caller, query, workspaceSlug)` in `src/lib/agent-search.ts` is the one
+service for a verified session or a token caller; the route's
+`searchProjectContent` is its token form. `relatedNoteCandidates` in
+`src/lib/agent-search-related.ts` returns keyword Note candidates
+`{id, projectId, title, url, score}` through the same service and access checks,
+for run context (CLB-1567). It sends the workspace and seat reads and the ranking to
+the database as one batch in one transaction, so a busy app is asked once rather than
+between statements; the ranking statement applies the same access predicates at its
+own snapshot, a last statement checks the ranked Notes again on a fresh snapshot, and
+each statement gets what is left of the deadline; a lookup admitted after it never ranks.
+At most four lookups wait for the database at once; another is refused as `busy` (CLB-1716).
 
 Encrypted Notes, credential/environment/API-key Note types and personal/shared
 scope Notes are excluded from this collection endpoint. Project-only Notes use
@@ -78,10 +114,11 @@ can count as verified.
 `metadata.vectorCoverage` reports ready/partial/unavailable, the canonical scope
 size (`total`), records checked and observed missing/stale/invalid/model-unverified
 counts. Uninspected index counts are `null`, not zero. A partial audit searches only
-the verified subset and explicitly reports incomplete coverage. Provider calls
-have two-second timeouts; coverage scanning has a six-second budget between
-batches. The query embedding call can add up to two seconds. Changed source
-records lose their stale semantic match before output.
+the verified subset and explicitly reports incomplete coverage. All provider waits
+of one search share a 600 ms budget: coverage scanning stops when 200 ms remain,
+leaving them for the query embedding, and a call still pending at the deadline is
+abandoned as `provider_timeout`. Hybrid ranks lexically while the provider answers.
+Changed source records lose their stale semantic match before output.
 
 The accepted application's read-only qualification on 8 October 2026 found no
 configured Qdrant or embedding endpoint. Production semantic quality, coverage and
@@ -213,8 +250,8 @@ window. Live model qualification and switching stay with CLB-388 and CLB-1298.
 Run from the repository root with the dependencies and PostgreSQL binaries above.
 
 ```sh
-node --test tests/search/workspace-benchmark.test.cjs
-WORKSPACE_BENCHMARK=1 node --test --test-name-pattern='record local workspace' tests/search/workspace-benchmark.test.cjs
+node --test tests/search/workspace-benchmark.test.cjs tests/search/workspace-acceptance.test.cjs
+WORKSPACE_BENCHMARK=1 node --test --test-name-pattern='Given the CLB-1561 workload' tests/search/workspace-acceptance.test.cjs
 ```
 
 The first command proves repeatability and accounting. The second deliberately
@@ -224,7 +261,7 @@ cluster created by `seed()` in `tests/search/workspace-fixture.cjs`. Always call
 
 - `recordCounts` covers 6,000 issues, 600 project Notes, 50,400 ordinary events,
   1,000 comments with 1,000 replies and 1,000 completed runs across three
-  projects. Today's endpoint sees 57,000 of those 60,000 readable records.
+  projects. The baseline endpoint saw 57,000 of those 60,000 readable records.
   Activity new values alone contain about 206 MB before compression, mostly
   repeated synthetic prose. There are also 15 hidden controls matching
   hiddenprobe. See `accessMatrix` for the denial cases.
@@ -239,7 +276,7 @@ cluster created by `seed()` in `tests/search/workspace-fixture.cjs`. Always call
   for exact, keyword, hybrid and semantic, and “comapny pool” for fuzzy.
   Request type all, limit 5, offset 0, default budget, no project restriction.
   The small control adds only after=2026-01-01T00:00:00Z (616 eligible
-  records today). Provider configuration is empty. The extra timeout case
+  records for vector coverage). Provider configuration is empty. The extra timeout case
   uses a local collection mock that rejects after 50 ms on control hybrid.
 - For each scope and mode, measure 100 first pages per phase at each
   `concurrency` (1 then 4). Start a wave together, await all before the next.
@@ -308,3 +345,143 @@ calls each, with zero errors, 422s or request timeouts.
 Web and run figures measure existing server work before adding ranked results
 and related links. Repeat them with those features enabled to report added
 cost. Browser, network and real provider timings require separate evidence.
+
+## First release
+
+**Signoff pending.** CLB-1569 covers the local release checks. Only Collab
+Release can supply deployment and first-use evidence after separate approval.
+Keep CLB-1298 open for live semantic qualification. No provider switch,
+production load test or production data change is part of these checks.
+
+### Reproduction and results
+
+On 17 December 2026 the CLB-1561 protocol ran against application revision
+`fb1519a9` on the same CPU model, quota, memory limit and software versions
+as the baseline. Other local checks overlapped the timing run.
+The acceptance suite applies the existing
+`20261214000100_workspace_search` index migration to the disposable seed.
+The 60,000 readable records now include comments, replies and completed run
+notes in lexical ranking. The vector coverage count remains 57,000 because
+those 3,000 additions are lexical only.
+
+Run the two commands under [Frozen local protocol](#frozen-local-protocol).
+The second enables the full timing gate. Without the environment variable,
+the acceptance suite checks the requests and four surfaces once without
+making a percentile claim. Use the emitted JSON for unrounded timings.
+
+Each cell below gives p50 / p95 in milliseconds for 100 requests. Semantic
+cells measure time to the expected 503 response only. No success percentile
+exists for them.
+
+| Scope | Mode | Cold 1 | Warm 1 | Cold 4 | Warm 4 | Errors per cell |
+| --- | --- | --- | --- | --- | --- | --- |
+| control | exact | 194.8 / 233.8 | 42.5 / 58.6 | 201.0 / 217.8 | 50.9 / 72.5 | 0 |
+| control | keyword | 196.8 / 223.7 | 56.0 / 69.7 | 194.0 / 212.5 | 60.3 / 79.3 | 0 |
+| control | fuzzy | 240.1 / 271.4 | 99.6 / 116.8 | 243.9 / 272.3 | 105.4 / 155.2 | 0 |
+| control | hybrid | 259.2 / 295.3 | 84.3 / 111.6 | 268.0 / 307.9 | 93.0 / 130.2 | 0 |
+| control | semantic | 125.3 / 152.4 | 6.2 / 8.1 | 124.2 / 140.3 | 7.8 / 14.0 | 100 |
+| workspace | exact | 194.0 / 223.1 | 36.0 / 55.3 | 198.0 / 235.3 | 43.8 / 61.3 | 0 |
+| workspace | keyword | 197.0 / 233.5 | 53.8 / 70.0 | 206.0 / 267.3 | 58.2 / 79.5 | 0 |
+| workspace | fuzzy | 265.6 / 306.4 | 96.9 / 133.8 | 274.6 / 320.4 | 101.4 / 147.1 | 0 |
+| workspace | hybrid | 416.0 / 458.5 | 272.3 / 355.3 | 436.9 / 536.5 | 320.7 / 458.2 | 0 |
+| workspace | semantic | 127.3 / 169.1 | 6.2 / 8.3 | 129.2 / 151.7 | 6.8 / 13.1 | 100 |
+
+All 3,200 supported requests passed, including 1,600 whole-workspace
+requests that previously hit the scope limit. The slowest workspace p95
+was 536.5 ms (hybrid, cold, concurrency 4), below 1,000 ms.
+There were zero 422s or request timeouts. All 800 semantic requests
+returned `503 semantic_unavailable` as expected. The baseline rejected all
+2,000 workspace calls with 422, so there is no successful workspace latency
+to subtract. Control keyword warm p95 at concurrency one went from 162.9
+to 69.7 ms.
+
+Separate warm serial measurements had no failed warm-ups, errors, 422s or
+request timeouts. Deltas compare 100 calls per operation with the baseline.
+The run measurement includes the overlapping note lookup.
+
+| Operation | p50 / p95 (ms) | Change in p50 / p95 (ms) |
+| --- | --- | --- |
+| Web All with work | 287.8 / 373.9 | +278.9 / +360.7 |
+| Run context with five links | 30.5 / 49.6 | +2.8 / +14.5 |
+| Control provider timeout | 133.7 / 183.2 | -38.2 / -8.9 |
+
+### Access and ranking
+
+- With the same reader, all nine default-mode queries agreed on the first
+  five IDs (or fewer), URLs, methods and `not_configured` fallback across
+  Web All's server action, the search route and CLI JSON. The test runs the
+  CLI against a loopback route with a fixed authenticated identity. The
+  separate web suite renders All and reopens it with the same query cache.
+- Both keys, the hash, path and late event led their respective queries.
+  An issue key can also return its activities below the issue. Both spellings
+  returned i10–i14 in order. The absent term and hidden controls had no hits.
+- Restricting the six Orbit notes left just i7 on all three search surfaces,
+  no next page, one web result and 56,994 vector-eligible rows. Run context
+  went from five links to none. A p1 seat saw i10 and i13 for the phrase
+  “company pool” and only n1 and n4 in the handoff. Missing scopes and
+  revoked membership returned 403 from the search service.
+- With a failing collection provider, hybrid reported `provider_unavailable`
+  on a note query. Run context made no additional provider call. The keyword
+  lookup returned five distinct authorized links within 250 ms with n1 and
+  n4 first. A failed lookup returned no links and reported `unavailable`.
+  The rest of the handoff matched, including the prior exit note.
+
+### Plans and browser
+
+Separate whole-workspace probes used the same seed and indexes. In a local
+transaction with JIT off, run `EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)` on
+the bound `lexicalQuery` or `hybridLexicalQuery` for each workload request
+after resolving the reader's scope. These are single ranking statements,
+excluding access resolution, hydration and vector counts.
+
+| Mode | Plan / execute (ms) | Observed plan |
+| --- | --- | --- |
+| Exact | 25.0 / 14.6 | Activity title and body trigram indexes |
+| Keyword | 16.4 / 18.4 | Full-text bitmap probes across all five source tables |
+| Fuzzy | 24.9 / 79.4 | Issue and activity title and body trigram indexes |
+| Hybrid | 33.2 / 119.3 | Full-text and title rankings combined with in-memory sorts |
+
+All four plans used overflow indexes. In a separate headless Chromium
+158.0.8127.0 probe, 100 fresh mounts after one warm-up of the production
+React `SearchResults` component took 1.3 / 2.4 ms p50 / p95. The probe
+supplied the local Web All response, stubbed navigation and links, flushed
+React synchronously, forced layout and checked the CLB-500 link and fallback
+text on each mount. This excludes stylesheet loading, network, hydration and
+paint. There is no comparable browser baseline. Measure navigation to usable
+links separately at first use.
+
+### Rollout and first use
+
+1. After approval, Collab Release checks that the approved search migration
+   window is complete and the indexes are present before deploying readers.
+   Confirm the merged service, API, web and run-context revisions with
+   `collab live --commit <merge-sha>` for each release request. This evidence
+   change adds no migration. Keep provider configuration unchanged.
+2. Check the installed CLI against the deployed API. The local CLI was
+   0.17.6. Check `collab schema` for search and run context. Existing JSON
+   clients should tolerate extra fields and handle absent diagnostics on older
+   servers. Upgrade clients that discard methods, pagination or related links
+   before counting them as verified. No CLI publication is needed here.
+3. Use one authorized reader with equal web and token access, existing
+   non-sensitive examples and no project filter. Compare Web All, API
+   `GET /api/apps/auth/search` and `collab search --query "<phrase>" --limit 5`
+   in the same workspace. Record first-page latency, ordered top five links,
+   methods and any fallback reason. Check an issue key, full commit hash
+   and path lead, then compare a known phrase with a one-transposition typo.
+   Confirm a labelled fallback where already available. Do not interrupt
+   a provider to manufacture one.
+4. Reopen the query after switching workspace and session with approved test
+   accounts. Check the loading state and final links, counts and pagination
+   for isolation. Use existing access differences only.
+5. At one real assigned seat start, inspect `collab run context <issue-key>`.
+   Check the previous handoff, keyword status, current-project preference and
+   at most five distinct suggestions. Follow one permitted link and record
+   whether the note helped the seat. A successful keyword lookup has no
+   fallback even when hybrid search falls back. Record a missing link or
+   timeout as incomplete first-use evidence.
+6. Attach the approval, merge commits, UTC time, client version, per-surface
+   results, timings and redacted first-use outcome to the release request.
+   Keep signoff pending for any missing check. On an access or availability
+   regression, stop rollout, revert the affected app version to the last
+   verified build and repeat the safe checks. Leave the indexes in place.
+   Any later removal requires a separate approved window.
