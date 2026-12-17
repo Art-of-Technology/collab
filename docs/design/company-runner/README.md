@@ -101,7 +101,7 @@ Decision 25 covers pull requests and review only. Pairing a real runner and appl
 
 **Release dependency.** CLB-1553 must ship with or after CLB-1555. Criterion 5 of CLB-1555 requires removing bound trials in the seat retirement transaction.
 
-When a poll carries no state, room figures or ended runs, it updates the runner heartbeat (`AgentRunner.lastSeenAt`) on the usual cadence. It leaves saved figures and no-room spells unchanged. For this trial, Collab records no separate per-seat history for these polls. CLB-1555 owns the rules for timing a loss of capacity from the last eligible contact, including a heartbeat without a figure.
+When a poll carries no state, room figures or ended runs, it updates the runner heartbeat (`AgentRunner.lastSeenAt`) on the usual cadence. It leaves saved figures and no-room spells unchanged. A trial poll with only rejected figures or ended runs also leaves capacity and waits unchanged. For this trial, Collab records no separate per-seat history for these polls. CLB-1555 owns the rules for timing a loss of capacity from the last eligible contact, including a heartbeat without a figure.
 
 1. Only managers (Q2) receive `trialSeats` in the workspace runners response. Each eligible seat has an ID, name, built-in role and project. Show the workspace’s role name (`customRole`) when present. A seat with no custom role returns `null` for that field. A workspace-wide seat has a null project. CLB-1554 covers the seat picker.
 2. Send `{ code, kind: "company", trial: { seatId } }` using an ID from `trialSeats`. Omit `trial` for an ordinary company runner. The ID must be 1–128 UTF-16 code units long and contain no whitespace, NUL or unpaired surrogates. An invalid ID, a malformed trial or a trial on a personal runner returns `400`. A well-formed ID that matches no eligible seat in this workspace returns `422 trial_seat_unavailable`. Neither error consumes the pairing code.
@@ -119,7 +119,7 @@ When a poll carries no state, room figures or ended runs, it updates the runner 
 
    Personal and ordinary company runners keep the issuer's clock and 30-day schedule. Collab defers issuance if the creation time is at or before that of the newest unrevoked token. After processing the report, Collab rechecks held tokens. If a held token expired or was retired, the seat returns null for `tokenId` and `expiresAt`. Collab preserves any existing `problem` or sets it to `handoff_unavailable`. The next poll can retry.
 
-   On personal and ordinary company runners, if retirement cannot start or rolls back, Collab rechecks the runner, seat account and replacement token. A valid, unexpired replacement can still be used. The next request with it retries retirement.
+   On personal and ordinary company runners, if retirement cannot start or rolls back, Collab rechecks the runner, seat account and replacement token. A valid, unexpired replacement can still be used. In that case alone, Collab may record its first use separately in the existing timestamp. It checks that the replacement is still unused and belongs to the same active runner and seat. Concurrent requests keep the first recorded time. The next request retries retirement. Trials still require the transaction.
 
    When no usable token matches `have`, a trial normally keeps the oldest usable token for that runner and seat. A newer reply may still be in transit. Personal and ordinary company runners do the same for a stale token ID, but normally keep the newest usable token when no ID in `have` belongs to that seat and runner. If the runner previously reported holding the older token when it requested a longer renewal, omitting that ID on a retry leaves both tokens in place until first use or expiry.
 
@@ -135,7 +135,7 @@ When a poll carries no state, room figures or ended runs, it updates the runner 
 
    For ordinary company runners, Collab checks held tokens and seat eligibility in the same snapshot. It omits any seat that lost eligibility or changed owner, account or project. If a company refresh, including a trial, omits a seat after issuing a token for it, Collab revokes only that new token and rechecks any remaining seats without repeating the report.
 
-   If refresh fails on any runner, Collab waits for pending issuance to commit or roll back before attempting to revoke the tokens issued by that request. Cleanup preserves the original error. See `tests/agents/runners.test.cjs`.
+   If refresh fails on any runner, Collab waits for pending issuance to commit or roll back before attempting to revoke the tokens issued by that request. Withdrawal and the resulting capacity and wait changes commit together. If cleanup cannot complete, the caller receives the original error. See `tests/agents/runners.test.cjs`.
 
    A trial refresh also returns no seats if the seat's own project is archived, its owner is inactive or the seat was deleted. A retirement recorded after admission hides the trial from the workspace list and makes refresh return `401 runner_refused`. A replacement needs fresh admission even if it reuses the name and ID. See `tests/agents/runner-trial.test.cjs`.
 4. The workspace list shows `trial.usedAt` to everyone who can see the runner and `trial.seatId` only to managers. The seat count is one for an unused trial with an eligible seat and zero otherwise.

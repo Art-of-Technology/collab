@@ -809,6 +809,14 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     assert.deepEqual(await active(), [{ id: tokenId }]);
   });
 
+  const transaction = prisma.$transaction;
+  const interruptReports = (error, remaining = 1) => {
+    prisma.$transaction = async () => {
+      if (--remaining === 0) prisma.$transaction = transaction;
+      throw error;
+    };
+  };
+
   for (const rooms of [false, true]) await t.test(
     `a failed ${rooms ? 'room' : 'state'} report after renewal preserves the error and only the held token`, async t => {
     const { runnerId, tokenId, credential, start } = await trialAtCheckout(t);
@@ -820,23 +828,42 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     await assert.rejects(afterRead(prisma, '$transaction', async () => {
       assert.equal((await active()).length, 2);
       await prisma.agentRun.update({ where: { id: run.id }, data: { state: 'finished', endedAt: new Date() } });
-      prisma.$transaction = async () => { throw failure; };
+      interruptReports(failure);
     }, () => runners.fetchSeats(credential, [tokenId], report)), error => error === failure);
     assert.deepEqual(await active(), [{ id: tokenId }]);
+  });
+
+  await t.test('a report failure with no cleanup transaction leaves both trial connections intact', async t => {
+    const { credential, runnerId, tokenId } = await trialAtCheckout(t);
+    await prisma.appToken.update({ where: { id: tokenId }, data: { tokenExpiresAt: new Date(Date.now() + 86_400_000) } });
+    const interrupted = new Error('report failed');
+    let attempts = 0;
+    await assert.rejects(afterRead(prisma, '$transaction', () => {
+      prisma.$transaction = async () => {
+        if (++attempts === 1) throw interrupted;
+        throw new Error('cleanup unavailable');
+      };
+    }, () => runners.fetchSeats(credential, [tokenId], { state: 'working' })), error => error === interrupted);
+    assert.ok(attempts > 1);
+    assert.equal(await prisma.appToken.count({ where: { runnerId, isRevoked: false } }), 2);
+    assert.equal(await prisma.agentSeatRoom.count({ where: { runnerId } }), 0);
   });
 
   await t.test('a failed room lookup during withdrawal preserves the report failure and the held token', async t => {
     const { credential, runnerId, tokenId, token } = await trialAtCheckout(t);
     await prisma.appToken.update({ where: { id: tokenId }, data: { tokenExpiresAt: new Date(Date.now() + 86_400_000) } });
     const interrupted = new Error('room report interrupted');
-    let reports = 0;
+    let reports = 0, failures = 0;
     const client = prisma.$extends({ query: { agentSeatRoom: { upsert() { reports++; throw interrupted; } } } });
     const service = loadRunners(Date, undefined, client);
     await assert.rejects(afterRead(seats, 'runnerRooms', () => {
-      if (reports) throw new Error('room lookup failed');
+      if (reports && !failures) {
+        failures++;
+        throw new Error('room lookup failed');
+      }
     }, () => service.fetchSeats(credential, [tokenId], { rooms: [{ seat: ada.id, room: 80, program: 'pool' }] })),
       error => error === interrupted);
-    assert.equal(reports, 1);
+    assert.deepEqual([reports, failures], [1, 1]);
     assert.deepEqual(await prisma.appToken.findMany({ where: { runnerId }, orderBy: { createdAt: 'asc' },
       select: { isRevoked: true } }), [{ isRevoked: false }, { isRevoked: true }]);
     assert.equal(await prisma.agentSeatRoom.count({ where: { runnerId } }), 0);
@@ -1623,7 +1650,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
             now++;
             const competing = loadRunners(Clock, issuer);
             await assert.rejects(afterRead(prisma, '$transaction', () => {
-              prisma.$transaction = async () => { throw interrupted; };
+              interruptReports(interrupted);
             }, () => competing.fetchSeats(credential, [tokenId], { state: 'paused' })), error => error === interrupted);
             assert.deepEqual(await prisma.appToken.findMany({ where: { runnerId, isRevoked: false }, select: { id: true } }),
               [{ id: replacement.tokenId }]);
@@ -1631,7 +1658,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
           }
           return minted;
         } finally {
-          if (outcome === 'report') prisma.$transaction = async () => { throw interrupted; };
+          if (outcome === 'report') interruptReports(interrupted);
           else if (outcome === 'finish') await prisma.agentRun.update({ where: { id: run.id }, data: { state: 'finished', endedAt: new Date(now) } });
         }
       } });
@@ -1700,7 +1727,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
       await prisma.$transaction(async tx => {
         await tx.$queryRaw`SELECT id FROM "AppToken" WHERE id = ${tokenId} FOR UPDATE`;
         pending = afterRead(prisma, '$transaction', async () => {
-          if (failure === 'report') prisma.$transaction = async () => { throw interrupted; };
+          if (failure === 'report') interruptReports(interrupted);
           else await prisma.agentRun.update({ where: { id: run.id }, data: { state: 'finished', endedAt: new Date(now) } });
         }, () => retry.fetchSeats(credential, [tokenId], { state: 'working' }));
         assert.ok(await waitsFor('AppToken'));
@@ -1733,7 +1760,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
           assert.ok(await waitsFor('User'), 'first use must overlap the uncommitted retry');
           return original;
         } });
-        if (failure === 'report') prisma.$transaction = async () => { throw interrupted; };
+        if (failure === 'report') interruptReports(interrupted);
         else await prisma.agentRun.update({ where: { id: run.id }, data: { state: 'finished', endedAt: new Date() } });
         return minted;
       } });
@@ -1776,7 +1803,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
         assert.equal(minted.expiresAt.toISOString(), replacement.expiresAt);
         if (++issued === 2) {
           beforeCleanup = await active();
-          if (failure === 'report') prisma.$transaction = async () => { throw interrupted; };
+          if (failure === 'report') interruptReports(interrupted, 2);
           else await prisma.agentRun.update({ where: { id: run.id }, data: { state: 'finished', endedAt: new Date() } });
           done.resolve();
         }
@@ -1810,7 +1837,10 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
       let readBoth = false;
       // A different connection adopts the first reply while this request is deciding what to keep.
       prisma.$transaction = async (operation, ...options) => {
-        if (readBoth && failure === 'report') throw interrupted;
+        if (readBoth && failure === 'report') {
+          prisma.$transaction = original;
+          throw interrupted;
+        }
         const result = await original.call(prisma, tx => afterRead(tx.appToken, 'findMany', async ({ where }) => {
           if (readBoth || where.runnerId !== runnerId) return;
           readBoth = true;
@@ -2006,7 +2036,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
         }
         return result;
       }, ...options);
-      return Promise.race([transaction, lost.promise]);
+      return undisclosed ? transaction : Promise.race([transaction, lost.promise]);
     };
     try {
       await assert.rejects(service.fetchSeats(box.credential, trial ? [] : have, { state: 'working' }), error => error === interrupted);
@@ -2116,7 +2146,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     prisma.$transaction = async (operation, ...options) => {
       const result = await transact.call(prisma, tx =>
         afterRead(tx.agentRunner, 'update', () => { reports++; }, () => afterRead(tx, '$queryRaw', () => {
-          if (withdrawn && change === 'read failure') throw interrupted;
+          if (withdrawn && change === 'read failure' && options[0]?.isolationLevel === 'RepeatableRead') throw interrupted;
         }, () => operation(tx))), ...options);
       if (withdrawn && change === 'expired at delivery') now = deadline;
       return result;
