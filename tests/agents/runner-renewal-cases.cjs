@@ -1152,14 +1152,16 @@ module.exports = async function runnerRenewalCases(t, {
     });
   }
 
-  for (const [outcome, failRead = 0] of [['delivered'], ['failed delivery'], ['state only'], ['omitted'], ['omitted', 1],
-    ['failed delivery', 1], ['failed delivery', 2]]) await t.test(
-    `company runner: shared room follows the surviving tokens after a committed report (${outcome}${failRead ? ' with failed room lookup ' + failRead : ''})`, async t => {
+  for (const [outcome, failRead = 0, separate = ''] of [['delivered'], ['failed delivery'], ['state only'], ['omitted'], ['omitted', 1],
+    ['failed delivery', 1], ['failed delivery', 2], ['failed delivery', 0, 'revoked'], ['failed delivery', 1, 'revoked'],
+    ['failed delivery', 0, 'mixed batch'], ['failed delivery', 0, 'newer reading'], ['state only', 0, 'revoked'],
+    ['omitted', 0, 'revoked'], ['unavailable', 0, 'revoked']]) await t.test(
+    `company runner: shared room follows the surviving tokens after a committed report (${outcome}${separate && ', ' + separate}${failRead ? ' with failed room lookup ' + failRead : ''})`, async t => {
     const { workspaceId, ownerId, projectId } = ada;
     const lookupFailure = new Error('room lookup failed');
     const omitted = outcome === 'omitted';
     const { seat } = await seats.createSeat({ workspaceId, actorId: ownerId, projectId, ownerId, role: 'developer',
-      name: 'room after ' + outcome + (failRead || ''), byRunner: true, expiresInDays: 30 });
+      name: 'room after ' + outcome + (failRead || '') + separate, byRunner: true, expiresInDays: 30 });
     const personal = await personalBox(), pool = await company('report before delivery');
     const active = status => prisma.workspaceMember.update({ where: { userId_workspaceId: { workspaceId, userId: ownerId } }, data: { status } });
     t.after(async () => {
@@ -1184,54 +1186,77 @@ module.exports = async function runnerRenewalCases(t, {
     assert.equal((await spell()).action, 'agent_seat.no_room');
     const interrupted = new Error('final company read failed');
     let reports = 0, committed = false, reads = 0;
+    let at = Date.now();
+    const withdrawal = new Date(at + 750), loss = separate ? new Date(at + 250) : withdrawal;
+    const newer = separate === 'newer reading';
+    const have = initial.seats.filter(row => separate !== 'mixed batch' || row.id !== ben.id).map(row => row.tokenId);
+    let newerSpell;
     const client = prisma.$extends({ query: {
       agentRunner: { update({ args, query }) { reports++; return query(args); } },
       async $queryRaw({ args, query }) {
         if (reports && !committed && (await cached()).room === (stateOnly ? null : 80)) {
           committed = true;
           assert.equal((await spell()).action, 'agent_seat.room_back');
+          if (separate) {
+            const { id: tokenId } = await prisma.appToken.findFirstOrThrow({ where: { runnerId: pool.id, userId: seat.userId,
+              id: { not: held.tokenId }, isRevoked: false }, select: { id: true } });
+            const manager = loadTokens(renewalClock(loss.getTime()));
+            assert.equal(await manager.revokeAgentToken({ workspaceId, actorId: ownerId, tokenId }), true);
+            if (newer) {
+              await loadRunners(renewalClock(loss.getTime() + 100)).fetchSeats(personal.credential, own.seats.map(row => row.tokenId), report(35, 'personal'));
+              newerSpell = await spell();
+              assert.equal((await cached()).room, 35);
+            }
+          }
           if (outcome === 'failed delivery' || stateOnly) throw interrupted;
           if (omitted) await active(false);
         }
         return query(args);
       },
     } });
-    let at = Date.now();
-    const withdrawal = new Date(at + 750);
     const service = loadRunners(class extends Date { constructor(value = at) { super(value); } }, undefined, client);
     const poll = afterRead(seats, 'runnerRooms', () => {
       if (!committed) return;
       reads++;
       at = withdrawal.getTime() - (reads <= failRead ? 500 : 0);
       if (reads === failRead) throw lookupFailure;
-    }, () => service.fetchSeats(pool.credential, initial.seats.map(row => row.tokenId), stateOnly ? { state: 'working' } : report(80, 'pool')));
+    }, () => service.fetchSeats(pool.credential, have, stateOnly ? { state: 'working' } : report(80, 'pool')));
     if (outcome === 'failed delivery' || stateOnly) await assert.rejects(poll, error => error === interrupted);
     else if (failRead) await assert.rejects(poll, error => error === lookupFailure);
     else {
       const result = await poll;
-      assert.equal(result.seats.some(row => row.id === seat.id), outcome === 'delivered');
+      if (outcome === 'unavailable') {
+        const missing = result.seats.find(row => row.id === seat.id);
+        assert.deepEqual([missing.tokenId, missing.expiresAt, missing.problem, 'token' in missing], [null, null, 'handoff_unavailable', false]);
+      } else assert.equal(result.seats.some(row => row.id === seat.id), outcome === 'delivered');
       assert.equal(result.seats.find(row => row.id === ben.id).tokenId, unaffected.tokenId);
     }
     assert.deepEqual([reports, committed], [1, true]);
     const delivered = outcome === 'delivered';
     if (failRead) assert.equal(reads, failRead + 2);
-    const room = delivered ? 80 : 0;
+    const room = delivered ? 80 : newer ? 35 : 0;
     const winner = await reading(delivered ? pool.id : own.runner.id);
     const now = new Date();
     const sources = await seats.runnerRooms(prisma, [seat.id], now);
     assert.equal(seats.bestRoom(sources.get(seat.id), now).figure.room, room);
     assert.deepEqual(await cached(), { room, roomAt: winner.at, roomProgram: delivered ? 'pool' : 'personal' });
     const last = await spell();
-    assert.equal(last.action, delivered ? 'agent_seat.room_back' : 'agent_seat.no_room');
+    assert.equal(last.action, delivered || newer ? 'agent_seat.room_back' : 'agent_seat.no_room');
+    if (newer) assert.deepEqual(last, newerSpell);
     if (!delivered) {
       const replacements = await prisma.appToken.findMany({ where: { runnerId: pool.id, userId: seat.userId, id: { not: held.tokenId } },
         select: { revokedAt: true } });
-      assert.deepEqual(replacements, [{ revokedAt: withdrawal }]);
-      assert.deepEqual(last.createdAt, withdrawal);
-      assert.deepEqual(await seats.noRoomDue(prisma, seat, withdrawal), new Date(withdrawal.getTime() + 10 * 60_000));
-      assert.deepEqual(await seats.noRoomDue(prisma, seat, withdrawal, seats.STARTED_MOVE_MS), new Date(withdrawal.getTime() + 30 * 60_000));
+      assert.deepEqual(replacements, [{ revokedAt: loss }]);
+      if (separate === 'mixed batch') assert.deepEqual(await prisma.appToken.findMany({
+        where: { runnerId: pool.id, userId: ben.userId, id: { not: unaffected.tokenId } }, select: { revokedAt: true },
+      }), [{ revokedAt: withdrawal }]);
+      if (!newer) {
+        assert.deepEqual(last.createdAt, loss);
+        assert.deepEqual(await seats.noRoomDue(prisma, seat, withdrawal), new Date(loss.getTime() + 10 * 60_000));
+        assert.deepEqual(await seats.noRoomDue(prisma, seat, withdrawal, seats.STARTED_MOVE_MS), new Date(loss.getTime() + 30 * 60_000));
+      }
     }
-    assert.deepEqual(await seats.noRoomDue(prisma, seat), delivered ? null : new Date(last.createdAt.getTime() + seats.NO_ROOM_MOVE_MS));
+    assert.deepEqual(await seats.noRoomDue(prisma, seat), delivered || newer ? null : new Date(last.createdAt.getTime() + seats.NO_ROOM_MOVE_MS));
     if (stateOnly) assert.equal(await prisma.agentSeatRoom.count({ where: { runnerId: pool.id } }), 0);
     else assert.equal((await reading(pool.id)).room, 80);
     assert.equal(await prisma.appToken.count({ where: { runnerId: pool.id, userId: seat.userId, isRevoked: false,
