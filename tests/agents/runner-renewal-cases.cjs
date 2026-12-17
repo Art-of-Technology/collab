@@ -1152,15 +1152,17 @@ module.exports = async function runnerRenewalCases(t, {
     });
   }
 
-  for (const outcome of ['delivered', 'failed delivery', 'state only', 'omitted']) await t.test(
+  for (const outcome of ['delivered', 'failed delivery', 'state only', 'omitted', 'omitted with a failed room lookup']) await t.test(
     `company runner: shared room follows the surviving tokens after a committed report (${outcome})`, async t => {
     const { workspaceId, ownerId, projectId } = ada;
+    const lookupFailure = outcome === 'omitted with a failed room lookup' && new Error('room lookup failed');
+    const omitted = outcome === 'omitted' || !!lookupFailure;
     const { seat } = await seats.createSeat({ workspaceId, actorId: ownerId, projectId, ownerId, role: 'developer',
       name: 'room after ' + outcome, byRunner: true, expiresInDays: 30 });
     const personal = await personalBox(), pool = await company('report before delivery');
     const active = status => prisma.workspaceMember.update({ where: { userId_workspaceId: { workspaceId, userId: ownerId } }, data: { status } });
     t.after(async () => {
-      if (outcome === 'omitted') await active(true);
+      if (omitted) await active(true);
       await runners.runnerGoodbye(personal.credential);
       await runners.runnerGoodbye(pool.credential);
       await prisma.agentSeat.update({ where: { id: seat.id }, data: { retiredAt: new Date() } });
@@ -1180,7 +1182,7 @@ module.exports = async function runnerRenewalCases(t, {
       action: { in: ['agent_seat.no_room', 'agent_seat.room_back'] } }, orderBy: { createdAt: 'desc' } });
     assert.equal((await spell()).action, 'agent_seat.no_room');
     const interrupted = new Error('final company read failed');
-    let reports = 0, committed = false;
+    let reports = 0, committed = false, failed = false;
     const client = prisma.$extends({ query: {
       agentRunner: { update({ args, query }) { reports++; return query(args); } },
       async $queryRaw({ args, query }) {
@@ -1188,7 +1190,7 @@ module.exports = async function runnerRenewalCases(t, {
           committed = true;
           assert.equal((await spell()).action, 'agent_seat.room_back');
           if (outcome === 'failed delivery' || stateOnly) throw interrupted;
-          if (outcome === 'omitted') await active(false);
+          if (omitted) await active(false);
         }
         return query(args);
       },
@@ -1196,9 +1198,16 @@ module.exports = async function runnerRenewalCases(t, {
     let at = Date.now();
     const withdrawal = new Date(at + 750);
     const service = loadRunners(class extends Date { constructor(value = at) { super(value); } }, undefined, client);
-    const poll = afterRead(seats, 'runnerRooms', () => { if (committed) at = withdrawal.getTime(); }, () =>
-      service.fetchSeats(pool.credential, initial.seats.map(row => row.tokenId), stateOnly ? { state: 'working' } : report(80, 'pool')));
-    if (outcome === 'failed delivery' || stateOnly) await assert.rejects(poll, error => error === interrupted);
+    const poll = afterRead(seats, 'runnerRooms', () => {
+      if (!committed) return;
+      at = withdrawal.getTime();
+      if (lookupFailure && !failed) {
+        failed = true;
+        throw lookupFailure;
+      }
+    }, () => service.fetchSeats(pool.credential, initial.seats.map(row => row.tokenId), stateOnly ? { state: 'working' } : report(80, 'pool')));
+    if (lookupFailure) await assert.rejects(poll, error => error === lookupFailure);
+    else if (outcome === 'failed delivery' || stateOnly) await assert.rejects(poll, error => error === interrupted);
     else {
       const result = await poll;
       assert.equal(result.seats.some(row => row.id === seat.id), outcome === 'delivered');
@@ -1225,7 +1234,7 @@ module.exports = async function runnerRenewalCases(t, {
     else assert.equal((await reading(pool.id)).room, 80);
     assert.equal(await prisma.appToken.count({ where: { runnerId: pool.id, userId: seat.userId, isRevoked: false,
       tokenExpiresAt: { gt: now } } }), Number(delivered));
-    if (outcome === 'omitted') await active(true);
+    if (omitted) await active(true);
     assert.equal(await me(local.token), 200);
     assert.equal(await me(unaffected.token), 200);
   });

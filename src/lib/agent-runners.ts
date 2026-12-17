@@ -140,7 +140,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
     if (!unchanged) {
       await tx.agentSeat.update({ where: { id: seat.id }, data: { room, roomProgram, roomAt } });
     }
-    const hadNoRoom = previous.saysNoRoom || (change === 'withdrawal' && unchanged && saysNoRoom);
+    const hadNoRoom = previous.saysNoRoom || (typeof change === 'string' && unchanged && saysNoRoom);
     spells.push({ id: seat.id, userId: seat.userId, before: hadNoRoom, after: saysNoRoom });
   }
   await markNoRoom(tx, workspaceId, spells, at);
@@ -151,23 +151,30 @@ const roomFields = { id: true, userId: true, room: true, roomAt: true, roomProgr
 /** Capture the spell before removal or revocation. A paused runner can have no
  * cached figure even while the seat has an open spell. */
 async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: string, runnerId: string, seatIds?: string[]) {
-  const ids = seatIds ?? (await tx.$queryRaw<{ id: string }[]>`
-    SELECT s.id FROM "AgentSeat" s JOIN "AgentRunner" r ON r."workspaceId" = s."workspaceId"
+  const linked = seatIds ? [] : await tx.$queryRaw<{ id: string; companyState: boolean }[]>`
+    SELECT s.id, r.kind = 'company' AND r.state IS NOT NULL AND s."ownerId" IS NOT NULL AS "companyState"
+    FROM "AgentSeat" s JOIN "AgentRunner" r ON r."workspaceId" = s."workspaceId"
     WHERE r.id = ${runnerId} AND s."workspaceId" = ${workspaceId} AND s."byRunner" AND s."retiredAt" IS NULL
       AND (r.kind = 'company' OR r."ownerId" = s."ownerId") AND (r."trialSeatId" IS NULL OR r."trialSeatId" = s.id)
       AND s.id IN (
         SELECT "seatId" FROM "AgentSeatRoom" WHERE "runnerId" = ${runnerId}
         UNION ALL
         SELECT a.id FROM "AppToken" t JOIN "AgentSeat" a ON a."userId" = t."userId"
-        WHERE t."runnerId" = ${runnerId} AND t."workspaceId" = ${workspaceId} AND NOT t."isRevoked"
-      )`).map(row => row.id);
+        WHERE t."runnerId" = ${runnerId} AND t."workspaceId" = ${workspaceId}
+          AND (NOT t."isRevoked" OR (r.kind = 'company' AND r.state IS NOT NULL AND a.room IS NULL
+            AND a."ownerId" IS NOT NULL AND (r."trialSeatId" IS NULL OR NOT ${retiredTrial()})
+            AND (EXISTS (SELECT 1 FROM "AgentSeatRoom" f WHERE f."seatId" = a.id)
+              OR EXISTS (SELECT 1 FROM "AppAuditLog" e WHERE e."workspaceId" = t."workspaceId" AND e."actorId" = t."userId"
+                AND e.action IN ('agent_seat.no_room', 'agent_seat.room_back') AND e."createdAt" >= t."createdAt"))))
+      )`;
+  const ids = seatIds ?? linked.map(row => row.id);
   if (!ids.length) return;
   await lockSeats(tx, ids);
   const sources = await runnerRooms(tx, ids, new Date());
-  const shared = seatIds ?? ids.filter(id => {
+  const shared = seatIds ?? linked.filter(({ id, companyState }) => {
     const rows = sources.get(id)!;
-    return rows.some(row => row.id === runnerId) && rows.some(row => row.kind === 'company');
-  });
+    return companyState || (rows.some(row => row.id === runnerId) && rows.some(row => row.kind === 'company'));
+  }).map(row => row.id);
   const seats = await tx.agentSeat.findMany({ where: { id: { in: ids }, workspaceId, retiredAt: null, byRunner: true,
     OR: [{ id: { in: shared } }, { rooms: { some: { runnerId } }, AND: { rooms: { some: { runner: { kind: 'company' } } } } }],
   }, select: roomFields });
@@ -506,26 +513,20 @@ export async function fetchSeats(credential: string, have: string[],
     SELECT ${runnerTokenFields} FROM "AppToken" t WHERE t."runnerId" = ${runner.id}
       AND t."userId" = ANY(${seats.map(seat => seat.userId)}) AND t.id = ANY(${ids}) ORDER BY t."createdAt" DESC` : [];
   const issued = new Map<string, string>();
+  const waitForIssuer = (db: DB) => db.$executeRaw`SELECT 1 FROM "AgentRunner" WHERE id = ${runner.id} FOR UPDATE`;
+  const withdraw = (db: DB, ids: string[], revokedAt: Date) => db.appToken.updateMany({
+    where: { id: { in: ids }, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt },
+  });
   const revokeIssued = async (delivered?: Set<string | null>) => {
     const ids = [...issued.keys()].filter(id => !delivered?.has(id));
     if (!ids.length) return false;
     const seatIds = ids.map(id => issued.get(id)!);
-    const waitForIssuer = (db: DB) => db.$executeRaw`SELECT 1 FROM "AgentRunner" WHERE id = ${runner.id} FOR UPDATE`;
-    const withdraw = (db: DB, revokedAt: Date) => db.appToken.updateMany({
-      where: { id: { in: ids }, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt },
+    await prisma.$transaction(async tx => {
+      await waitForIssuer(tx);
+      const refresh = await prepareSharedRefresh(tx, workspaceId, runner.id, seatIds);
+      const now = new Date();
+      if ((await withdraw(tx, ids, now)).count) await refresh?.(now);
     });
-    try {
-      await prisma.$transaction(async tx => {
-        await waitForIssuer(tx);
-        const refresh = await prepareSharedRefresh(tx, workspaceId, runner.id, seatIds);
-        const now = new Date();
-        if ((await withdraw(tx, now)).count) await refresh?.(now);
-      });
-    } catch (error) {
-      await waitForIssuer(prisma);
-      await withdraw(prisma, new Date());
-      throw error;
-    }
     for (const id of ids) issued.delete(id);
     return true;
   };
@@ -808,7 +809,10 @@ export async function fetchSeats(credential: string, have: string[],
       seats: delivered, ...(notStored.length > 0 && { refused: notStored }),
       ...(runsNotStored.length > 0 && { refusedRuns: runsNotStored }) };
   } catch (error) {
-    await revokeIssued().catch(() => undefined);
+    await revokeIssued().catch(async () => {
+      await waitForIssuer(prisma);
+      await withdraw(prisma, [...issued.keys()], new Date());
+    }).catch(() => undefined);
     throw error;
   }
 }

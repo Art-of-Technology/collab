@@ -330,18 +330,21 @@ test('one seat for a company trial', async t => {
     assert.deepEqual(await seats.noRoomDue(prisma, away, new Date(now)), due);
   });
 
-  for (const action of ['goodbye', 'remove', 'renew']) await t.test(
-    `a state-only ${action === 'remove' ? 'company runner' : 'trial'} restores the paused owner's zero on ${action}`, async t => {
+  for (const revoked of [false, true]) for (const action of ['goodbye', 'remove', 'renew']) for (const trial of [false, true]) await t.test(
+    `a state-only ${trial ? 'trial' : 'company runner'} restores the paused owner's zero on ${action}${revoked ? ' after separate revocation' : ''}`, async t => {
     const personal = await otherRunner('person');
     t.after(() => runners.runnerGoodbye(personal.credential));
     await runners.fetchSeats(personal.credential, [], { state: 'paused', rooms: [{ ...room(away), room: 0 }] });
     const zero = await savedRoom();
     assert.equal(zero.room, 0);
-    const pool = await otherRunner('company', action === 'remove' ? undefined : { seatId: away.id });
+    const pool = await otherRunner('company', trial ? { seatId: away.id } : undefined);
     const { seats: [holder] } = await runners.fetchSeats(pool.credential, [], { state: 'working' });
     assert.equal((await savedRoom()).room, null);
     const back = (await history()).at(-1);
     assert.equal(back.action, 'agent_seat.room_back');
+    const revokedAt = async () => (await prisma.appToken.findUniqueOrThrow({ where: { id: holder.tokenId } })).revokedAt;
+    if (revoked) assert.equal(await tokens.revokeAgentToken({ workspaceId: 'other', actorId: 'owner', tokenId: holder.tokenId }), true);
+    const prior = revoked && await revokedAt();
     let now = back.createdAt.getTime();
     const change = new Date(now + 750);
     const service = load('src/lib/agent-runners.ts', { ...deps, '@/lib/agent-seats': {
@@ -358,13 +361,19 @@ test('one seat for a company trial', async t => {
       await service.renewRunnerTokens(input);
       t.after(() => runners.runnerGoodbye(pool.credential));
     }
-    assert.deepEqual((await prisma.appToken.findUniqueOrThrow({ where: { id: holder.tokenId } })).revokedAt, change);
+    assert.deepEqual(await revokedAt(), revoked ? prior : change);
     if (action !== 'renew') assert.deepEqual((await prisma.agentRunner.findUniqueOrThrow({ where: { id: pool.id } })).removedAt, change);
     assert.deepEqual(await savedRoom(), zero);
     const last = (await history()).at(-1);
     assert.equal(last.action, 'agent_seat.no_room');
     assert.deepEqual(last.createdAt, change);
     assert.deepEqual(await seats.noRoomDue(prisma, away), new Date(last.createdAt.getTime() + seats.NO_ROOM_MOVE_MS));
+    if (revoked && action === 'renew') {
+      const events = await history();
+      assert.equal((await service.renewRunnerTokens(input)).revokedTokens, 0);
+      assert.deepEqual(await history(), events);
+      assert.deepEqual(await savedRoom(), zero);
+    }
   });
 
   for (const trial of [false, true]) await t.test(
@@ -413,6 +422,25 @@ test('one seat for a company trial', async t => {
     const last = (await history()).at(-1);
     assert.equal(last.action, 'agent_seat.no_room');
     assert.deepEqual(await seats.noRoomDue(prisma, away), new Date(last.createdAt.getTime() + seats.NO_ROOM_MOVE_MS));
+  });
+
+  await t.test('without figures a quiet renewal keeps the wait and a revoked working trial reopens it on goodbye', async t => {
+    const seat = await makeSeat('state only', 'owner', 'other');
+    const personal = await otherRunner('person'), pool = await otherRunner('company', { seatId: seat.id });
+    t.after(() => runners.runnerGoodbye(personal.credential));
+    await runners.fetchSeats(personal.credential, [], { state: 'paused' });
+    const due = await seats.noRoomDue(prisma, seat);
+    assert.ok(due);
+    await runners.fetchSeats(pool.credential, []);
+    await runners.renewRunnerTokens({ workspaceId: 'other', actorId: 'owner', runnerId: pool.id });
+    assert.deepEqual(await seats.noRoomDue(prisma, seat), due);
+    const { seats: [holder] } = await runners.fetchSeats(pool.credential, [], { state: 'working' });
+    assert.equal(await prisma.agentSeatRoom.count({ where: { seatId: seat.id } }), 0);
+    assert.equal(await tokens.revokeAgentToken({ workspaceId: 'other', actorId: 'owner', tokenId: holder.tokenId }), true);
+    assert.equal(await seats.noRoomDue(prisma, seat), null);
+    await runners.runnerGoodbye(pool.credential);
+    const { removedAt } = await prisma.agentRunner.findUniqueOrThrow({ where: { id: pool.id } });
+    assert.deepEqual(await seats.noRoomDue(prisma, seat), new Date(removedAt.getTime() + seats.NO_ROOM_MOVE_MS));
   });
 
   await t.test('quiet peer polls update contact without changing zero room or closing its spell after a trial', async () => {
