@@ -42,7 +42,9 @@ The room helpers and `tests/agents/room.test.cjs` stay in `agent-seats`. CLB-139
 
 For [room reports](../../../content/docs/agents/runner-contract.md#report-room), `fetchSeats` rechecks each seat under lock. A pending token from an earlier refresh cannot establish a connection on its own if the runner omits it from `have`. If an unused trial's seat becomes eligible again before the report, Collab can accept a valid token listed in `have` for the active seat account.
 
-Store each accepted figure in `AgentSeatRoom`. A report can change cached room and reassignment waits only if Collab accepts a state or figure. For currently eligible seats, cache the figure selected by `bestRoom` in the seat's `room` fields for Home and assigner notifications. A company runner's report can establish when a former seat lost room without changing its cached figure or including it in the reply.
+Store each accepted figure in `AgentSeatRoom`. A report can change cached room and reassignment waits only if Collab accepts a state or figure. For affected eligible seats, cache the figure selected by `bestRoom` in the seat's `room` fields for Home and assigner notifications.
+
+If Collab skips a disconnected seat while preparing an ordinary company runner's reply, it uses the previous connection only to determine when the seat lost room. Even if the owner returns before Collab saves the report, the seat stays out of that reply and keeps its cached figure. Collab refuses the seat's `rooms` and `ended` entries on each poll that skips it.
 
 A lone personal runner's saved figure can still count after its last token for a seat is revoked. If an accepted `paused` or `disk_full` state takes away that room, both waits start at the report even when Collab refuses the seat's new figure.
 

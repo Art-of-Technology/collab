@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'crypto';
-import { Prisma, type AppToken } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { encryptToken } from '@/lib/apps/crypto';
 import { prisma } from '@/lib/prisma';
 import { SEAT_RANK_REFUSAL, seatOwnerAccess } from '@/lib/workspace-authority';
@@ -85,8 +85,15 @@ const ordinaryExpired = (now: Date) => Prisma.sql`EXISTS (
     ))
 )`;
 
-async function hasLiveToken(tx: Prisma.TransactionClient, appId: string, workspaceId: string, userId: string) {
+async function hasLiveToken(tx: Prisma.TransactionClient, appId: string, workspaceId: string, userId: string, issuingForRunner = false) {
   const now = new Date();
+  // Manual tokens need only the deadline check. Runner issuance goes straight to the account-wide renewal check.
+  if (!issuingForRunner) {
+    const candidate = await tx.appToken.findFirst({
+      where: { appId, workspaceId, userId, isRevoked: false, tokenExpiresAt: { gte: now } }, select: { runnerId: true },
+    });
+    if (!candidate || candidate.runnerId === null) return !!candidate;
+  }
   const [token] = await tx.$queryRaw<{ id: string }[]>`
     SELECT t.id FROM "AppToken" t
     WHERE t."appId" = ${appId} AND t."workspaceId" = ${workspaceId} AND t."userId" = ${userId}
@@ -100,11 +107,14 @@ export async function listAgentTokens(workspaceId: string) {
   const app = await agentApp();
   if (app?.status !== 'PUBLISHED') return null;
   const now = new Date();
-  type Listed = Pick<AppToken, 'id' | 'userId' | 'scopes' | 'createdAt' | 'tokenExpiresAt'> & { expired: boolean };
-  const tokens = await prisma.$queryRaw<Listed[]>`
-    SELECT t.id, t."userId", t.scopes, t."createdAt", t."tokenExpiresAt", ${ordinaryExpired(now)} AS expired
-    FROM "AppToken" t WHERE t."appId" = ${app.id} AND t."workspaceId" = ${workspaceId} AND NOT t."isRevoked"
-    ORDER BY t."createdAt" DESC`;
+  const tokens = await prisma.appToken.findMany({
+    where: { appId: app.id, workspaceId, isRevoked: false },
+    select: { id: true, userId: true, scopes: true, createdAt: true, tokenExpiresAt: true, runnerId: true },
+    orderBy: { createdAt: 'desc' },
+  });
+  const runnerTokens = tokens.filter(token => token.runnerId !== null).map(token => token.id);
+  const expired = new Set(runnerTokens.length ? (await prisma.$queryRaw<{ id: string }[]>`
+    SELECT t.id FROM "AppToken" t WHERE t.id = ANY(${runnerTokens}) AND ${ordinaryExpired(now)}`).map(row => row.id) : []);
   const names = new Map((await serviceAccounts(prisma, app.id, workspaceId)).map(user => [user.id, user.name]));
   // Other workspaces an account was let into (setAgentWorkspaceAccess): its tokens work there too.
   const elsewhere = names.size ? await prisma.workspaceMember.findMany({
@@ -132,7 +142,7 @@ export async function listAgentTokens(workspaceId: string) {
     access: (token.scopes.every(scope => scope.endsWith(':read')) ? 'read' : 'write') as AgentTokenAccess,
     createdAt: token.createdAt,
     expiresAt: token.tokenExpiresAt,
-    expired: token.expired || (!!token.tokenExpiresAt && token.tokenExpiresAt < now),
+    expired: expired.has(token.id) || (!!token.tokenExpiresAt && token.tokenExpiresAt < now),
   }));
 }
 
@@ -192,7 +202,7 @@ export async function createAgentToken<S = undefined>(input: {
     const membership = await tx.workspaceMember.findUnique({
       where: { userId_workspaceId: { userId: account.id, workspaceId: input.workspaceId } }, select: { status: true },
     });
-    const live = await hasLiveToken(tx, app.id, input.workspaceId, account.id);
+    const live = await hasLiveToken(tx, app.id, input.workspaceId, account.id, !!input.runnerId);
     if (!membership?.status) {
       // Switched off or removed while tokens were still usable: minting must not make those work again.
       // A runner's ask never switches an agent back on, with or without tokens: that takes a person who manages them.
