@@ -143,13 +143,13 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
   const cutoffs = Array.from(checks, ([id, { latest, includeTrial }]) =>
     Prisma.sql`(${id}, ${latest?.createdAt ?? null}::timestamp, ${latest?.action === 'agent_seat.no_room'}::boolean, ${includeTrial}::boolean)`);
   const losses = cutoffs.length ? await tx.$queryRaw<{
-    seatId: string; id: string; createdAt: Date; at: Date; state: string | null; statusAt: Date | null; masked: boolean;
+    seatId: string; id: string; at: Date; state: string | null; statusAt: Date; masked: boolean;
     lastSeenAt: Date | null; room: number | null; roomAt: Date | null;
   }[]>`
     WITH connections AS (
       SELECT s.id AS "seatId", r.id, t."createdAt", LEAST(t."revokedAt", t."tokenExpiresAt") AS at,
-        r.state, r."lastSeenAt", CASE WHEN r."removedAt" IS NULL THEN r."updatedAt" END AS "statusAt",
-        f.room, f.at AS "roomAt", cutoff.waiting, r."trialSeatId" IS NULL OR cutoff.trial AS eligible
+        r.state, r."lastSeenAt", r."updatedAt" AS "statusAt", f.room, f.at AS "roomAt", cutoff.waiting,
+        s.room = 0 AND s."roomAt" >= f.at AS "settledZero", r."trialSeatId" IS NULL OR cutoff.trial AS eligible
       FROM (VALUES ${Prisma.join(cutoffs)}) cutoff(id, since, waiting, trial)
       JOIN "AgentSeat" s ON s.id = cutoff.id
       JOIN "AppToken" t ON t."userId" = s."userId" AND t."workspaceId" = s."workspaceId"
@@ -165,21 +165,20 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
     )
     SELECT loss.*, EXISTS (
       SELECT 1 FROM connections z WHERE z."seatId" = loss."seatId" AND z.id <> loss.id
-        AND loss.at BETWEEN z."createdAt" AND z.at AND z.room = 0 AND z."roomAt" <= loss.at
+        AND loss.at BETWEEN z."createdAt" AND z.at AND z.room = 0
+        AND (z."roomAt" <= loss.at OR (z.waiting AND z."settledZero"))
         AND z."roomAt" > loss.at - ${ROOM_FRESH_MS} * interval '1 millisecond'
         AND z."lastSeenAt" > loss.at - ${IDLE_MS} * interval '1 millisecond'
-        AND (z.state IS NULL OR z.state = 'working' OR (z.waiting AND GREATEST(z."statusAt", z."lastSeenAt") > loss.at))
+        AND (z.state IS NULL OR z.state = 'working' OR (z.waiting AND z."statusAt" > loss.at))
     ) AS masked FROM last_connection loss WHERE loss.at <= ${now} ORDER BY loss.at DESC` : [];
   const bySeat = new Map<string, Date>();
   for (const row of losses) {
     if (bySeat.has(row.seatId)) continue;
-    const { observed, latest } = checks.get(row.seatId)!;
+    const { observed } = checks.get(row.seatId)!;
     const source = observed ? observed.find(item => item.id === row.id) : row;
     if (!source || (source.roomAt && source.roomAt > row.at) || (source.lastSeenAt && source.lastSeenAt > row.at)
-      || (!observed && row.statusAt && row.statusAt > row.at)) continue;
+      || (!observed && row.statusAt > row.at)) continue;
     const reading = seatRoom({ ...source, byRunner: true, roomProgram: null }, source, row.at);
-    if (!observed && !row.statusAt && reading.kind === 'room' && latest?.action === 'agent_seat.no_room'
-      && reading.at <= latest.createdAt && row.createdAt <= latest.createdAt) continue;
     if (reading.kind === 'room' || (reading.live && !row.masked)) bySeat.set(row.seatId, row.at);
   }
   return bySeat;
@@ -197,8 +196,8 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
     return before;
   }
   const changes = reporting ? undefined : event.changes;
-  const quiet = new Set([...before.values()].flat()
-    .filter(row => row.kind === 'company' && row.state === null && row.room === null).map(row => row.id));
+  const quietCompany = (row: Parameters<typeof runnerRoom>[0]) => row.kind === 'company' && row.state === null && row.room === null;
+  const quiet = new Set([...before.values()].flat().filter(quietCompany).map(row => row.id));
   const silentTrials = new Set(quiet.size ? (await tx.agentRunner.findMany({
     where: { workspaceId, id: { in: [...quiet] }, trialSeatId: { not: null } }, select: { id: true },
   })).map(row => row.id) : []);
@@ -270,7 +269,9 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
     }
     if (departing && silent && !after) continue;
     if (change && !newLoss && (departing || after) && after === waiting) continue;
-    spells.push({ id: seat.id, userId: seat.userId, before: !newLoss && (!reporting || previous.saysNoRoom || !!loss),
+    const firstZero = reported?.has(seat.id) && !previous.saysNoRoom && saysNoRoom
+      && prior.some(row => quietCompany(row) && current.some(source => source.id === row.id && source.usable && source.room === 0));
+    spells.push({ id: seat.id, userId: seat.userId, before: !newLoss && !firstZero && (!reporting || previous.saysNoRoom || !!loss),
       after, at: after && loss && (!waiting || newLoss) ? loss : at });
   }
   for (const group of Map.groupBy(spells, spell => spell.at.getTime()).values()) {
@@ -353,7 +354,7 @@ async function end(tx: Prisma.TransactionClient, workspaceId: string, actorId: s
   await tx.$queryRaw`SELECT "id" FROM "AgentRunner" WHERE "id" = ${runner.id} FOR UPDATE`;
   const refresh = await prepareSharedRefresh(tx, workspaceId, runner.id);
   const now = new Date();
-  if (!(await tx.agentRunner.updateMany({ where: { id: runner.id, removedAt: null }, data: { removedAt: now } })).count) return 0;
+  if (!await tx.$executeRaw`UPDATE "AgentRunner" SET "removedAt" = ${now} WHERE id = ${runner.id} AND "removedAt" IS NULL`) return 0;
   const revoked = await tx.appToken.updateManyAndReturn({ where: { runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: now }, select: { id: true } });
   await refresh?.(now);
   await tx.appAuditLog.create({ data: { workspaceId, actorId, action: 'agent_runner.removed',
@@ -667,8 +668,8 @@ export async function fetchSeats(credential: string, have: string[],
   const reportedContact = !!runner.lastSeenAt && !trialSeatId && capacityReport;
   const cutoff = new Date(now.getTime() - 60_000);
   if (!reportedContact && (!runner.lastSeenAt || runner.lastSeenAt < cutoff)) {
-    await prisma.agentRunner.updateMany({ where: { id: runner.id, removedAt: null,
-      OR: [{ lastSeenAt: null }, { lastSeenAt: { lt: cutoff } }] }, data: { lastSeenAt: now } });
+    await prisma.$executeRaw`UPDATE "AgentRunner" SET "lastSeenAt" = ${now} WHERE id = ${runner.id}
+      AND "removedAt" IS NULL AND ("lastSeenAt" IS NULL OR "lastSeenAt" < ${cutoff})`;
   }
 
   const deliver = !trialSeatId || (await trialDelivery(prisma, runner.id, trialSeatId)).deliver;
@@ -910,8 +911,8 @@ export async function fetchSeats(credential: string, have: string[],
     // person switched off, since this ask began stores nothing.
     if (capacityReport || report.ended?.length) await prisma.$transaction(async tx => {
       // The state is read on the row this holds: reports of one runner come one at a time, so "until now" is what the one before left.
-      const [held] = await tx.$queryRaw<{ trialUsedAt: Date | null; lastSeenAt: Date | null }[]>`
-        SELECT "trialUsedAt", "lastSeenAt" FROM "AgentRunner" WHERE "id" = ${runner.id} AND "removedAt" IS NULL FOR UPDATE`;
+      const [held] = await tx.$queryRaw<Pick<typeof runner, 'trialUsedAt' | 'lastSeenAt' | 'state' | 'updatedAt'>[]>`
+        SELECT "trialUsedAt", "lastSeenAt", state, "updatedAt" FROM "AgentRunner" WHERE "id" = ${runner.id} AND "removedAt" IS NULL FOR UPDATE`;
       if (!held) throw refused();
       if (ownerId !== null) {
         await tx.$queryRaw`SELECT "id" FROM "WorkspaceMember" WHERE "userId" = ${ownerId} AND "workspaceId" = ${workspaceId} FOR SHARE`;
@@ -942,7 +943,8 @@ export async function fetchSeats(credential: string, have: string[],
         const reported = new Set<string>();
         const touch = reportedContact && (!held.lastSeenAt || held.lastSeenAt < cutoff);
         if (report.state || touch) await tx.agentRunner.update({ where: { id: runner.id }, data: {
-          ...(report.state && { state: report.state }), ...(touch && { lastSeenAt: now }), ...(!trialSeatId && { updatedAt: at }),
+          ...(report.state && { state: report.state }), ...(touch && { lastSeenAt: now }),
+          updatedAt: report.state && report.state !== held.state ? at : held.updatedAt,
         } });
         for (const { seat: seatId, room, program } of rooms) {
           reported.add(seatId);
