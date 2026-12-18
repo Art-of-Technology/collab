@@ -192,6 +192,9 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
       LEFT JOIN "AgentSeatRoom" f ON f."seatId" = s.id AND f."runnerId" = r.id
       WHERE t.id IS DISTINCT FROM cutoff.unconfirmed AND t."tokenExpiresAt" IS NOT NULL AND (NOT t."isRevoked" OR t."revokedAt" IS NOT NULL)
         AND t."createdAt" <= ${now} AND LEAST(t."revokedAt", t."tokenExpiresAt") >= t."createdAt"
+        AND (NOT cutoff.waiting OR cutoff.observed OR r.id = cutoff.withdrawn OR r."trialSeatId" IS NOT NULL
+          OR NOT t."isRevoked" OR t."revokedAt" <= cutoff.since OR GREATEST(r."updatedAt", f.at) > cutoff.since
+          OR (r."lastSeenAt" > GREATEST(cutoff.since, t."createdAt") AND r."lastSeenAt" <= t."revokedAt"))
         AND (cutoff.since IS NULL OR LEAST(t."revokedAt", t."tokenExpiresAt") >= LEAST(cutoff.since, GREATEST(r."lastSeenAt", r."updatedAt", f.at)))
         AND ${currentSeatToken}
         AND (r."trialSeatId" IS NOT NULL OR t."tokenExpiresAt" <= ${now} OR NOT EXISTS (
@@ -230,8 +233,7 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
 type Pause = { id: string; updatedAt: Date; at: Date | null };
 type RoomChanges = Map<string, 'lost' | 'recovered' | { tokenId: string; pauses: Pause[] }>;
 
-async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
-  seats: Prisma.AgentSeatGetPayload<{ select: typeof roomFields }>[],
+async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string, seats: RoomSeat[],
   at: Date, before: Awaited<ReturnType<typeof runnerRooms>> | undefined,
   event: { runnerId: string; allowed: Set<string>; report: () => Promise<Set<string>> } | { runnerId: string; changes?: RoomChanges }) {
   const reporting = 'report' in event;
@@ -256,18 +258,15 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
     ORDER BY "actorId", "createdAt" DESC, id DESC`).map(row => [row.actorId, row] as const));
   const snapshots = [];
   const priorChecks: LossChecks = new Map();
+  const seatIds = seats.map(seat => seat.id);
+  const settled = changes && await runnerRooms(tx, seatIds, at);
   for (const seat of seats) {
-    // Withdrawing an unconfirmed offer cannot revive a runner's previous figure.
-    // Check the recorded connections below for a proven loss, including a concurrent report.
     const change = changes?.get(seat.id);
     const pending = typeof change === 'object' ? change : undefined;
-    const candidates = before.get(seat.id)!;
-    const concurrentPause = pending && candidates.some(row => row.id !== event.runnerId && (row.usable || !row.tokens)
+    const prior = (pending && settled ? settled : before).get(seat.id)!.filter(row => !silentTrials.has(row.id));
+    const concurrentPause = pending && !statuses.get(event.runnerId)?.trialSeatId && prior.some(row => (row.usable || !row.tokens)
       && (row.state === 'paused' || row.state === 'disk_full') && !pending.pauses.some(old =>
         old.id === row.id && +old.updatedAt === +statuses.get(row.id)!.updatedAt && old.at?.getTime() === row.roomAt?.getTime()));
-    const prior = candidates.filter(row => !silentTrials.has(row.id)
-      && (!pending || row.id !== event.runnerId
-        || (row.state === null && row.room === null && concurrentPause)));
     const previous = bestRoom(prior, at);
     const latest = history.get(seat.userId);
     const available = !previous.saysNoRoom && contributes(previous.room);
@@ -276,12 +275,12 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
       const withdrawn = change === 'lost' ? event.runnerId : undefined;
       priorChecks.set(seat.id, { latest, withdrawn, unconfirmed: pending?.tokenId });
     }
-    snapshots.push({ seat, prior, previous, available, latest, change });
+    snapshots.push({ seat, prior, previous, available, latest, change, concurrentPause });
   }
   const past = await roomLosses(tx, priorChecks, at);
   const reported = reporting ? await event.report() : undefined;
   const checkedAt = reporting ? new Date() : at;
-  const rows = await runnerRooms(tx, seats.map(seat => seat.id), checkedAt, reported);
+  const rows = settled ?? await runnerRooms(tx, seatIds, checkedAt, reported);
   const transitions = [];
   const interveningChecks: LossChecks = new Map();
   for (const snapshot of snapshots) {
@@ -305,7 +304,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
   }
   const intervening = await roomLosses(tx, interveningChecks, new Date());
   const spells = [];
-  for (const { seat, prior, previous, latest, current, connected, next, lostCapacity } of transitions) {
+  for (const { seat, prior, previous, latest, current, connected, next, lostCapacity, concurrentPause } of transitions) {
     const departing = !reporting && !connected;
     const holder = departing ? prior.find(row => row.id === event.runnerId && row.usable) : undefined;
     const waiting = latest?.action === 'agent_seat.no_room';
@@ -324,7 +323,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
       (reading?.room ?? null) === (stored?.room ?? null) && (reading?.roomProgram ?? null) === (stored?.roomProgram ?? null)
         && reading?.roomAt?.getTime() === stored?.roomAt?.getTime();
     const unchanged = matches(figure, seat);
-    if (departing && !newLoss && previous.saysNoRoom === after) {
+    if (departing && !newLoss && !concurrentPause && previous.saysNoRoom === after) {
       if (unchanged && (!after || changes)) continue;
       if (holder?.room === null && holder.state === null && matches(best, previous.figure) && (!after || waiting)) continue;
     }
@@ -868,8 +867,7 @@ export async function fetchSeats(credential: string, have: string[],
                 SELECT ${runnerTokenFields} FROM "AppToken" t
                 WHERE t."runnerId" = ${runner.id} AND t."userId" = ${account.id} AND NOT t."isRevoked"
                 ORDER BY t."createdAt" DESC, t.id FOR UPDATE OF t`;
-            // Compare saved pauses across delivery without assuming clocks agree.
-            if (!trialSeatId && runner.state === null) pauses = await tx.$queryRaw<Pause[]>`
+            if (!trialSeatId) pauses = await tx.$queryRaw<Pause[]>`
               SELECT r.id, r."updatedAt", f.at FROM "AgentRunner" r
               LEFT JOIN "AgentSeatRoom" f ON f."runnerId" = r.id AND f."seatId" = ${seat.id}
               WHERE r."workspaceId" = ${workspaceId} AND r."removedAt" IS NULL AND r.state IN ('paused', 'disk_full')
