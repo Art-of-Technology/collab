@@ -121,10 +121,9 @@ export async function runnerPeopleBelow(actorId: string, workspaceId: string, pe
   return new Set(personIds.filter(userId => access(userId) === 'below' || (purpose === 'existing' && access(userId) === 'inactive')));
 }
 
-/** The runner row alone cannot serialize a company report with a personal one. Take their
- * shared seats in ID order before reading either the figures or the open spells. */
 type RoomSeat = Prisma.AgentSeatGetPayload<{ select: typeof roomFields }>;
 
+/** Lock shared seats in ID order because personal and company reports lock different runner rows. */
 async function lockSeats(tx: Prisma.TransactionClient, ids: string[], previous?: { workspaceId: string; runnerId: string; seen: Date }) {
   if (!previous) {
     if (ids.length) await tx.$queryRaw`SELECT id FROM "AgentSeat" WHERE id = ANY(${ids}) ORDER BY id FOR UPDATE`;
@@ -688,10 +687,8 @@ export async function revokeProjectRunnerTokens(tx: Prisma.TransactionClient, wo
  * The ask may carry a `report` (CLB-774): the runner's own state, and per seat the room it has left and the program it
  * would run next. Recheck eligibility under lock before storing a figure with its arrival time. Checkout can
  * commit during the ask, ending room reports while the trial run still needs its token. `refused` lists the seat IDs.
- * A report also opens or ends each seat's spell without room (`markNoRoom` in
- * src/lib/agent-seats.ts), which is how Collab later knows for how long a seat has had none (CLB-780). A report may
- * also name, under `ended`, the program a run used (CLB-779). The first program stored for a run stays. Unknown
- * or ineligible run IDs go under `refusedRuns`. A heartbeat alone supplies no new room figure.
+ * Keep `ended` (CLB-779) independent of `markNoRoom` (CLB-780) because a trial can report its program after
+ * delivery stops. The first program stored for a run stays. Unknown or ineligible run IDs go under `refusedRuns`.
  */
 export async function fetchSeats(credential: string, have: string[],
   report: { state?: typeof RUNNER_STATES[number]; rooms?: { seat: string; room: number; program: string }[]; ended?: { run: string; program: string }[] } = {}) {
@@ -1031,7 +1028,7 @@ export async function fetchSeats(credential: string, have: string[],
       const readings = await refreshRoom(tx, workspaceId, affected, at, sources, { allowed, report: async () => {
         const reported = new Set<string>();
         const touch = reportedContact && (!last || last < cutoff);
-        // The heartbeat may precede the new token. Record when that connection first reports working.
+        // An ordinary renewal can overlap its predecessor even if the issuer minted it after the last heartbeat.
         const reconnected = repeating && connections.some(token => token.active && connected.has(accounts.get(token.userId)!)
           && !token.unavailable && token.createdAt > contact && !token.covered);
         const seen = reconnected && !trialSeatId && (!last || at > last) ? at : touch ? now : undefined;

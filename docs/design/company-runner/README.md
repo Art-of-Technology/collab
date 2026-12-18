@@ -40,13 +40,15 @@ Pass the runner ID from the token check in `src/lib/apps/auth-middleware.ts` to 
 
 The room helpers and `tests/agents/room.test.cjs` stay in `agent-seats`. CLB-1396 covers both alongside the runner changes. The lead assigns it only while no other open issue holds `agent-seats`.
 
-For [room reports](../../../content/docs/agents/runner-contract.md#report-room), `fetchSeats` rechecks each seat under lock. A pending token from an earlier refresh cannot establish a connection on its own if the runner omits it from `have`. If an unused trial's seat becomes eligible again before the report, Collab can accept a valid token listed in `have` for the active seat account. A refused report alone leaves both reassignment waits unchanged.
+For [room reports](../../../content/docs/agents/runner-contract.md#report-room), `fetchSeats` rechecks each seat under lock. A pending token from an earlier refresh cannot establish a connection on its own if the runner omits it from `have`. If an unused trial's seat becomes eligible again before the report, Collab can accept a valid token listed in `have` for the active seat account.
 
-Store each accepted figure in `AgentSeatRoom`. Keep the seat's own `room` fields at the best recent value from Q5 so existing readers, including Home and assigner notifications, keep working. In `src/lib/agent-seats.ts`, open the no-room spell (`markNoRoom` / `saysNoRoom`) only when no eligible runner has room.
+Store each accepted figure in `AgentSeatRoom`. A report can change cached room and reassignment waits only if Collab accepts a state or figure. For currently eligible seats, cache the best recent value from Q5 in the seat's `room` fields for Home and assigner notifications. A company runner's report can establish when a former seat lost room without changing its cached figure or including it in the reply.
+
+Collab normally updates `AgentRunner.lastSeenAt` when the previous heartbeat is more than a minute old, including on silent polls and refused reports. When an ordinary company runner repeats `working` within that minute, Collab records the new contact if there was a gap in token coverage. An overlapping renewal keeps the previous heartbeat even after first use.
 
 Both reassignment waits count from the last verified loss of room, even if cleanup happens later. After a trial is spent, CLB-1555 records a proven loss before a refused or silent poll can replace a working company runner's last contact. If a refused poll erased the only evidence that a runner was working at revocation, use the cleanup time for a new wait. An uninterrupted renewal or a repeated zero during the same wait preserves the original deadlines. Once room returns, the next loss starts both waits again.
 
-If a seat goes from unknown to no room, count from the event that caused the change. That can be a report of zero, `paused` or `disk_full`, or the departure of a runner with a stale figure. See `tests/agents/runner-trial.test.cjs`.
+In `src/lib/agent-seats.ts`, open the no-room spell (`markNoRoom` / `saysNoRoom`) only when no eligible runner has room. If a seat goes from unknown to no room, count from the event that caused the change. That can be a report of zero, `paused` or `disk_full`, or the departure of a runner with a stale figure. If that departure leaves a paused runner and a silent peer, both waits still start at departure. Work stays put while the peer keeps room unknown. See `tests/agents/runner-trial.test.cjs`.
 
 ### Agents pages and docs (CLB-1398)
 
@@ -107,7 +109,7 @@ Decision 25 covers pull requests and review only. Pairing a real runner and appl
 
 **Release dependency.** CLB-1553 must ship with or after CLB-1555. Criterion 5 of CLB-1555 requires removing bound trials in the seat retirement transaction.
 
-Silent polls and refused reports still update the heartbeat (`AgentRunner.lastSeenAt`) on the usual cadence without replacing saved figures. A trial's first contact cannot start or end a wait without an accepted state or room figure. Entries under `ended` do not count as capacity reports. Collab records no separate per-seat history for these polls. See [Room](#room-clb-1396) for how CLB-1555 handles a loss of capacity before the heartbeat.
+A trial's first contact cannot start or end a wait without an accepted state or room figure. Collab records no separate per-seat history for silent polls or refused reports. See [Room](#room-clb-1396) for how CLB-1555 handles a loss of capacity before the heartbeat.
 
 1. Only managers (Q2) receive `trialSeats` in the workspace runners response. Each eligible seat has an ID, name, built-in role and project. Show the workspace’s role name (`customRole`) when present. A seat with no custom role returns `null` for that field. A workspace-wide seat has a null project. CLB-1554 covers the seat picker.
 2. Send `{ code, kind: "company", trial: { seatId } }` using an ID from `trialSeats`. Omit `trial` for an ordinary company runner. The ID must be 1–128 UTF-16 code units long and contain no whitespace, NUL or unpaired surrogates. An invalid ID, a malformed trial or a trial on a personal runner returns `400`. A well-formed ID that matches no eligible seat in this workspace returns `422 trial_seat_unavailable`. Neither error consumes the pairing code.

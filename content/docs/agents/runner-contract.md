@@ -592,7 +592,7 @@ Room is the percent of allowance a seat has left on the program it would run nex
 
 | Field | Type | What it is |
 | --- | --- | --- |
-| `state` | `working`, `paused` or `disk_full` | Send the runner’s current state with every call. If the reply lists seats but none can connect, Collab keeps the previous state. |
+| `state` | `working`, `paused` or `disk_full` | Send the runner’s current state with every call. If the runner has seats but can’t connect to any of them when it reports, Collab keeps its previous state. |
 | `rooms` | list, up to 1000 entries | One entry per seat you report for. A seat appears at most once. The body as a whole stays within 64 KiB, which long names reach before 1000 entries. |
 | `seat` | text, 1 to 128 characters | The seat's `id` from `seats`. |
 | `room` | whole number, 0 to 100 | Percent of allowance left, after your own hold-back. `0` means no room: the allowance is used up, or the seat cannot run now for a reason of your own (switched off, paused, or no program signed in). Collab reads it as "its runner reports no room". |
@@ -609,7 +609,7 @@ For a one-seat trial, report room only for the selected seat before checkout. On
 - **Room reports carry only the seat ID, percentage and program name.** Keep the optional account label on checkout. Collab refuses extra keys in a room report.
 - Collab stores a figure with the time it arrived, by its own clock. Send the figures with every call: a figure at least 15 minutes old counts as unknown.
 - A seat that is retired and made again, or given another project, role or owner, starts with no figure. Send the figures with your first call after pairing.
-- Omitting both `state` and `rooms` leaves the runner’s saved state and figures unchanged.
+- If Collab accepts neither a state nor a figure, the call still counts as a check-in and leaves the saved state and figures unchanged. This includes calls that only [report a run’s program](#report-the-program-a-run-used) under `ended`.
 - A value outside the table is `400 invalid_request`, and a body over 64 KiB is `413 body_too_large`. Nothing of that call is stored and no seats are answered.
 - If a seat was retired since your last call, stop running it and delete its token as in step 5.
 
