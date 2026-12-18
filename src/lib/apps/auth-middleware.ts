@@ -121,7 +121,7 @@ export async function authenticateAppRequest(
 
     // Find the installation with this access token
     const installation = await findInstallationByAccessToken(token);
-    if (!installation || installation === 'deadline' || !installation.installedBy) {
+    if (!installation || !installation.installedBy) {
       return {
         success: false,
         error: {
@@ -333,15 +333,19 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
       where: { ...older, OR: [{ tokenExpiresAt: null }, { tokenExpiresAt: { gt: tokenExpiresAt } }] },
       select: { id: true },
     })) {
-      await tx.appToken.updateMany({ where: { id, runnerId, userId, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
+      const revokedAt = new Date();
+      expired(revokedAt);
+      await tx.appToken.updateMany({ where: { id, runnerId, userId, isRevoked: false }, data: { isRevoked: true, revokedAt } });
       return 'shorter';
     }
     validating = false;
     if (unused && !await recordFirstUse(tx)) return 'invalid';
     if (replacing) {
+      const revokedAt = new Date();
+      if (expired(revokedAt)) throw expiredDuringWrite;
       await tx.appToken.updateMany({
         where: older,
-        data: { isRevoked: true, revokedAt: new Date() },
+        data: { isRevoked: true, revokedAt },
       });
       // Roll back the retirement if the replacement expired while the write waited.
       if (expired()) throw expiredDuringWrite;
@@ -517,7 +521,7 @@ async function matchAccessToken(token: string, fingerprint: string, verified?: V
         if (appToken.runnerId) {
           const state = await adoptRunnerToken({ ...appToken, runnerId: appToken.runnerId });
           if (state === 'invalid') continue;
-          if (state === 'deadline') return 'deadline' as const;
+          if (state === 'deadline') return { installedBy: null };
           if (state === 'expired' || state === 'expiredBeforeRenewal') tokenExpiresAt = new Date(0);
         }
 

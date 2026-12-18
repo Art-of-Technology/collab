@@ -97,6 +97,24 @@ module.exports = async function runnerRenewalCases(t, {
     assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } })).state, 'working');
   });
 
+  await t.test('a used trial keeps its state when the seat owner becomes inactive', async t => {
+    const { credential, tokenId, runnerId, start } = await trialAtCheckout(t);
+    await runners.fetchSeats(credential, [tokenId], { state: 'working' });
+    await start();
+    await setTrialOwnerActive(false);
+    try {
+      const now = Date.now() + 61_000;
+      const reply = await loadRunners(renewalClock(now)).fetchSeats(credential, [tokenId], {
+        state: 'paused', rooms: [{ seat: ada.id, room: 0, program: 'test' }],
+      });
+      assert.equal(reply.seats.length, 0);
+      assert.deepEqual(Array.from(reply.refused), [ada.id]);
+      const runner = await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } });
+      assert.equal(runner.state, 'working');
+      assert.deepEqual(runner.lastSeenAt, new Date(now));
+    } finally { await setTrialOwnerActive(true); }
+  });
+
   for (const trial of [true, false]) await t.test(`a ${trial ? 'trial' : 'company runner'} omits an account disabled after reporting`, async t => {
     const { credential, tokenId, runnerId } = trial ? await trialAtCheckout(t) : await ordinaryRenewal(t, 'company').then(({ box, held, runnerId }) =>
       ({ credential: box.credential, tokenId: held.tokenId, runnerId }));
@@ -112,6 +130,46 @@ module.exports = async function runnerRenewalCases(t, {
       assert.ok(disabled);
       assert.equal(reply.seats.find(row => row.id === ada.id)?.tokenId ?? null, null);
     } finally { await status(true); }
+  });
+
+  for (const late of [0, 1]) await t.test(`a clock correction at retirement cannot revive a renewal (${late} ms late)`, async t => {
+    const { held, renew } = await ordinaryRenewal(t, 'company');
+    const pending = await renew();
+    const deadline = Date.now() + 60_000;
+    await setPendingDeadline(pending.tokenId, new Date(deadline));
+    let now = deadline - 1;
+    const auth = timedMiddleware(() => { const seen = now; now = deadline - 1; return seen; });
+    const transact = prisma.$transaction;
+    prisma.$transaction = (work, ...options) => transact.call(prisma, tx =>
+      afterRead(tx.appToken, 'updateMany', ({ data }) => {
+        if (data.updatedAt) now = deadline + late;
+      }, () => work(tx)), ...options);
+    try {
+      const result = await authenticateToken(auth, pending.token);
+      assert.equal(result.error?.code, late ? 'token_expired' : 'invalid_token');
+    } finally { prisma.$transaction = transact; }
+    const row = await prisma.appToken.findUniqueOrThrow({ where: { id: pending.tokenId } });
+    assert.deepEqual(row.updatedAt, row.createdAt);
+    assert.equal(await me(held.token), 200);
+  });
+
+  await t.test('a shorter trial renewal stays withdrawn if its deadline passes at withdrawal', async t => {
+    const { token, replace } = await trialAtCheckout(t);
+    const [pending] = (await replace())[1].seats;
+    const deadline = Date.now() + 60_000;
+    await setPendingDeadline(pending.tokenId, new Date(deadline));
+    let now = deadline - 1;
+    const auth = timedMiddleware(() => { const seen = now; now = deadline - 1; return seen; });
+    const transact = prisma.$transaction;
+    prisma.$transaction = (work, ...options) => transact.call(prisma, tx =>
+      afterRead(tx.appToken, 'findFirst', ({ where }) => {
+        if (where.OR) now = deadline + 1;
+      }, () => work(tx)), ...options);
+    try {
+      assert.equal((await authenticateToken(auth, pending.token)).error?.code, 'token_expired');
+    } finally { prisma.$transaction = transact; }
+    assert.equal((await prisma.appToken.findUniqueOrThrow({ where: { id: pending.tokenId } })).isRevoked, true);
+    assert.equal(await me(token), 200);
   });
 
   for (const fallback of [false, true]) await t.test(`an intervening renewal precludes first use (fallback ${fallback})`, async t => {

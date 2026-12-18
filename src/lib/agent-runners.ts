@@ -999,8 +999,7 @@ export async function fetchSeats(credential: string, have: string[],
       const accounts = new Map(current.map(seat => [seat.userId, seat.id]));
       const last = held.lastSeenAt;
       const contact = last && last > held.updatedAt ? last : held.updatedAt;
-      const status = report.state ?? held.state;
-      const mayReconnect = company && (!status || status === 'working');
+      const mayReconnect = company && (!report.state || report.state === 'working');
       const coverage = mayReconnect && !trialSeatId ? Prisma.sql`,
         CASE WHEN t."createdAt" > ${contact} THEN (
           SELECT range_agg(tsrange(p."createdAt", LEAST(p."revokedAt", p."tokenExpiresAt"), '[]'))
@@ -1021,24 +1020,28 @@ export async function fetchSeats(credential: string, have: string[],
         notStored.push(seat);
         return false;
       });
-      const denied = (!held.trialUsedAt || answer.length > 0) && (!!trialSeatId || seats.length > 0) && !connected.size;
+      const denied = !connected.size && (trialSeatId
+        ? !held.trialUsedAt || !allowed.has(trialSeatId) || answer.length > 0
+        : seats.length > 0);
       const state = denied ? undefined : report.state;
+      const stateChanged = state && state !== held.state;
       capacityAccepted = (!!state || rooms.length > 0) && (!trialSeatId || (!held.trialUsedAt && connected.has(trialSeatId)));
       // State applies to the runner. A refused figure still leaves its seat affected by a pause.
       const measured = new Set(rooms.map(room => room.seat));
-      const affected = [...current.filter(seat => state || measured.has(seat.id)), ...former];
+      const reportedSeats = state ? connected : measured;
+      const affected = [...current.filter(seat => stateChanged || reportedSeats.has(seat.id)), ...former];
       const sources = capacityAccepted ? await runnerRooms(tx, affected.map(row => row.id), at) : undefined;
       const readings = await refreshRoom(tx, workspaceId, affected, at, sources, { allowed, report: async () => {
         const touch = reportedContact && (!last || last < cutoff);
         // An ordinary renewal can overlap its predecessor even if the issuer minted it after the last heartbeat.
         // A state applies to the whole runner. A figure alone confirms contact only for that seat.
-        const reconnected = mayReconnect && connections.some(token => token.active && (state ? connected : measured).has(accounts.get(token.userId)!)
+        const reconnected = mayReconnect && connections.some(token => token.active && reportedSeats.has(accounts.get(token.userId)!)
           && !token.unavailable && token.createdAt > contact && !token.covered);
         const seen = reconnected && !trialSeatId && (!last || at > last) ? at : touch ? now : undefined;
         if (touch && !capacityAccepted && company) await heartbeat(tx);
         else if (state || touch || reconnected) await tx.agentRunner.update({ where: { id: runner.id }, data: {
           ...(state && { state }), ...(seen && { lastSeenAt: seen }),
-          updatedAt: (reconnected && trialSeatId) || (state && state !== held.state) ? at : held.updatedAt,
+          updatedAt: (reconnected && trialSeatId) || stateChanged ? at : held.updatedAt,
         } });
         for (const { seat: seatId, room, program } of rooms) {
           const key = { seatId, runnerId: runner.id };
