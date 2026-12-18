@@ -167,6 +167,11 @@ const currentSeatToken = Prisma.sql`${contributed(Prisma.sql`t.id`)} AND NOT EXI
 const contributes = (room: ReturnType<typeof seatRoom>, roomAt?: Date | null) =>
   room.kind === 'room' || (room.kind === 'unknown' && !!(room.live || roomAt));
 
+const replacedAtExpiry = Prisma.sql`EXISTS (
+  SELECT 1 FROM "AppToken" n WHERE n."runnerId" = t."runnerId" AND n."userId" = t."userId"
+    AND n."workspaceId" = t."workspaceId" AND n."createdAt" > t."createdAt" AND n."createdAt" >= t."tokenExpiresAt"
+)`;
+
 type LossChecks = Map<string, { latest?: { action: string; createdAt: Date }; observed?: Parameters<typeof bestRoom>[0]; withdrawn?: string }>;
 
 async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now: Date) {
@@ -201,10 +206,7 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
         AND t."createdAt" <= ${now} AND LEAST(t."revokedAt", t."tokenExpiresAt") >= t."createdAt"
         AND (cutoff.since IS NULL OR LEAST(t."revokedAt", t."tokenExpiresAt") >= LEAST(cutoff.since, GREATEST(r."lastSeenAt", r."updatedAt", f.at)))
         AND ${currentSeatToken}
-        AND (r."trialSeatId" IS NOT NULL OR t."tokenExpiresAt" <= ${now} OR NOT EXISTS (
-          SELECT 1 FROM "AppToken" n WHERE n."runnerId" = t."runnerId" AND n."userId" = t."userId"
-            AND n."workspaceId" = t."workspaceId" AND n."createdAt" > t."createdAt" AND n."createdAt" >= t."tokenExpiresAt"
-        ))
+        AND (r."trialSeatId" IS NOT NULL OR t."tokenExpiresAt" <= ${now} OR NOT ${replacedAtExpiry})
     ), connections AS (
       SELECT "seatId", id, "createdAt", at, state, "statusAt", room, "roomAt", "lastSeenAt", waiting, since FROM periods
       WHERE (since IS NULL OR at >= since) AND coverage @> tsrange(LEAST(contact, "createdAt"), "createdAt", '[]')
@@ -255,8 +257,13 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string, se
   })).map(row => [row.id, row] as const) : []);
   const silentTrials = new Set([...quiet].filter(id => statuses.get(id)?.trialSeatId));
   if (!reporting && silentTrials.has(event.runnerId)) return;
-  const history = new Map((await tx.$queryRaw<{ actorId: string; action: string; createdAt: Date }[]>`
-    SELECT DISTINCT ON ("actorId") "actorId", action, "createdAt" FROM "AppAuditLog"
+  const history = new Map((await tx.$queryRaw<{ actorId: string; action: string; createdAt: Date; unconfirmed: string[] }[]>`
+    SELECT DISTINCT ON ("actorId") "actorId", action, "createdAt", ARRAY(
+      SELECT r.id FROM "AppToken" t JOIN "AgentRunner" r ON r.id = t."runnerId"
+      WHERE a.action = 'agent_seat.no_room' AND t."workspaceId" = a."workspaceId" AND t."userId" = a."actorId"
+        AND r."trialSeatId" IS NULL AND NOT t."isRevoked" AND t."tokenExpiresAt" > ${at} AND NOT ${replacedAtExpiry}
+      GROUP BY r.id HAVING bool_and(t."updatedAt" = t."createdAt" AND t."createdAt" >= GREATEST(a."createdAt", r."lastSeenAt"))
+    ) AS unconfirmed FROM "AppAuditLog" a
     WHERE "workspaceId" = ${workspaceId} AND "actorId" = ANY(${seats.map(seat => seat.userId)})
       AND action IN ('agent_seat.no_room', 'agent_seat.room_back')
     ORDER BY "actorId", "createdAt" DESC, id DESC`).map(row => [row.actorId, row] as const));
@@ -267,19 +274,21 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string, se
   for (const seat of seats) {
     const change = changes?.get(seat.id);
     const pending = typeof change === 'object' ? change : undefined;
-    const prior = (pending && settled ? settled : before).get(seat.id)!.filter(row => !silentTrials.has(row.id));
+    const latest = history.get(seat.userId);
+    const confirmed = (row: typeof sources[number]) => !latest?.unconfirmed.includes(row.id)
+      || (row.roomAt && row.roomAt > latest.createdAt) || !contributes(runnerRoom(row, at));
+    const prior = (pending && settled ? settled : before).get(seat.id)!.filter(row => !silentTrials.has(row.id) && confirmed(row));
     const concurrentPause = pending && !statuses.get(event.runnerId)?.trialSeatId && prior.some(row => (row.usable || !row.tokens)
       && saysNoRoom(row, row.state, at) && !pending.some(old =>
         old.id === row.id && +old.updatedAt === +statuses.get(row.id)!.updatedAt && old.roomAt?.getTime() === row.roomAt?.getTime()));
     const previous = bestRoom(prior, at);
-    const latest = history.get(seat.userId);
     const available = !previous.saysNoRoom && contributes(previous.room);
     if (!available && (!reporting || previous.saysNoRoom || latest || seat.roomAt)) {
       // A committed report proves this runner contributed even if the issuer's clock was ahead.
       const withdrawn = change === 'lost' ? event.runnerId : undefined;
       priorChecks.set(seat.id, { latest, withdrawn });
     }
-    snapshots.push({ seat, prior, previous, available, latest, change, concurrentPause, pending });
+    snapshots.push({ seat, prior, previous, available, latest, change, concurrentPause, pending, confirmed });
   }
   const past = await roomLosses(tx, priorChecks, at);
   const reported = reporting ? await event.report() : undefined;
@@ -289,7 +298,8 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string, se
   const interveningChecks: LossChecks = new Map();
   for (const snapshot of snapshots) {
     const { seat, prior, available, latest, change } = snapshot;
-    const current = rows.get(seat.id)!.filter(row => row.state !== null || row.room !== null || !silentTrials.has(row.id));
+    const current = rows.get(seat.id)!.filter(row => (row.state !== null || row.room !== null || !silentTrials.has(row.id))
+      && ((reporting && row.id === event.runnerId) || snapshot.confirmed(row)));
     const connected = !reporting && current.find(row => row.id === event.runnerId && row.usable);
     if (connected && change !== 'recovered') continue;
     const next = bestRoom(current, checkedAt);
@@ -319,8 +329,12 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string, se
     const pastLoss = past.get(seat.id);
     const masked = concurrentPause && pastLoss && pending?.some(old => {
       const peer = current.find(row => row.id === old.id && row.usable);
-      return peer && saysNoRoom(peer, peer.state, at) && (peer.roomAt && peer.roomAt > pastLoss || statuses.get(peer.id)!.updatedAt > pastLoss)
-        && seatRoom({ ...old, byRunner: true, roomProgram: null }, old, pastLoss).kind === 'room';
+      if (!peer || !saysNoRoom(peer, peer.state, at)) return false;
+      const figure = peer.roomAt && peer.roomAt <= pastLoss ? peer : old;
+      const state = statuses.get(peer.id)!.updatedAt > pastLoss ? old.state : peer.state;
+      const lastSeenAt = peer.lastSeenAt && peer.lastSeenAt <= pastLoss ? peer.lastSeenAt
+        : figure.roomAt && (!old.lastSeenAt || figure.roomAt > old.lastSeenAt) ? figure.roomAt : old.lastSeenAt;
+      return seatRoom({ ...figure, byRunner: true, roomProgram: null }, { state, lastSeenAt }, pastLoss).kind === 'room';
     });
     const loss = intervening.get(seat.id) ?? (fromUnknown || staleDeparture || masked ? undefined : pastLoss);
     const newLoss = lostCapacity || staleDeparture || (!!loss && (!latest || loss > latest.createdAt));
@@ -630,9 +644,7 @@ export type SeatTokenState = { runner: string | null; fetchedAt: Date | null; ex
 type RunnerToken = { id: string; runnerId: string; userId: string; createdAt: Date; tokenExpiresAt: Date | null; unavailable: boolean };
 const runnerTokenFields = Prisma.sql`t.id, t."runnerId", t."userId", t."createdAt", t."tokenExpiresAt",
   t."isRevoked" OR EXISTS (
-    SELECT 1 FROM "AppToken" n JOIN "AgentRunner" r ON r.id = n."runnerId" AND r."trialSeatId" IS NULL
-    WHERE n."runnerId" = t."runnerId" AND n."userId" = t."userId" AND n."workspaceId" = t."workspaceId"
-      AND n."createdAt" > t."createdAt" AND n."createdAt" >= t."tokenExpiresAt"
+    SELECT 1 FROM "AgentRunner" r WHERE r.id = t."runnerId" AND r."trialSeatId" IS NULL AND ${replacedAtExpiry}
   ) AS unavailable`;
 const usableAt = (token: { tokenExpiresAt: Date | null; unavailable?: boolean; active?: boolean }, now: Date) =>
   token.active !== false && !token.unavailable && token.tokenExpiresAt !== null && token.tokenExpiresAt > now;
@@ -788,11 +800,11 @@ export async function fetchSeats(credential: string, have: string[],
       const refresh = await prepareSharedRefresh(tx, workspaceId, runner.id, seats.filter(seat => seatIds.has(seat.id)), priorRetirements);
       const now = new Date();
       const unconfirmed = ids.filter(id => !contributions.has(id)).map(id => issued.get(id)!.auditId);
-      if (unconfirmed.length) await tx.$executeRaw`
+      const marked = unconfirmed.length && await tx.$executeRaw`
         UPDATE "AppAuditLog" a SET details = a.details || '{"withdrawn":true}'::jsonb
         FROM "AppToken" t WHERE a.id = ANY(${unconfirmed}) AND a."workspaceId" = ${workspaceId}
           AND a.action = 'agent_token.created' AND a.details->>'tokenId' = t.id AND t."runnerId" = ${runner.id}
-          AND NOT t."isRevoked" AND t."updatedAt" = t."createdAt"`;
+          AND (t."isRevoked" OR t."updatedAt" = t."createdAt")`;
       const count = ids.length && (await tx.appToken.updateMany({
         where: { id: { in: ids }, runnerId: runner.id, isRevoked: false }, data: { isRevoked: true, revokedAt: now },
       })).count;
@@ -818,7 +830,7 @@ export async function fetchSeats(credential: string, have: string[],
           data: { updatedAt: returned.createdAt },
         });
       }
-      if (!count && !changes.size) return;
+      if (!count && !marked && !changes.size) return;
       for (const tokenId of ids) {
         const { seatId, peers } = issued.get(tokenId)!;
         if (!changes.has(seatId)) changes.set(seatId, peers);
@@ -1137,28 +1149,23 @@ export async function fetchSeats(credential: string, have: string[],
           current: await matchingSeats(tx, workspaceId, answer.map(row => original.get(row.id)!), priorRetirements, mine),
         }), { isolationLevel: 'RepeatableRead' });
         const eligible = new Set(current.map(row => row.id));
-        if (eligible.size < answer.length) {
-          // Personal runners still need the seat change notice.
-          answer = answer.filter(row => eligible.has(row.id) ||
-            (!company && !row.tokenId && 'problem' in row && row.problem === 'seat_changed'));
-          const omitted = [...issued].flatMap(([id, { seatId }]) => eligible.has(seatId) ? [] : [id]);
-          const claims = [...contributions].flatMap(([id, seat]) => eligible.has(seat) ? [] : [id]);
-          if (await cleanup(omitted, claims)) continue;
+        // Personal runners still need the seat change notice.
+        answer = answer.filter(row => eligible.has(row.id) ||
+          (!company && !row.tokenId && 'problem' in row && row.problem === 'seat_changed'));
+        const now = new Date();
+        const usable = new Set(tokens.filter(row => usableAt(row, now)).map(row => row.id));
+        const withheld = (id: string, seat: string) => !eligible.has(seat) || !usable.has(id);
+        const omitted = [...issued].flatMap(([id, { seatId }]) => withheld(id, seatId) ? [id] : []);
+        const lost = [...contributions].flatMap(([id, seat]) => withheld(id, seat) ? [id] : []);
+        if (omitted.length || lost.length) {
+          await cleanup(omitted, lost);
+          continue;
         }
-        if (ids.length) {
-          const now = new Date();
-          const usable = new Set(tokens.filter(row => usableAt(row, now)).map(row => row.id));
-          const lost = [...contributions.keys()].filter(id => !usable.has(id));
-          if (lost.length) {
-            await cleanup([], lost);
-            continue;
-          }
-          answer = answer.map(row => {
-            if (!row.tokenId || usable.has(row.tokenId)) return row;
-            if ('token' in row) delete row.token;
-            return { ...row, tokenId: null, expiresAt: null, problem: ('problem' in row && row.problem) || 'handoff_unavailable' };
-          });
-        }
+        answer = answer.map(row => {
+          if (!row.tokenId || usable.has(row.tokenId)) return row;
+          if ('token' in row) delete row.token;
+          return { ...row, tokenId: null, expiresAt: null, problem: ('problem' in row && row.problem) || 'handoff_unavailable' };
+        });
         break;
       }
     }
