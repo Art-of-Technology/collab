@@ -392,16 +392,18 @@ export function bestRoom(sources: RoomSource[], now: Date) {
  * its earlier life, so its work can move up to 10 minutes early; an `AgentSeat.noRoomSince` column, reset when a seat
  * is made, would be exact.
  */
-export async function markNoRoom(tx: Prisma.TransactionClient, workspaceId: string, seats: { id: string; userId: string; before: boolean; after: boolean }[], now: Date) {
+export async function markNoRoom(tx: Prisma.TransactionClient, workspaceId: string,
+  seats: { id: string; userId: string; before: boolean; after: boolean; at?: Date }[], now: Date,
+  history?: ReadonlyMap<string, { action: string; createdAt: Date }>) {
   if (!seats.length) return;
-  const last = new Map((await tx.$queryRaw<{ actorId: string; action: string; createdAt: Date }[]>`SELECT DISTINCT ON ("actorId") "actorId", "action", "createdAt" FROM "AppAuditLog"
+  const last = history ?? new Map((await tx.$queryRaw<{ actorId: string; action: string; createdAt: Date }[]>`SELECT DISTINCT ON ("actorId") "actorId", "action", "createdAt" FROM "AppAuditLog"
     WHERE "actorId" = ANY(${seats.map(seat => seat.userId)}) AND "action" IN (${NO_ROOM}, ${ROOM_BACK}) ORDER BY "actorId", "createdAt" DESC, "id" DESC`).map(row => [row.actorId, row]));
   const rows = seats.flatMap(seat => {
     const latest = last.get(seat.userId), spell = latest?.action === NO_ROOM;
     const action = seat.after ? (!spell || !seat.before) && NO_ROOM : spell && ROOM_BACK;
     // Stamped with the report's own time, which the caller takes once it holds the runner's row, and always after the
     // seat's last row: the rows are read back in the order of their times, so a report handled later is later, whatever a clock said.
-    return action ? [{ workspaceId, actorId: seat.userId, action, details: { seatId: seat.id }, createdAt: new Date(Math.max(now.getTime(), (latest?.createdAt.getTime() ?? 0) + 1)) }] : [];
+    return action ? [{ workspaceId, actorId: seat.userId, action, details: { seatId: seat.id }, createdAt: new Date(Math.max((seat.at ?? now).getTime(), (latest?.createdAt.getTime() ?? 0) + 1)) }] : [];
   });
   if (rows.length) await tx.appAuditLog.createMany({ data: rows });
 }
