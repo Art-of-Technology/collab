@@ -351,7 +351,9 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
       OR: [{ projectId: null }, { project: { workspaceId, OR: [{ isArchived: null }, { isArchived: false }] } }],
     };
     const runner = { id: runnerId, removedAt: null, ownerId: ordinary.ownerId, trialSeatId: null };
-    const eligible = { ...current.where, workspace: { agentSeats: { some: seat }, agentRunners: { some: runner } } };
+    const eligible = { ...current.where, workspace: {
+      members: { some: { userId, status: true } }, agentSeats: { some: seat }, agentRunners: { some: runner },
+    } };
     if (!await prisma.appToken.findUnique({ where: eligible, select: current.select })) return 'invalid';
     if (await expiredBeforeRenewal(prisma)) return 'expiredBeforeRenewal';
     if (!unused) return 'retry';

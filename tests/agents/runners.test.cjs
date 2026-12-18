@@ -410,7 +410,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     await prisma.$transaction(async tx => {
       await tx.$queryRaw`SELECT "id" FROM "Project" WHERE "id" = ${A} FOR UPDATE`;
       // Holding nothing, so a token is made for the seat.
-      pending = ask(mine.credential);
+      pending = post(fetchRoute.POST, mine.credential, { have: [], state: 'paused', rooms: [{ seat: mine.id, room: 0, program: 'test' }] });
       const waiting = await waitsFor('Project');
       await tx.project.update({ where: { id: A }, data: { isArchived: true } });
       assert.ok(waiting, 'the mint must wait for the project row');
@@ -418,6 +418,8 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     const [status, answer] = await pending;
     assert.equal(status, 200, JSON.stringify(answer));
     assert.deepEqual(answer.seats.map(row => [row.problem, row.tokenId]), [['seat_changed', null]]);
+    assert.deepEqual(answer.refused, [mine.id]);
+    assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id: mine.runnerId } })).state, null);
     assert.equal(await prisma.appToken.count({ where: { userId: mine.userId, isRevoked: false, tokenExpiresAt: { gt: new Date() } } }), 1, 'only the token the runner already held');
     await prisma.project.update({ where: { id: A }, data: { isArchived: false } });
   });
