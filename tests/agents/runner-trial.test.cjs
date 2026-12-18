@@ -757,6 +757,14 @@ test('one seat for a company trial', async t => {
   });
 
   const completion = { ended: [{ run: 'previous', program: 'test' }] };
+  const pendingDelivery = async (t, holder, poll) => {
+    const issued = Promise.withResolvers(), resume = Promise.withResolvers();
+    t.after(() => resume.resolve());
+    const reply = interruptDelivery(holder, poll, async () => { issued.resolve(); await resume.promise; });
+    await Promise.race([issued.promise, reply.then(() => assert.fail('expected delivery'))]);
+    return async () => { resume.resolve(); await reply; };
+  };
+
   for (const order of ['12', '21', '123', '132', '213', '231', '312', '321']) for (const company of [true, false]) await t.test(
     `${order.length} overlapping interrupted replies, company ${company}${order === '12' || order === '123' ? '' : ', order ' + order}`, async t => {
     const count = order.length;
@@ -771,21 +779,15 @@ test('one seat for a company trial', async t => {
     const pending = [];
     for (const second of [70, 90, 95].slice(0, count)) {
       setMinute(second / 60);
-      const issued = Promise.withResolvers(), resume = Promise.withResolvers();
-      t.after(() => resume.resolve());
-      const reply = interruptDelivery(holder, poll, async () => { issued.resolve(); await resume.promise; });
-      await Promise.race([issued.promise, reply.then(() => assert.fail('expected delivery'))]);
-      pending.push({ resume, reply });
+      pending.push(await pendingDelivery(t, holder, poll));
       if (second === 70) {
         setMinute(80 / 60);
         assert.equal(await issuer.revokeAgentToken({ ...input, tokenId: first.tokenId }), true);
       }
     }
     for (const [i, position] of [...order].entries()) {
-      const { resume, reply } = pending[Number(position) - 1];
       setMinute((100 + i * 10) / 60);
-      resume.resolve();
-      await reply;
+      await pending[Number(position) - 1]();
     }
     if (count === 3) assert.equal(await prisma.appToken.count({ where: { runnerId: holder.id, revokedAt: at(95 / 60) } }), 1);
     await checkDeadlines(seat, at(80 / 60), at(count === 2 ? 110 / 60 : 2));
@@ -797,6 +799,83 @@ test('one seat for a company trial', async t => {
     setMinute(3);
     await fetchFor(service, peer, [], { rooms: [{ ...room(seat), room: 0 }] });
     await checkDeadlines(seat, at(80 / 60), at(3));
+  });
+
+  for (const [retry, end] of [[3.5, 'withdraw'], [4.25, 'withdraw'], [3.5, 'renew'], [3.5, 'goodbye']]) await t.test(
+    `a peer covering the original loss keeps both waits at the last withdrawal (retry at ${retry}, ${end})`, async t => {
+    const { seat, personal, pool, input } = await sharedSeat(t, `covered loss ${retry} ${end}`, false);
+    if (end !== 'goodbye') cleanupRunner(t, pool);
+    const { service, issuer, at, setMinute } = timedRunners();
+    const [own] = (await fetchFor(service, personal, [], { rooms: [{ ...room(seat), room: 0 }] })).seats;
+    setMinute(1);
+    const [first] = (await fetchFor(service, pool, [], { state: 'working', rooms: [room(seat)] })).seats;
+    const pending = minute => {
+      setMinute(minute);
+      return pendingDelivery(t, pool, () => fetchFor(service, pool, [], completion));
+    };
+    const withdraw = await pending(2);
+    setMinute(2.5);
+    await fetchFor(service, personal, [own.tokenId], { rooms: [{ ...room(seat), room: 60 }] });
+    setMinute(3);
+    assert.equal(await issuer.revokeAgentToken({ ...input, tokenId: first.tokenId }), true);
+    const pause = async () => {
+      setMinute(4);
+      await fetchFor(service, personal, [own.tokenId], { state: 'paused' });
+    };
+    if (retry > 4) await pause();
+    const withdrawRetry = await pending(retry);
+    if (retry < 4) await pause();
+    setMinute(4.5);
+    await withdraw();
+    assert.deepEqual(await history(seat), [lostRoom(at(0)), roomBack(at(1))]);
+    setMinute(5);
+    if (end === 'renew') await service.renewRunnerTokens(input);
+    if (end === 'goodbye') await service.runnerGoodbye(pool.credential);
+    await withdrawRetry();
+    assert.deepEqual(await history(seat), [lostRoom(at(0)), roomBack(at(1)), lostRoom(at(5))]);
+    await checkDeadlines(seat, at(5), at(5));
+  });
+
+  for (const committed of [true, false]) await t.test(
+    `failed room delivery respects a report that ${committed ? 'committed without acknowledgement' : 'rolled back'}`, async t => {
+    const seat = await makeSeat(`committed room ${committed}`, 'owner', 'isolated');
+    t.after(() => seats.retireSeat({ workspaceId: seat.workspaceId, actorId: 'owner', seatId: seat.id }));
+    const peer = await otherRunner('company', undefined, seat.workspaceId), pool = await otherRunner('company', undefined, seat.workspaceId);
+    for (const box of [peer, pool]) cleanupRunner(t, box);
+    const { service, at, setMinute } = timedRunners();
+    await fetchFor(service, peer, [], { state: 'paused' });
+    setMinute(1);
+    const lost = new Error('report interrupted');
+    const transact = prisma.$transaction;
+    const where = { seatId_runnerId: { seatId: seat.id, runnerId: pool.id } };
+    const interrupt = async db => {
+      if (await db.agentSeatRoom.findUnique({ where })) {
+        prisma.$transaction = transact;
+        setMinute(2);
+        throw lost;
+      }
+    };
+    prisma.$transaction = async (work, ...options) => {
+      const result = await transact.call(prisma, async tx => {
+        const value = await work(tx);
+        if (!committed) await interrupt(tx);
+        return value;
+      }, ...options);
+      if (committed) await interrupt(prisma);
+      return result;
+    };
+    try {
+      await assert.rejects(fetchFor(service, pool, [], { state: 'working', rooms: [room(seat)] }), error => error === lost);
+    } finally { prisma.$transaction = transact; }
+    assert.equal((await prisma.agentSeatRoom.findUnique({ where }))?.room, committed ? 80 : undefined);
+    const { details } = await prisma.appAuditLog.findFirstOrThrow({ where: { workspaceId: seat.workspaceId, action: 'agent_token.created',
+      details: { path: ['runnerId'], equals: pool.id } } });
+    assert.equal('pending' in details, false);
+    assert.equal(details.withdrawn, committed ? undefined : true);
+    assert.deepEqual((await prisma.appToken.findUniqueOrThrow({ where: { id: details.tokenId } })).revokedAt, at(2));
+    assert.equal((await savedRoom(seat)).room, null);
+    assert.deepEqual(await history(seat), committed ? [lostRoom(at(0)), roomBack(at(1)), lostRoom(at(2))] : [lostRoom(at(0))]);
+    await checkDeadlines(seat, at(committed ? 2 : 0), at(2));
   });
 
   for (const [state, action] of [['paused'], ['disk_full'], ['paused', 'repeat'], ['disk_full', 'repeat'],
@@ -843,13 +922,15 @@ test('one seat for a company trial', async t => {
   });
 
   for (const company of [false, true]) for (const [change, loss] of [['renewal', 2], ['overlap', 3], ['repeat', 2], ['zero', 3], ['room', 5],
-    ['management', 2], ['repeat zero', 3], ['repeat room', 5], ['repeat pause', 3]]) await t.test(
+    ['management', 2], ['repeat zero', 3], ['repeat room', 5], ['repeat pause', 3], ['management room', 5],
+    ['failed heartbeat', 2], ['failed heartbeat then renewal', 2]]) await t.test(
     `an undelivered connection cannot supply room (${change}, company ${company})`, async t => {
     const { seat, personal, pool, input } = await sharedSeat(t, `undelivered ${change} ${company}`, false);
     cleanupRunner(t, pool);
     const { service, issuer, at, setMinute } = timedRunners();
     const [holder, peer] = company ? [pool, personal] : [personal, pool];
-    const overlap = !['renewal', 'repeat', 'management'].includes(change);
+    const heartbeat = change.startsWith('failed heartbeat');
+    const overlap = !heartbeat && !['renewal', 'repeat', 'management'].includes(change);
     const pause = { state: company ? 'paused' : 'disk_full' };
     const toZero = change.endsWith('zero') || change === 'repeat pause';
     const measured = toZero || change.endsWith('room');
@@ -861,10 +942,19 @@ test('one seat for a company trial', async t => {
     setMinute(2);
     if (!overlap) {
       await service.renewRunnerTokens({ ...input, runnerId: holder.id });
-      setMinute(3);
+      setMinute(heartbeat ? 2.5 : 3);
     }
     await interruptDelivery(holder, () => fetchFor(service, holder, [], completion), async () => {
       if (change === 'renewal') return;
+      if (heartbeat) {
+        setMinute(3.75);
+        const failed = new Error('seat selection failed');
+        const transact = prisma.$transaction;
+        prisma.$transaction = async () => { throw failed; };
+        try { await assert.rejects(fetchFor(service, holder), error => error === failed); }
+        finally { prisma.$transaction = transact; }
+        assert.deepEqual((await prisma.agentRunner.findUniqueOrThrow({ where: { id: holder.id } })).lastSeenAt, at(3.75));
+      }
       if (measured) {
         setMinute(2.5);
         await fetchFor(service, peer, [own.tokenId], change === 'repeat pause' ? pause : toZero ? zero : positive);
@@ -875,9 +965,11 @@ test('one seat for a company trial', async t => {
       }
       setMinute(4);
       if (change === 'overlap') return;
-      if (change === 'management') await service.renewRunnerTokens({ ...input, runnerId: holder.id });
-      else await fetchFor(service, peer, [own.tokenId], ['zero', 'room', 'repeat pause'].includes(change) ? pause : zero);
+      if (change === 'management' || change === 'failed heartbeat then renewal') await service.renewRunnerTokens({ ...input, runnerId: holder.id });
+      else await fetchFor(service, peer, [own.tokenId], ['zero', 'room', 'repeat pause', 'management room'].includes(change) ? pause : zero);
+      if (heartbeat) assert.deepEqual(await history(seat), [lostRoom(at(0)), roomBack(at(1)), lostRoom(at(2))]);
       setMinute(5);
+      if (change === 'management room') await service.renewRunnerTokens({ ...input, runnerId: holder.id });
     });
     const lost = at(loss), end = change === 'renewal' || change === 'overlap' ? 4 : 5;
     const events = toZero ? [lostRoom(lost)] : [lostRoom(at(0)), roomBack(at(1)), lostRoom(lost)];
@@ -887,6 +979,33 @@ test('one seat for a company trial', async t => {
     await fetchFor(service, peer, [own.tokenId], zero);
     assert.deepEqual(await history(seat), events);
     await checkDeadlines(seat, lost, at(end + 1));
+  });
+
+  for (const [disconnect, loss] of [[2.5, 3], [3.5, 5]]) await t.test(
+    `a peer reconnecting to pause only covered the loss if connected at minute three (disconnected at ${disconnect})`, async t => {
+    const { seat, pool, input } = await sharedSeat(t, `peer disconnected at ${disconnect}`, false);
+    const peer = await otherRunner('company', undefined, seat.workspaceId);
+    for (const box of [peer, pool]) cleanupRunner(t, box);
+    const { service, issuer, at, setMinute } = timedRunners();
+    await fetchFor(service, peer, [], { rooms: [{ ...room(seat), room: 60 }] });
+    setMinute(1);
+    const [first] = (await fetchFor(service, pool, [], { state: 'working', rooms: [room(seat)] })).seats;
+    setMinute(2);
+    await interruptDelivery(pool, () => fetchFor(service, pool, [], completion), async () => {
+      const renew = async () => {
+        setMinute(disconnect);
+        assert.equal((await service.renewRunnerTokens({ ...input, runnerId: peer.id })).revokedTokens, 1);
+      };
+      if (disconnect < 3) await renew();
+      setMinute(3);
+      assert.equal(await issuer.revokeAgentToken({ ...input, tokenId: first.tokenId }), true);
+      if (disconnect > 3) await renew();
+      setMinute(4);
+      await fetchFor(service, peer, [], { state: 'paused' });
+      setMinute(5);
+    });
+    assert.deepEqual(await history(seat), [lostRoom(at(loss))]);
+    await checkDeadlines(seat, at(loss), at(5));
   });
 
   for (const quiet of [false, true]) for (const persistent of [false, true]) await t.test(
