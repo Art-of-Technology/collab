@@ -179,7 +179,7 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
         CASE WHEN r.kind <> 'company' OR cutoff.observed OR (r."trialSeatId" IS NULL AND r.id = cutoff.withdrawn)
           THEN t."createdAt" ELSE GREATEST(r."updatedAt", f.at,
             CASE WHEN r."trialSeatId" IS NULL AND r.state = 'working' AND NOT cutoff.waiting THEN cutoff.since END,
-            CASE WHEN r.id IS DISTINCT FROM cutoff.unconfirmed AND (NOT cutoff.waiting OR r."lastSeenAt" > t."createdAt")
+            CASE WHEN t.id IS DISTINCT FROM cutoff.unconfirmed AND (NOT cutoff.waiting OR r."lastSeenAt" > t."createdAt")
               AND r."lastSeenAt" <= LEAST(t."revokedAt", t."tokenExpiresAt") THEN r."lastSeenAt" END) END AS contact,
         range_agg(tsrange(t."createdAt", LEAST(t."revokedAt", t."tokenExpiresAt"), '[]'))
           OVER (PARTITION BY s.id, r.id) AS coverage
@@ -227,7 +227,7 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
   return bySeat;
 }
 
-type RoomChanges = Map<string, 'lost' | 'recovered'>;
+type RoomChanges = Map<string, 'lost' | 'recovered' | { tokenId: string; createdAt: Date }>;
 
 async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
   seats: Prisma.AgentSeatGetPayload<{ select: typeof roomFields }>[],
@@ -239,11 +239,14 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
     return before;
   }
   const changes = reporting ? undefined : event.changes;
-  const quiet = new Set([...before.values()].flat()
+  const sources = [...before.values()].flat();
+  const quiet = new Set(sources
     .filter(row => row.kind === 'company' && row.state === null && row.room === null).map(row => row.id));
-  const silentTrials = new Set(quiet.size ? (await tx.agentRunner.findMany({
-    where: { workspaceId, id: { in: [...quiet] }, trialSeatId: { not: null } }, select: { id: true },
-  })).map(row => row.id) : []);
+  const ids = changes && quiet.has(event.runnerId) ? new Set(sources.map(row => row.id)) : quiet;
+  const statuses = new Map(ids.size ? (await tx.agentRunner.findMany({
+    where: { workspaceId, id: { in: [...ids] } }, select: { id: true, trialSeatId: true, updatedAt: true },
+  })).map(row => [row.id, row] as const) : []);
+  const silentTrials = new Set([...quiet].filter(id => statuses.get(id)?.trialSeatId));
   if (!reporting && silentTrials.has(event.runnerId)) return;
   const history = new Map((await tx.$queryRaw<{ actorId: string; action: string; createdAt: Date }[]>`
     SELECT DISTINCT ON ("actorId") "actorId", action, "createdAt" FROM "AppAuditLog"
@@ -255,18 +258,24 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
   for (const seat of seats) {
     // A company offer withdrawn before it contributed cannot revive the runner's old figure.
     // Check the recorded connections below for a proven loss, including a concurrent report.
-    const unconfirmed = changes && !changes.has(seat.id) ? event.runnerId : undefined;
-    const prior = before.get(seat.id)!.filter(row => !silentTrials.has(row.id)
-      && (row.id !== unconfirmed || row.kind !== 'company' || !contributes(runnerRoom(row, at))));
+    const change = changes?.get(seat.id);
+    const pending = typeof change === 'object' ? change : undefined;
+    const candidates = before.get(seat.id)!;
+    const concurrentPause = pending && quiet.has(event.runnerId) && candidates.some(row =>
+      (row.usable || !row.tokens) && (row.state === 'paused' || row.state === 'disk_full')
+      && (statuses.get(row.id)!.updatedAt > pending.createdAt || (row.roomAt && row.roomAt > pending.createdAt)));
+    const prior = candidates.filter(row => !silentTrials.has(row.id)
+      && (!pending || row.id !== event.runnerId || row.kind !== 'company'
+        || (row.state === null && row.room === null && concurrentPause)));
     const previous = bestRoom(prior, at);
     const latest = history.get(seat.userId);
     const available = !previous.saysNoRoom && contributes(previous.room);
     if (!available && (!reporting || previous.saysNoRoom || latest || seat.roomAt)) {
       // A committed report proves this runner contributed even if the issuer's clock was ahead.
-      const withdrawn = !reporting && changes?.get(seat.id) === 'lost' ? event.runnerId : undefined;
-      priorChecks.set(seat.id, { latest, withdrawn, unconfirmed });
+      const withdrawn = change === 'lost' ? event.runnerId : undefined;
+      priorChecks.set(seat.id, { latest, withdrawn, unconfirmed: pending?.tokenId });
     }
-    snapshots.push({ seat, prior, previous, available, latest });
+    snapshots.push({ seat, prior, previous, available, latest, change });
   }
   const past = await roomLosses(tx, priorChecks, at);
   const reported = reporting ? await event.report() : undefined;
@@ -275,9 +284,8 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
   const transitions = [];
   const interveningChecks: LossChecks = new Map();
   for (const snapshot of snapshots) {
-    const { seat, prior, available, latest } = snapshot;
+    const { seat, prior, available, latest, change } = snapshot;
     const current = rows.get(seat.id)!.filter(row => row.state !== null || row.room !== null || !silentTrials.has(row.id));
-    const change = changes?.get(seat.id);
     const connected = !reporting && current.find(row => row.id === event.runnerId && row.usable);
     if (connected && change !== 'recovered') continue;
     const next = bestRoom(current, checkedAt);
@@ -288,15 +296,14 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
         && !current.some(source => source.id === row.id && source.usable));
       if (gone.length) interveningChecks.set(seat.id, { latest, observed: gone });
     }
-    const previous = reporting && snapshot.previous.room.kind === 'unknown'
-      && prior.some(row => row.usable && saysNoRoom(row, row.state, at))
-      ? bestRoom(prior.filter(row => row.state !== null || row.room !== null), at)
-      : snapshot.previous;
-    transitions.push({ ...snapshot, previous, current, change, connected, next, lostCapacity });
+    const known = reporting && snapshot.previous.room.kind === 'unknown'
+      && bestRoom(prior.filter(row => row.state !== null || row.room !== null), at);
+    const previous = known && known.saysNoRoom ? known : snapshot.previous;
+    transitions.push({ ...snapshot, previous, current, connected, next, lostCapacity });
   }
   const intervening = await roomLosses(tx, interveningChecks, new Date());
   const spells = [];
-  for (const { seat, prior, previous, latest, current, change, connected, next, lostCapacity } of transitions) {
+  for (const { seat, prior, previous, latest, current, connected, next, lostCapacity } of transitions) {
     const departing = !reporting && !connected;
     const holder = departing ? prior.find(row => row.id === event.runnerId && row.usable) : undefined;
     const waiting = latest?.action === 'agent_seat.no_room';
@@ -324,7 +331,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
       await tx.agentSeat.update({ where: { id: seat.id }, data: { room, roomProgram, roomAt } });
     }
     if (departing && silent && !after) continue;
-    if (changes && (!change || !newLoss) && (departing || after) && after === waiting) continue;
+    if (changes && !newLoss && (departing || after) && after === waiting) continue;
     spells.push({ id: seat.id, userId: seat.userId, before: !newLoss && (!reporting || previous.saysNoRoom || !!loss),
       after, at: after && loss && (!waiting || newLoss) ? loss : at });
   }
@@ -750,7 +757,7 @@ export async function fetchSeats(credential: string, have: string[],
     SELECT ${claimFields} FROM "AppToken" t WHERE t."runnerId" = ${runner.id} AND t."workspaceId" = ${workspaceId}
       AND t."userId" = ANY(${seats.map(seat => seat.userId)}) ${ids ? Prisma.sql`AND t.id = ANY(${ids})` : Prisma.empty}
       ORDER BY t."createdAt" DESC` : [];
-  const issued = new Map<string, string>();
+  const issued = new Map<string, { seatId: string; createdAt: Date }>();
   const contributions = new Map<string, string>();
   let capacityAccepted = false;
   let withdrawing = false;
@@ -761,7 +768,7 @@ export async function fetchSeats(credential: string, have: string[],
       seatIds.add(trialSeatId);
     }
     const related = [...contributions].flatMap(([id, seat]) => seatIds.has(seat) ? [id] : []);
-    for (const id of ids) seatIds.add(issued.get(id)!);
+    for (const id of ids) seatIds.add(issued.get(id)!.seatId);
     if (!seatIds.size) return false;
     withdrawing = true;
     await prisma.$transaction(async tx => {
@@ -793,7 +800,12 @@ export async function fetchSeats(credential: string, have: string[],
           data: { updatedAt: returned.createdAt },
         });
       }
-      if (count || changes.size) await refresh?.(now, changes);
+      if (!count && !changes.size) return;
+      for (const tokenId of ids) {
+        const { seatId, createdAt } = issued.get(tokenId)!;
+        if (!changes.has(seatId)) changes.set(seatId, { tokenId, createdAt });
+      }
+      await refresh?.(now, changes);
     });
     withdrawing = false;
     for (const id of ids) issued.delete(id);
@@ -949,7 +961,7 @@ export async function fetchSeats(credential: string, have: string[],
                 throw new HandoffError('handoff_unavailable', 'Keep the pending renewal through commit', 503);
               }
             }
-            if (written) issued.set(written.tokenId, seat.id);
+            if (written) issued.set(written.tokenId, { seatId: seat.id, createdAt: issuedAt });
             return result?.checkedAt;
           } });
         // Expiry is set before the account lock, so a delayed renewal can have an earlier deadline.
@@ -1110,7 +1122,7 @@ export async function fetchSeats(credential: string, have: string[],
           // Personal runners also need the existing failure notice when a seat changed mid-request.
           answer = answer.filter(row => eligible.has(row.id) ||
             (!company && !row.tokenId && 'problem' in row && row.problem === 'seat_changed'));
-          const omitted = [...issued].flatMap(([id, seat]) => eligible.has(seat) ? [] : [id]);
+          const omitted = [...issued].flatMap(([id, { seatId }]) => eligible.has(seatId) ? [] : [id]);
           const claims = [...contributions].flatMap(([id, seat]) => eligible.has(seat) ? [] : [id]);
           if (await cleanup(omitted, claims)) continue;
         }
