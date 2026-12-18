@@ -625,7 +625,9 @@ Collab keeps reports separately for each runner. When several runners serve a se
 
 When evaluating a fresh figure, Collab counts a runner that never sent a `state` as working. A paused runner has no room, however new its figure is.
 
-Eligible work can move after a seat has had no room: see [When a seat has had no room for 10 minutes](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes). Keep sending `state` and the figures with every call, also while you are paused or at your cap.
+A second runner that has sent neither `state` nor a figure can leave a seat’s room unknown. Collab keeps work in place during that time. If the owner’s runner is paused, has a full disk or has a fresh zero, the second runner’s first zero preserves both existing [reassignment deadlines](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes). The owner’s runner can repeat a fresh zero before or after that report without restarting the wait, even during token renewal.
+
+Keep sending `state` and the figures with every call, also while you are paused or at your cap.
 
 Collab places work by the figure: see [Placed by room](/docs/agents/seats#placed-by-room). It shows the figure under **Agents**, **Seats**, to the seat's owner and to anyone with the **Manage agent seats and tokens** permission: see [Room on the Seats tab](/docs/agents/overview#room-on-the-seats-tab).
 
