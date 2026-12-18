@@ -1547,6 +1547,36 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     return { box, have, held, deadline, runnerId: initial.runner.id, renew: () => fetchAda(box, have) };
   };
 
+  await t.test('an empty selection followed by a failed trial recovery keeps the state', async t => {
+    const { credential, runnerId, tokenId, start } = await trialAtCheckout(t);
+    t.after(() => setTrialOwnerActive(true));
+    await start();
+    await setPendingDeadline(tokenId, new Date(Date.now() + 86_400_000));
+    const held = await runners.fetchSeats(credential, [tokenId], { state: 'working' });
+    assert.ok(held.seats[0].token);
+    await setTrialOwnerActive(false);
+    await assert.rejects(afterRead(prisma.agentSeat, 'findMany', () => setTrialOwnerActive(true),
+      () => runners.fetchSeats(credential, [], { state: 'paused', rooms: [{ seat: ada.id, room: 0, program: 'test' }] })),
+    { code: 'handoff_unavailable' });
+    assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } })).state, 'working');
+  });
+
+  for (const fallback of [false, true]) await t.test(`first use waits for a renewal in progress (fallback ${fallback})`, async t => {
+    const { held, deadline, renew } = await ordinaryRenewal(t, 'company');
+    const later = await renew(), at = new Date(deadline + 1);
+    const check = () => authenticateToken(timedMiddleware(Date.now), held.token);
+    const { pending } = await prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM "AppToken" WHERE id = ${held.tokenId} FOR UPDATE`;
+      await tx.appToken.update({ where: { id: later.tokenId }, data: { createdAt: at, updatedAt: at } });
+      const pending = fallback ? startTimeout(check) : check();
+      assert.ok(await waitsFor('AppToken'));
+      return { pending };
+    });
+    assert.equal((await pending).success, false);
+    const row = await prisma.appToken.findUniqueOrThrow({ where: { id: held.tokenId } });
+    assert.deepEqual(row.updatedAt, row.createdAt);
+  });
+
   await runnerRenewalCases(t, {
     prisma, seats, runners, ada, ben, company, personalBox, ordinaryRenewal, trialAtCheckout,
     ask, post, me, fetchAda, refuses, seatResponse, authenticateToken, goodbyeRoute,

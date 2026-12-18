@@ -283,6 +283,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
       if (gone.length) interveningChecks.set(seat.id, { latest, observed: gone });
     }
     const previous = reporting && snapshot.previous.room.kind === 'unknown' && next.saysNoRoom
+      && prior.some(row => row.id === event.runnerId && (row.state === 'paused' || row.state === 'disk_full'))
       ? bestRoom(prior.filter(row => row.id === event.runnerId || row.state !== null || row.room !== null), at)
       : snapshot.previous;
     transitions.push({ ...snapshot, previous, current, change, connected, next, lostCapacity });
@@ -299,7 +300,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
     const staleDeparture = !previous.saysNoRoom && holder && holder.roomAt && runnerRoom(holder, at).kind === 'unknown';
     const loss = intervening.get(seat.id) ?? (fromUnknown || staleDeparture ? undefined : past.get(seat.id));
     const newLoss = lostCapacity || staleDeparture || (!!loss && (!latest || loss > latest.createdAt));
-    const after = saysNoRoom || (silent && (lostCapacity || staleDeparture || !!loss)
+    const after = saysNoRoom || (silent && (lostCapacity || staleDeparture || !!loss || (waiting && previous.saysNoRoom))
       && !current.some(row => row.usable && row.roomAt && runnerRoom(row, checkedAt).kind === 'unknown')
       && bestRoom(current.filter(row => runnerRoom(row, checkedAt).kind === 'no_room'), checkedAt).saysNoRoom);
     const figure = departing && !best && after
@@ -964,6 +965,7 @@ export async function fetchSeats(credential: string, have: string[],
             answer.push(holding(kept));
             continue;
           }
+          if (trialSeatId) continue;
           kept = undefined;
         }
         answer.push({ ...holding(kept), problem: error.code });
@@ -972,6 +974,7 @@ export async function fetchSeats(credential: string, have: string[],
     return answer;
   };
   let trial;
+  let confirmState: (() => Promise<unknown>) | undefined;
   try {
     // A finished trial can report its program without preparing another seat.
     let answer = deliver ? await prepareSeats() : [];
@@ -1047,7 +1050,16 @@ export async function fetchSeats(credential: string, have: string[],
         const reconnected = company && connections.some(token => token.active && reportedSeats.has(accounts.get(token.userId)!)
           && !token.unavailable && token.createdAt > contact && !token.covered);
         const seen = reconnected && !trialSeatId && (!last || at > last) ? at : touch ? now : undefined;
-        if (touch && !capacityAccepted && company) await heartbeat(tx);
+        if (stateChanged && trialSeatId && !answer.length && !connected.size
+          && (deliver || (await trialDelivery(tx, runner.id, trialSeatId)).deliver)) {
+          // Record contact once. Apply the state only after recovery, unless another report won.
+          const lastSeenAt = last && last > at ? last : at;
+          await tx.agentRunner.update({ where: { id: runner.id }, data: { lastSeenAt, updatedAt: held.updatedAt } });
+          confirmState = () => prisma.agentRunner.updateMany({
+            where: { id: runner.id, trialSeatId, removedAt: null, lastSeenAt, state: held.state, updatedAt: held.updatedAt },
+            data: { state, updatedAt: at },
+          });
+        } else if (touch && !capacityAccepted && company) await heartbeat(tx);
         else if (state || touch || reconnected) await tx.agentRunner.update({ where: { id: runner.id }, data: {
           ...(state && { state }), ...(seen && { lastSeenAt: seen }),
           updatedAt: (reconnected && trialSeatId) || stateChanged ? at : held.updatedAt,
@@ -1115,7 +1127,13 @@ export async function fetchSeats(credential: string, have: string[],
       const prepared = answer[0];
       trial = await trialDelivery(prisma, runner.id, trialSeatId, seats[0], prepared);
       if (!trial.deliver) break;
-      if (prepared && ('problem' in prepared ? prepared.problem !== 'handoff_unavailable' : trial.tokenCurrent)) {
+      if (prepared?.tokenId && trial.tokenCurrent && confirmState) {
+        await confirmState();
+        confirmState = undefined;
+        trial = await trialDelivery(prisma, runner.id, trialSeatId, seats[0], prepared);
+        if (!trial.deliver) break;
+      }
+      if (prepared && (trial.tokenCurrent || 'problem' in prepared)) {
         if (!trial.tokenCurrent) {
           prepared.tokenId = null;
           prepared.expiresAt = null;
