@@ -4,7 +4,7 @@ import { prisma } from '@/lib/prisma';
 import { HandoffError } from '@/lib/agent-handoffs';
 import { createAgentToken } from '@/lib/agent-tokens';
 import * as capacity from '@/lib/agent-seats';
-import { bestRoom, IDLE_MS, markNoRoom, ROOM_FRESH_MS, runnerRoom, runnerRooms, seatRoom } from '@/lib/agent-seats';
+import { bestRoom, IDLE_MS, markNoRoom, ROOM_FRESH_MS, runnerRoom, runnerRooms, saysNoRoom, seatRoom } from '@/lib/agent-seats';
 import { accessOnPeople, getWorkspaceAuthority, may } from '@/lib/workspace-authority';
 
 export { HandoffError };
@@ -999,8 +999,7 @@ export async function fetchSeats(credential: string, have: string[],
       const accounts = new Map(current.map(seat => [seat.userId, seat.id]));
       const last = held.lastSeenAt;
       const contact = last && last > held.updatedAt ? last : held.updatedAt;
-      const mayReconnect = company && (!report.state || report.state === 'working');
-      const coverage = mayReconnect && !trialSeatId ? Prisma.sql`,
+      const coverage = company && !trialSeatId ? Prisma.sql`,
         CASE WHEN t."createdAt" > ${contact} THEN (
           SELECT range_agg(tsrange(p."createdAt", LEAST(p."revokedAt", p."tokenExpiresAt"), '[]'))
             @> tsrange(GREATEST(${contact}::timestamp, MIN(p."createdAt")), t."createdAt", '[]')
@@ -1022,7 +1021,7 @@ export async function fetchSeats(credential: string, have: string[],
       });
       const denied = !connected.size && (trialSeatId
         ? !held.trialUsedAt || !allowed.has(trialSeatId) || answer.length > 0
-        : seats.length > 0);
+        : seats.length > 0 || notStored.length > 0);
       const state = denied ? undefined : report.state;
       const stateChanged = state && state !== held.state;
       capacityAccepted = (!!state || rooms.length > 0) && (!trialSeatId || (!held.trialUsedAt && connected.has(trialSeatId)));
@@ -1031,11 +1030,17 @@ export async function fetchSeats(credential: string, have: string[],
       const reportedSeats = state ? connected : measured;
       const affected = [...current.filter(seat => stateChanged || reportedSeats.has(seat.id)), ...former];
       const sources = capacityAccepted ? await runnerRooms(tx, affected.map(row => row.id), at) : undefined;
-      const readings = await refreshRoom(tx, workspaceId, affected, at, sources, { allowed, report: async () => {
+      // Changing between two states without room does not end a refused seat's existing wait.
+      const changed = stateChanged ? affected.filter(seat => {
+        if (reportedSeats.has(seat.id) || !allowed.has(seat.id)) return true;
+        const prior = sources?.get(seat.id)?.find(source => source.id === runner.id);
+        return prior?.usable && !(saysNoRoom(prior, held.state, at) && saysNoRoom(prior, state, at));
+      }) : affected;
+      const readings = await refreshRoom(tx, workspaceId, changed, at, sources, { allowed, report: async () => {
         const touch = reportedContact && (!last || last < cutoff);
         // An ordinary renewal can overlap its predecessor even if the issuer minted it after the last heartbeat.
         // A state applies to the whole runner. A figure alone confirms contact only for that seat.
-        const reconnected = mayReconnect && connections.some(token => token.active && reportedSeats.has(accounts.get(token.userId)!)
+        const reconnected = company && connections.some(token => token.active && reportedSeats.has(accounts.get(token.userId)!)
           && !token.unavailable && token.createdAt > contact && !token.covered);
         const seen = reconnected && !trialSeatId && (!last || at > last) ? at : touch ? now : undefined;
         if (touch && !capacityAccepted && company) await heartbeat(tx);

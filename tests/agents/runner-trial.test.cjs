@@ -355,8 +355,8 @@ test('one seat for a company trial', async t => {
     assert.deepEqual(await seats.noRoomDue(prisma, away, new Date(now)), due);
   });
 
-  const sharedSeat = async (t, name, trial) => {
-    const seat = await makeSeat(name, 'owner', 'isolated');
+  const sharedSeat = async (t, name, trial, owner = 'owner') => {
+    const seat = await makeSeat(name, owner, 'isolated');
     const personal = await otherRunner('person', undefined, seat.workspaceId);
     const pool = await otherRunner('company', trial ? { seatId: seat.id } : undefined, seat.workspaceId);
     t.after(() => runners.runnerGoodbye(personal.credential));
@@ -949,13 +949,38 @@ test('one seat for a company trial', async t => {
     await checkDeadlines(seat, loss, new Date(now));
   });
 
-  for (const state of [undefined, 'paused', 'disk_full']) await t.test(
-    `an accepted figure preserves a refused sibling’s zero and waits${state ? ' while repeating ' + state : ''}`, async t => {
+  for (const [kind, change] of [['personal', 'archive'], ['company', 'archive'], ['company', 'inactive owner']]) await t.test(
+    `a ${kind} runner keeps its last state after a fully refused report (${change})`, async t => {
+      const member = change === 'inactive owner' && await prisma.workspaceMember.create({ data: { workspaceId: 'isolated', userId: 'member' } });
+      const { seat, personal, pool } = await sharedSeat(t, 'refused after change', false, member ? 'member' : 'owner');
+      if (member) t.after(() => prisma.workspaceMember.delete({ where: { id: member.id } }));
+      t.after(() => runners.runnerGoodbye(pool.credential));
+      const runner = kind === 'personal' ? personal : pool;
+      const { service, at, setMinute } = timedRunners();
+      const [issued] = (await service.fetchSeats(runner.credential, [], { state: 'working', rooms: [room(seat)] })).seats;
+      const changeSeat = unavailable => change === 'archive'
+        ? prisma.project.update({ where: { id: seat.projectId }, data: { isArchived: unavailable } })
+        : prisma.workspaceMember.update({ where: { id: member.id }, data: { status: !unavailable } });
+      await changeSeat(true);
+      try {
+        setMinute(2);
+        const reply = await service.fetchSeats(runner.credential, [issued.tokenId], { state: 'paused', rooms: [{ ...room(seat), room: 0 }] });
+        assert.equal(reply.seats.length, 0);
+        assert.deepEqual(Array.from(reply.refused), [seat.id]);
+        const row = await prisma.agentRunner.findUniqueOrThrow({ where: { id: runner.id } });
+        assert.equal(row.state, 'working');
+        assert.deepEqual(row.lastSeenAt, at(2));
+      } finally { await changeSeat(false); }
+    });
+
+  for (const [previous, state] of [['paused'], ['paused', 'paused'], ['disk_full', 'disk_full'],
+    ['paused', 'disk_full'], ['disk_full', 'paused'], ['working', 'paused'], ['working', 'disk_full']]) await t.test(
+    `an accepted figure preserves a refused sibling’s zero and waits${!state ? '' : state === previous ? ' while repeating ' + state : ' from ' + previous + ' to ' + state}`, async t => {
     const { seat, personal, pool } = await sharedSeat(t, `mixed report ${state}`, false);
     const peer = await makeSeat('other report', 'owner', seat.workspaceId);
     t.after(() => seats.retireSeat({ workspaceId: seat.workspaceId, actorId: 'owner', seatId: peer.id }));
     const { service, at, setMinute, Clock } = timedRunners();
-    const { seats: issued } = await service.fetchSeats(personal.credential, [], { state: state ?? 'paused', rooms: [{ ...room(seat), room: 0 }] });
+    const { seats: issued } = await service.fetchSeats(personal.credential, [], { state: previous, rooms: [{ ...room(seat), room: 0 }] });
     const zero = await savedRoom(seat), events = await history(seat);
     const lost = issued.find(row => row.id === seat.id), kept = issued.find(row => row.id === peer.id);
     await prisma.appToken.update({ where: { id: lost.tokenId }, data: { tokenExpiresAt: at(1440) } });
@@ -975,8 +1000,9 @@ test('one seat for a company trial', async t => {
     await checkDeadlines(seat, at(0), new Clock());
   });
 
-  for (const [previous, state] of [['working'], ['paused', 'working'], [undefined], ['paused'], ['disk_full']]) await t.test(
-    `a company report restores contact after a gap (previous state ${previous})${previous && previous !== 'working' && !state ? ' without resuming' : ''}`, async t => {
+  for (const [previous, state] of [['working'], ['paused', 'working'], [undefined], ['paused'], ['disk_full'],
+    ['paused', 'paused'], ['disk_full', 'disk_full']]) await t.test(
+    `a company report restores contact after a gap (previous state ${previous})${previous && previous === state ? ' repeated' : previous && previous !== 'working' && !state ? ' without resuming' : ''}`, async t => {
       const { seat, pool, input } = await sharedSeat(t, 'figure after gap', false);
       t.after(() => runners.runnerGoodbye(pool.credential));
       const { service, at, setMinute } = timedRunners();

@@ -602,7 +602,7 @@ Both `state` and `rooms` are optional. In an entry of `rooms`, all three fields 
 
 Check `refused` for the IDs of seats whose figures Collab skipped. A personal, company or trial runner can see a seat in both `seats` and `refused` if it could not connect to that seat. Collab keeps eligible figures for other seats in the same report.
 
-An accepted change to `state` applies to all the runner’s eligible seats, even those in `refused`. If you omit `state` or repeat it, Collab keeps the saved figure and any existing reassignment waits for seats listed in both `seats` and `refused`.
+Collab keeps the last accepted runner state if it cannot connect to any of the reported seats. An accepted state change applies to every eligible seat. For a seat listed in both `seats` and `refused`, Collab keeps its saved figure. Its reassignment waits continue if the state is unchanged or the seat still has no room after the change.
 
 Collab checks the connection before saving the report. If the token expires or is revoked, or if the seat account becomes inactive, the final reply may omit the token or seat. Collab keeps the state and figures it already accepted.
 
