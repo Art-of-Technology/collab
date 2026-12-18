@@ -263,8 +263,9 @@ const tokenHash = (token: string) => createHash('sha256').update(token).digest('
 const adoptedTokens = new Set<string>();
 
 /**
- * A renewal can revoke a replacement between lookup and first use. Recheck it under the same locks
- * used for pruning. Trials lock the seat account. Other runners lock the affected token rows.
+ * A renewal can invalidate a token between lookup and first use. Recheck it under the locks used
+ * for pruning. Only trial replacements lock the seat account here. Locking token rows for originals
+ * preserves checkout's lock order.
  * Cache only successful adoptions so a later request can retry a failed revocation.
  */
 async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; workspaceId: string | null; userId: string | null; tokenExpiresAt: Date | null; createdAt: Date; updatedAt: Date }) {
@@ -311,8 +312,6 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
   let validating = false;
   const result = await prisma.$transaction(async tx => {
     validating = true;
-    // Only a replacement competes with a renewal. The initial token must leave
-    // the seat account available until checkout takes its own locks in order.
     const replacing = await tx.appToken.findFirst({ where: older, select: { id: true } });
     const runner = replacing && await tx.agentRunner.findUnique({ where: { id: runnerId }, select: { trialSeatId: true } });
     const trial = runner?.trialSeatId != null;
