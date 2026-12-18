@@ -40,21 +40,21 @@ Pass the runner ID from the token check in `src/lib/apps/auth-middleware.ts` to 
 
 The room helpers and `tests/agents/room.test.cjs` stay in `agent-seats`. CLB-1396 covers both alongside the runner changes. The lead assigns it only while no other open issue holds `agent-seats`.
 
-For [room reports](../../../content/docs/agents/runner-contract.md#report-room), `fetchSeats` rechecks each seat under lock. A pending token from an earlier refresh cannot establish a connection on its own if the runner omits it from `have`. If an unused trial's seat becomes eligible again before the report, Collab can accept a valid token listed in `have` for the active seat account.
+For [room reports](../../../content/docs/agents/runner-contract.md#report-room), `fetchSeats` rechecks seats under lock. An omitted pending token cannot prove a connection. If an unused trial seat becomes eligible again, a valid `have` token for its active account can prove the connection.
 
-Store each accepted figure in `AgentSeatRoom`. A report can change cached room and reassignment waits only if Collab accepts a state or figure. For affected eligible seats, cache the figure selected by `bestRoom` in the seat's `room` fields for Home and assigner notifications.
+Save accepted figures in `AgentSeatRoom`. A report needs an accepted state or figure to change room or waits. Cache `bestRoom` for affected seats in the seat's `room` fields for Home and assigner notifications.
 
-If Collab skips a disconnected seat while preparing an ordinary company runner's reply, it uses the previous connection only to determine when the seat lost room. Even if the owner returns before Collab saves the report, the seat stays out of that reply and keeps its cached figure. Collab refuses the seat's `rooms` and `ended` entries on each poll that skips it.
+When an ordinary company poll skips a disconnected seat, use its previous connection only to date a loss. Even if the owner returns, omit that seat from the reply, preserve its cached figure and refuse its `rooms` and `ended` entries.
 
-A lone personal runner's saved figure can still count after its last token for a seat is revoked. If an accepted `paused` or `disk_full` state takes away that room, both waits start at the report even when Collab refuses the seat's new figure.
+A lone personal runner's figure can outlast its last token. If `paused` or `disk_full` takes that room away, both waits start at the report even if the new figure is refused.
 
-Collab normally updates `AgentRunner.lastSeenAt` when the previous heartbeat is more than a minute old, including on silent polls and refused reports. Within that minute, Collab records a new contact after a gap in token coverage if an ordinary company runner sends an accepted state, including a repeated pause or full disk, or an accepted figure for the reconnected seat without `state`. A figure alone leaves a pause in effect. An overlapping renewal keeps the previous heartbeat even after first use.
+Collab updates `AgentRunner.lastSeenAt` when the heartbeat is over a minute old, even on silent or refused reports. Within a minute of contact, an ordinary company runner can confirm reconnection after a gap with an accepted state (including a repeated pause or full disk) or an accepted figure for the reconnected seat. A figure alone preserves a pause. An overlapping renewal keeps the earlier heartbeat even after first use.
 
-Both reassignment waits count from the last verified loss of room, even if cleanup happens later. After a trial is spent, CLB-1555 records a proven loss before a refused or silent poll can replace a working company runner's last contact. If a refused poll erased the only evidence that a runner was working at revocation, use the cleanup time for a new wait. An uninterrupted renewal preserves the original deadlines. Once room returns, the next loss starts both waits again.
+Both waits start at the last verified loss of room. After a trial is spent, CLB-1555 records a proven loss before a silent or refused poll replaces a working company runner's last contact. Use cleanup time if a refusal erased the only evidence of work at revocation. An uninterrupted renewal preserves both deadlines. After recovery the next loss starts new waits.
 
-A check-in after token issuance can confirm that an ordinary company runner reconnected. If a later call reports only `ended` and Collab withdraws its undelivered token, count from when the last confirmed connection ended.
+Contact after issuance can confirm a company runner reconnected. If Collab withdraws an undelivered token after an `ended`-only poll, use the end of the last confirmed connection for both personal and company runners.
 
-In `src/lib/agent-seats.ts`, open the no-room spell (`markNoRoom` / `saysNoRoom`) only when no eligible runner has room. If a working runner’s zero goes stale and room becomes unknown, count from the next report of zero, `paused` or `disk_full`. A company runner that has sent neither state nor a figure can mask a paused owner’s first zero before either wait starts. If the last runner with a stale figure disconnects while the owner is paused, both waits start at that loss even if another runner is silent. They keep that start time when the owner resumes with zero. See `tests/agents/runner-trial.test.cjs`.
+In `src/lib/agent-seats.ts`, `markNoRoom` / `saysNoRoom` require no eligible runner with room. After a working runner's zero goes stale, start both waits at the next zero, `paused` or `disk_full`. A silent company runner can mask a paused owner's first zero. If the last runner with a stale figure leaves during that pause, both waits start at its departure despite a silent peer. Resuming with zero keeps those deadlines. See `tests/agents/runner-trial.test.cjs`.
 
 ### Agents pages and docs (CLB-1398)
 
@@ -113,7 +113,7 @@ Compare `runner.trial.usedAt` with the independent Stech run record after the tr
 
 Decision 25 covers pull requests and review only. Pairing a real runner and applying the migration to a shared database need separate approval.
 
-**Release dependency.** CLB-1553 must ship with or after CLB-1555. Review the two changes together before release. CLB-1553 records when personal and ordinary company runners lose capacity, including the runners sharing a seat with a trial. That timing affects reassignment even in workspaces without trials. CLB-1555 excludes used trials and their saved figures from new work and removes bound trials in the seat retirement transaction. A valid lease can still resume its existing run.
+**Release dependency.** Review and ship CLB-1553 and CLB-1555 together. CLB-1553 dates capacity losses for personal and ordinary company runners, affecting reassignment even without a trial. CLB-1555 excludes spent trials and their figures from new work and removes bound trials when retiring a seat in the same transaction. A valid lease can still resume its run.
 
 Before release, check both reporting orders with a personal runner at zero and a trial at 80% that spends its only start. The saved 80% must stop counting. A silent runner that later reports zero must keep both established deadlines.
 

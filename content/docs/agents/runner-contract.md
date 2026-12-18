@@ -623,11 +623,9 @@ Collab keeps reports separately for each runner. When several runners serve a se
 | No room | No runner is connected, or the runner has not called for 10 minutes (offline), or it said `paused` or `disk_full`, or the seat's fresh figure is `0`. |
 | Unknown | The seat is run by hand, or its runner is connected, online and working but no figure was sent or the figure is at least 15 minutes old. |
 
-When evaluating a fresh figure, Collab counts a runner that never sent a `state` as working. A paused runner has no room, however new its figure is.
+A runner with a fresh figure counts as working even before the first `state` report. A paused runner has no room. A silent second runner can leave room unknown, keeping work in place. If the owner’s runner is paused, has a full disk or has a fresh zero, the silent runner’s first zero preserves both deadlines. The owner can repeat a fresh zero before or after it, even during renewal.
 
-A second runner that has sent neither `state` nor a figure can leave a seat’s room unknown. Collab keeps work in place during that time. If the owner’s runner is paused, has a full disk or has a fresh zero, the second runner’s first zero preserves both existing [reassignment deadlines](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes). The owner’s runner can repeat a fresh zero before or after that report without restarting the wait, even during token renewal.
-
-Keep sending `state` and the figures with every call, also while you are paused or at your cap.
+Eligible work can move after a seat has had no room: see [When a seat has had no room for 10 minutes](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes). Keep sending `state` and the figures with every call, also while you are paused or at your cap.
 
 Collab places work by the figure: see [Placed by room](/docs/agents/seats#placed-by-room). It shows the figure under **Agents**, **Seats**, to the seat's owner and to anyone with the **Manage agent seats and tokens** permission: see [Room on the Seats tab](/docs/agents/overview#room-on-the-seats-tab).
 
