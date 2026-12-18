@@ -283,7 +283,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
         && !current.some(source => source.id === row.id && source.usable));
       if (gone.length) interveningChecks.set(seat.id, { latest, observed: gone });
     }
-    const previous = reporting && snapshot.previous.room.kind === 'unknown' && next.saysNoRoom
+    const previous = reporting && snapshot.previous.room.kind === 'unknown'
       && prior.some(row => row.id === event.runnerId && (row.state === 'paused' || row.state === 'disk_full'))
       ? bestRoom(prior.filter(row => row.id === event.runnerId || row.state !== null || row.room !== null), at)
       : snapshot.previous;
@@ -319,7 +319,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
       await tx.agentSeat.update({ where: { id: seat.id }, data: { room, roomProgram, roomAt } });
     }
     if (departing && silent && !after) continue;
-    if (change && !newLoss && (departing || after) && after === waiting) continue;
+    if (changes && (!change || !newLoss) && (departing || after) && after === waiting) continue;
     spells.push({ id: seat.id, userId: seat.userId, before: !newLoss && (!reporting || previous.saysNoRoom || !!loss),
       after, at: after && loss && (!waiting || newLoss) ? loss : at });
   }
@@ -1002,6 +1002,7 @@ export async function fetchSeats(credential: string, have: string[],
       const at = new Date();
       const current = await matchingSeats(tx, workspaceId, selected, priorRetirements, mine);
       const allowed = new Set(current.map(seat => seat.id));
+      const runSeatIds = trialSeatId ? [...allowed] : answer.map(row => row.id).filter(id => allowed.has(id));
       const accounts = new Map(current.map(seat => [seat.userId, seat.id]));
       const last = held.lastSeenAt;
       const contact = last && last > held.updatedAt ? last : held.updatedAt;
@@ -1074,7 +1075,7 @@ export async function fetchSeats(credential: string, have: string[],
         return measured;
       } });
       // A trial can report its own finished run after delivery stops, so check the eligible seat independently of the reply.
-      const ours = { seatId: { in: current.map(seat => seat.id) }, seat: mine, ...(trialSeatId && {
+      const ours = { seatId: { in: runSeatIds }, seat: mine, ...(trialSeatId && {
         runnerId: runner.id, workspaceId, issue: { workspaceId, projectId: current[0]?.projectId ?? undefined,
           project: { workspaceId, OR: [{ isArchived: null }, { isArchived: false }] } },
       }) };

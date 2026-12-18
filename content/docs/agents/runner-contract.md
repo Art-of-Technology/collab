@@ -606,7 +606,7 @@ An accepted state change applies to every eligible seat. For a seat listed in bo
 
 Collab checks the connection before saving the report. If the token expires or is revoked, or if the seat account becomes inactive, the final reply may omit the token or seat. Collab keeps the state and figures it already accepted.
 
-For a one-seat trial, report room only for the selected seat before checkout. After checkout, Collab refuses new figures even if it still returns the seat. If the trial needs to reconnect, Collab can accept a new `state` when the connection recovers during the same call. If the seat is ineligible at report time, Collab keeps the runner’s previous state even when the reply lists no seats.
+For a one-seat trial, report room only for the selected seat before checkout. After checkout, Collab refuses new figures even if it still returns the seat. If the trial needs to reconnect, Collab can accept a new `state` when the connection recovers during the same call.
 
 - **Room reports carry only the seat ID, percentage and program name.** Keep the optional account label on checkout. Collab refuses extra keys in a room report.
 - Collab stores a figure with the time it arrived, by its own clock. Send the figures with every call: a figure at least 15 minutes old counts as unknown.
