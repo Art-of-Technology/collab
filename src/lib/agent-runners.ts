@@ -651,9 +651,9 @@ export async function revokeProjectRunnerTokens(tx: Prisma.TransactionClient, wo
  * A trial must pass `trialDelivery` even when it skips minting. `have` lists the IDs of the tokens the runner
  * holds. Never decrypt a stored token to send it again. See docs/design/company-runner/README.md for retry rules.
  *
- * Revoking the agent's last usable token on the Agent tokens page switches it off. If the agent is switched off
- * or removed, issuance returns `paused` alongside any held token. Only a person who manages agent tokens can
- * make the seat again. A refresh never switches the agent back on.
+ * Revoking the agent's last usable token on the Agent tokens page switches it off. An inactive seat account
+ * can return `paused` without a token even when the runner lists one in `have`. Only a person who manages
+ * agent tokens can make the seat again. A refresh never switches the agent back on.
  *
  * A delayed or lost renewal must leave the held token usable until adoption or expiry. Keep at most two usable
  * tokens per runner and seat. See `adoptRunnerToken` in src/lib/apps/auth-middleware.ts for first use.
@@ -664,7 +664,7 @@ export async function revokeProjectRunnerTokens(tx: Prisma.TransactionClient, wo
  * A report also opens or ends each seat's spell without room (`markNoRoom` in
  * src/lib/agent-seats.ts), which is how Collab later knows for how long a seat has had none (CLB-780). A report may
  * also name, under `ended`, the program a run used (CLB-779). The first program stored for a run stays. Unknown
- * or ineligible run IDs go under `refusedRuns`. A heartbeat alone leaves saved figures and no-room spells unchanged.
+ * or ineligible run IDs go under `refusedRuns`. A heartbeat alone supplies no new room figure.
  */
 export async function fetchSeats(credential: string, have: string[],
   report: { state?: typeof RUNNER_STATES[number]; rooms?: { seat: string; room: number; program: string }[]; ended?: { run: string; program: string }[] } = {}) {
