@@ -17,7 +17,7 @@ const PAIRING_CAP = 50;
 export const RUNNER_TOKEN_DAYS = 30;
 /** A held token enters the renewal window with this many days left. */
 export const RUNNER_RENEW_DAYS = 7;
-/** What a runner says about itself. Anything but `working` means its seats have no room. */
+/** A paused or disk-full runner contributes no room to its seats. Other runners can still serve them. */
 export const RUNNER_STATES = ['working', 'paused', 'disk_full'] as const;
 // No 0, O, 1, I, L or U: the code is read off one screen and typed into another.
 const ALPHABET = 'ABCDEFGHJKMNPQRSTVWXYZ23456789';
@@ -470,7 +470,7 @@ export async function renewRunnerTokens(input: RunnerAction) {
  * A runner says it is going, with its credential, as its last act before its machine is deleted (decided by Cem on
  * 16 Nov 2026 on CLB-517): the tokens it fetched are revoked at once instead of at their expiry, and the credential
  * is refused from now on, so a terminal on that machine keeps nothing. A machine that is lost says nothing, which is
- * what expiry covers. The runner's seats then show no runner, and the machine that comes back pairs again.
+ * what expiry covers. Other runners keep their tokens for shared seats. A machine returning after goodbye pairs again.
  */
 export async function runnerGoodbye(credential: string) {
   const runner = await prisma.agentRunner.findUnique({ where: { credentialHash: hash(credential) }, select: { id: true, name: true, kind: true, workspaceId: true, ownerId: true, removedAt: true } });
