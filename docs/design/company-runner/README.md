@@ -40,9 +40,15 @@ Pass the runner ID from the token check in `src/lib/apps/auth-middleware.ts` to 
 
 The room helpers and `tests/agents/room.test.cjs` stay in `agent-seats`. CLB-1396 covers both alongside the runner changes. The lead assigns it only while no other open issue holds `agent-seats`.
 
-Store each report in `AgentSeatRoom`. Keep the seat's own `room` fields at the best recent value from Q5 so existing readers, including Home and assigner notifications, keep working. In `src/lib/agent-seats.ts`, open the no-room spell (`markNoRoom` / `saysNoRoom`) only when no eligible runner has room.
+For personal runners, ordinary company runners and unused trials, Collab accepts a room figure for an eligible seat if the runner has a usable token for it. A token selected earlier in the same refresh still counts for the report if it expires or is revoked before Collab stores the figure.
 
-When a seat loses its last source of room, both reassignment waits count from that loss, even if cleanup happens later. An uninterrupted renewal or a repeated zero preserves the original start time. If a report of zero, `paused` or `disk_full` changes the seat from unknown to no room, both waits start with that report. See `tests/agents/runner-trial.test.cjs`.
+The reply lists rejected figures by seat ID under `refused`, even when the seat appears in `seats` with a `problem`. If at least one seat is eligible but none passes the token check, Collab keeps the runner's previous `state` and leaves both reassignment waits unchanged.
+
+Store each accepted figure in `AgentSeatRoom`. Keep the seat's own `room` fields at the best recent value from Q5 so existing readers, including Home and assigner notifications, keep working. In `src/lib/agent-seats.ts`, open the no-room spell (`markNoRoom` / `saysNoRoom`) only when no eligible runner has room.
+
+Both reassignment waits count from the last verified loss of room, even if cleanup happens later. If a refused poll erased the only evidence that a runner was working at revocation, use the cleanup time for a new wait. An uninterrupted renewal or a repeated zero during the same wait preserves the original deadlines. Once room returns, the next loss starts both waits again.
+
+If a seat goes from unknown to no room, count from the event that caused the change. That can be a report of zero, `paused` or `disk_full`, or the departure of a runner with a stale figure. See `tests/agents/runner-trial.test.cjs`.
 
 ### Agents pages and docs (CLB-1398)
 
@@ -125,7 +131,7 @@ When a poll carries no state, room figures or ended runs, it updates the runner 
 
    A runner can lose both a renewal and the first reply after its original token expires. When the deadlines differ, Collab can issue a fresh token on the next poll, even with an empty `have`. It keeps the token with the later deadline regardless of which renewal came first. Collab checks both issuance records to confirm that the original had expired by the second reply. The renewal with the earlier deadline must still be pending. First use changes that token's stored update time, including when an ordinary runner must retry retirement. If that token was used or its status is unclear, Collab keeps both connections and defers issuance. A missing or stale ID alone never proves expiry or first use.
 
-   If issuing a replacement would discard a usable token with a later deadline than the one Collab chose to keep, Collab defers issuance even with a stale or missing ID. It never returns an unclaimed ID as held. An eligible trial uses the recovery attempts above without repeating the report. Personal and ordinary company runners get `problem: "handoff_unavailable"` on that seat with `tokenId` and `expiresAt` both null. A retry can succeed after first use of the pending renewal or the earlier expiry.
+   Collab defers issuance if a replacement would discard a usable token with a later deadline than the one it would keep. It never returns an unclaimed ID as held. If issuance is deferred and no usable token matches `have`, personal and ordinary company runners get `problem: "handoff_unavailable"` with `tokenId` and `expiresAt` both null. An eligible trial uses the recovery attempts above without repeating the report. A retry can succeed after first use of the pending renewal or the earlier expiry.
 
    An unrevoked runner token gets `401 invalid_token` at the exact deadline and `401 token_expired` after it. When all of a runner's tokens for a seat have expired, issuing a replacement keeps only the newest expired token at its original deadline. Personal and ordinary company runners also keep the newest token if it expired while an older one still works. Collab can retire the expired token on first use of the replacement or when it issues a second replacement, even if the first reply was lost. After retirement, requests with that token get `401 invalid_token`.
 
@@ -133,13 +139,13 @@ When a poll carries no state, room figures or ended runs, it updates the runner 
 
    If Collab detects that the replacement expired during the retirement write, it rolls back the retirement. If retirement commits before Collab detects expiry, the original stays retired and returns `401 invalid_token`. With equal deadlines, neither token can be used once that deadline arrives.
 
-   For ordinary company runners, Collab checks held tokens and seat eligibility in the same snapshot. It omits any seat that lost eligibility or changed owner, account or project. If a company refresh, including a trial, omits a seat after issuing a token for it, Collab revokes only that new token and rechecks any remaining seats without repeating the report.
+   For ordinary company runners, Collab checks held tokens and seat eligibility in the same snapshot. It omits any seat that lost eligibility or changed owner, account or project, including a seat retired and recreated under the same ID. If a company refresh, including a trial, omits a seat after issuing a token for it, Collab revokes only that new token and rechecks any remaining seats without repeating the report.
 
    If refresh fails on any runner, Collab waits for pending issuance to commit or roll back before attempting to revoke the tokens issued by that request. Withdrawal and the resulting capacity and wait changes commit together. If cleanup cannot complete, the caller receives the original error. See `tests/agents/runners.test.cjs`.
 
    A trial refresh also returns no seats if the seat's own project is archived, its owner is inactive or the seat was deleted. A retirement recorded after admission hides the trial from the workspace list and makes refresh return `401 runner_refused`. A replacement needs fresh admission even if it reuses the name and ID. See `tests/agents/runner-trial.test.cjs`.
 4. The workspace list shows `trial.usedAt` to everyone who can see the runner and `trial.seatId` only to managers. The seat count is one for an unused trial with an eligible seat and zero otherwise.
-5. A trial can report room only for the selected seat before checkout. The reply lists seat IDs for rejected figures under `refused`. The runner can still report the program for its own run on that eligible seat under `ended`, even when the reply lists no seats. The run's project must still be active in the same workspace, including for a workspace-wide seat. Ineligible run IDs appear in `refusedRuns`.
+5. A trial can [report room](#room-clb-1396) only for the selected seat before checkout. The runner can still report the program for its own run on that eligible seat under `ended`, even when the reply lists no seats. The run's project must still be active in the same workspace, including for a workspace-wide seat. Ineligible run IDs appear in `refusedRuns`.
 6. At the end of the trial, choose **Remove** on that runner and confirm with **Remove runner**. This disables its credential and revokes its tokens, including any pending renewal. **Renew tokens** leaves the runner connected and preserves both the selected seat and `usedAt`.
 
 Collab enforces these rules by itself. The operator-led pool test also needs Stech's independent limits for the selected company-paid account, program and single start. Confirm both controls before any sign-in.
