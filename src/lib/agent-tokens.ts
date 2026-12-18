@@ -76,13 +76,32 @@ export async function listSeatOwnerChoices(workspaceId: string) {
   };
 }
 
+async function expiredRunnerTokens(db: Pick<Prisma.TransactionClient, '$queryRaw'>, tokens: { id: string; runnerId: string | null }[], now: Date) {
+  const ids = tokens.filter(token => token.runnerId).map(token => token.id);
+  const expired = ids.length ? await db.$queryRaw<{ id: string }[]>`
+    SELECT t.id FROM "AppToken" t WHERE t.id = ANY(${ids}) AND (t."tokenExpiresAt" <= ${now} OR EXISTS (
+      SELECT 1 FROM "AppToken" n JOIN "AgentRunner" r ON r.id = n."runnerId" AND r."trialSeatId" IS NULL
+      WHERE n."runnerId" = t."runnerId" AND n."userId" = t."userId" AND n."workspaceId" = t."workspaceId"
+        AND n."createdAt" > t."createdAt" AND n."createdAt" >= t."tokenExpiresAt"
+    ))` : [];
+  return new Set(expired.map(row => row.id));
+}
+
+async function hasLiveToken(tx: Prisma.TransactionClient, appId: string, workspaceId: string, userId: string) {
+  const now = new Date();
+  const tokens = await tx.appToken.findMany({
+    where: { appId, workspaceId, userId, isRevoked: false, tokenExpiresAt: { gte: now } }, select: { id: true, runnerId: true },
+  });
+  return tokens.length > (await expiredRunnerTokens(tx, tokens, now)).size;
+}
+
 /** Unrevoked agent tokens of a workspace, or null while the agent app is not provisioned and published. */
 export async function listAgentTokens(workspaceId: string) {
   const app = await agentApp();
   if (app?.status !== 'PUBLISHED') return null;
   const tokens = await prisma.appToken.findMany({
     where: { appId: app.id, workspaceId, isRevoked: false },
-    select: { id: true, userId: true, scopes: true, createdAt: true, tokenExpiresAt: true },
+    select: { id: true, userId: true, runnerId: true, scopes: true, createdAt: true, tokenExpiresAt: true },
     orderBy: { createdAt: 'desc' },
   });
   const names = new Map((await serviceAccounts(prisma, app.id, workspaceId)).map(user => [user.id, user.name]));
@@ -103,6 +122,8 @@ export async function listAgentTokens(workspaceId: string) {
     return seat ? { id: seat.id, role: seat.role, customRole: seat.customRole?.name ?? null, project: seat.project?.name ?? null, isDefault: seat.isDefault, retired: !!seat.retiredAt,
       owner: seat.owner && personLabel(seat.owner) } : null;
   };
+  const now = new Date();
+  const expired = await expiredRunnerTokens(prisma, tokens, now);
   return tokens.map(token => ({
     id: token.id,
     name: names.get(token.userId ?? '') ?? 'Unknown',
@@ -112,7 +133,7 @@ export async function listAgentTokens(workspaceId: string) {
     access: (token.scopes.every(scope => scope.endsWith(':read')) ? 'read' : 'write') as AgentTokenAccess,
     createdAt: token.createdAt,
     expiresAt: token.tokenExpiresAt,
-    expired: !!token.tokenExpiresAt && token.tokenExpiresAt < new Date(),
+    expired: expired.has(token.id) || (!!token.tokenExpiresAt && token.tokenExpiresAt < now),
   }));
 }
 
@@ -172,7 +193,7 @@ export async function createAgentToken<S = undefined>(input: {
     const membership = await tx.workspaceMember.findUnique({
       where: { userId_workspaceId: { userId: account.id, workspaceId: input.workspaceId } }, select: { status: true },
     });
-    const live = await tx.appToken.count({ where: { appId: app.id, workspaceId: input.workspaceId, userId: account.id, isRevoked: false, tokenExpiresAt: { gte: new Date() } } });
+    const live = await hasLiveToken(tx, app.id, input.workspaceId, account.id);
     if (!membership?.status) {
       // Switched off or removed while tokens were still usable: minting must not make those work again.
       // A runner's ask never switches an agent back on, with or without tokens: that takes a person who manages them.
@@ -235,7 +256,7 @@ export async function revokeAgentToken(input: { workspaceId: string; actorId: st
     if (!updated.count) return false;
     let name: string | null = null;
     if (token.userId) {
-      const live = await tx.appToken.count({ where: { ...scope, userId: token.userId, isRevoked: false, tokenExpiresAt: { gte: new Date() } } });
+      const live = await hasLiveToken(tx, app.id, input.workspaceId, token.userId);
       // An account with no usable token left stops being an active member, in every workspace it was let into:
       // a later token with its name starts again in this workspace only.
       name = (await tx.user.findUnique({ where: { id: token.userId }, select: { name: true } }))?.name ?? null;
@@ -284,7 +305,7 @@ export async function setAgentWorkspaceAccess(input: {
     // Already let in: nothing to do. Not in: nothing to take away, so a workspace the agent never used is not found.
     if (active === input.allowed) return active;
     // A new workspace needs an account that can still act: one with a usable token.
-    if (input.allowed && !await tx.appToken.count({ where: { appId: app.id, workspaceId: input.workspaceId, userId, isRevoked: false, tokenExpiresAt: { gte: new Date() } } })) return false;
+    if (input.allowed && !await hasLiveToken(tx, app.id, input.workspaceId, userId)) return false;
     if (input.allowed) {
       await tx.workspaceMember.upsert({ where: { userId_workspaceId: key }, update: { status: true, role: 'MEMBER' }, create: { ...key, role: 'MEMBER' } });
     } else {

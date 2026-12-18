@@ -130,9 +130,9 @@ async function lockSeats(tx: Prisma.TransactionClient, ids: string[], previous?:
     return [];
   }
   // A report on another seat can overwrite the last heartbeat that dates a loss. Lock both sets in one order.
-  const rows = await tx.$queryRaw<RoomSeat[]>`
-    SELECT s.id, s."userId", s."ownerId", s."projectId", s.role, s."customRoleId", s.room, s."roomAt", s."roomProgram"
-    FROM "AgentSeat" s WHERE s."workspaceId" = ${previous.workspaceId} AND (s.id = ANY(${ids}) OR (
+  const rows = await tx.$queryRaw<(RoomSeat & { disconnected: boolean })[]>`
+    SELECT * FROM (
+      SELECT s.id, s."userId", s."ownerId", s."projectId", s.role, s."customRoleId", s.room, s."roomAt", s."roomProgram",
       s."byRunner" AND s."retiredAt" IS NULL AND s."ownerId" IS NOT NULL AND EXISTS (
         SELECT 1 FROM "AppToken" t WHERE t."runnerId" = ${previous.runnerId}
           AND t."userId" = s."userId" AND t."workspaceId" = s."workspaceId" AND ${currentSeatToken}
@@ -141,10 +141,10 @@ async function lockSeats(tx: Prisma.TransactionClient, ids: string[], previous?:
       ) AND NOT EXISTS (
         SELECT 1 FROM "AppToken" n WHERE n."runnerId" = ${previous.runnerId} AND n."userId" = s."userId"
           AND n."workspaceId" = s."workspaceId" AND NOT n."isRevoked" AND n."tokenExpiresAt" > ${new Date()}
-      )
-    )) ORDER BY s.id FOR UPDATE`;
-  const selected = new Set(ids);
-  return rows.filter(row => !selected.has(row.id));
+      ) AS disconnected
+      FROM "AgentSeat" s WHERE s."workspaceId" = ${previous.workspaceId}
+    ) seats WHERE id = ANY(${ids}) OR disconnected ORDER BY id FOR UPDATE`;
+  return rows.filter(row => row.disconnected);
 }
 
 const currentSeatToken = Prisma.sql`NOT EXISTS (
@@ -198,7 +198,7 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
             AND n."workspaceId" = t."workspaceId" AND n."createdAt" > t."createdAt" AND n."createdAt" >= t."tokenExpiresAt"
         ))
     ), connections AS (
-      SELECT "seatId", id, "createdAt", at, state, "statusAt", room, "roomAt", "lastSeenAt", waiting FROM periods
+      SELECT "seatId", id, "createdAt", at, state, "statusAt", room, "roomAt", "lastSeenAt", waiting, since FROM periods
       WHERE (since IS NULL OR at >= since) AND coverage @> tsrange(LEAST(contact, "createdAt"), "createdAt", '[]')
     ), last_connection AS (
       SELECT DISTINCT ON ("seatId", id) * FROM connections ORDER BY "seatId", id, at DESC, "createdAt" DESC
@@ -208,7 +208,8 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
         AND peer."roomAt" > loss.at - ${ROOM_FRESH_MS} * interval '1 millisecond'
         AND peer."lastSeenAt" > loss.at - ${IDLE_MS} * interval '1 millisecond'
         AND (peer.state IS NULL OR peer.state = 'working' OR (peer.room = 0 AND peer.waiting AND peer."statusAt" > loss.at))
-        AND ((peer.room = 0 AND loss.at BETWEEN peer."createdAt" AND peer.at AND (peer."roomAt" <= loss.at OR peer.waiting))
+        AND ((peer.room = 0 AND loss.at BETWEEN peer."createdAt" AND peer.at
+            AND (peer."roomAt" <= loss.at OR (peer.waiting AND peer.since < loss.at)))
           OR (peer.room > 0 AND GREATEST(peer."createdAt", peer."statusAt") <= GREATEST(loss.at, peer."roomAt")
             AND GREATEST(loss.at, peer."roomAt") < peer.at))
     ) AS "peerRoom" FROM last_connection loss WHERE loss.at <= ${now} ORDER BY loss.at DESC` : [];
@@ -1033,7 +1034,7 @@ export async function fetchSeats(credential: string, have: string[],
       // State applies to the runner. A refused figure still leaves its seat affected by a pause.
       const measured = new Set(rooms.map(room => room.seat));
       const reportedSeats = state ? connected : measured;
-      const affected = [...current.filter(seat => stateChanged || reportedSeats.has(seat.id)), ...former];
+      const affected = [...current.filter(seat => stateChanged || reportedSeats.has(seat.id)), ...former.filter(seat => !allowed.has(seat.id))];
       const sources = capacityAccepted ? await runnerRooms(tx, affected.map(row => row.id), at) : undefined;
       // Changing between two states without room does not end a refused seat's existing wait.
       const changed = stateChanged ? affected.filter(seat => {
@@ -1050,13 +1051,9 @@ export async function fetchSeats(credential: string, have: string[],
         const reconnected = company && connections.some(token => token.active && reportedSeats.has(accounts.get(token.userId)!)
           && !token.unavailable && token.createdAt > contact && !token.covered);
         const seen = reconnected && !trialSeatId && (!last || at > last) ? at : touch ? now : undefined;
-        if (stateChanged && trialSeatId && !answer.length && !connected.size
-          && (deliver || (await trialDelivery(tx, runner.id, trialSeatId)).deliver)) {
-          // Record contact once. Apply the state only after recovery, unless another report won.
-          const lastSeenAt = last && last > at ? last : at;
-          await tx.agentRunner.update({ where: { id: runner.id }, data: { lastSeenAt, updatedAt: held.updatedAt } });
+        if (stateChanged && trialSeatId && !connected.size) {
           confirmState = () => prisma.agentRunner.updateMany({
-            where: { id: runner.id, trialSeatId, removedAt: null, lastSeenAt, state: held.state, updatedAt: held.updatedAt },
+            where: { id: runner.id, trialSeatId, removedAt: null, lastSeenAt: last, state: held.state, updatedAt: held.updatedAt },
             data: { state, updatedAt: at },
           });
         } else if (touch && !capacityAccepted && company) await heartbeat(tx);

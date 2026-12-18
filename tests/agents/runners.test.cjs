@@ -943,7 +943,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
           constructor(value = now) { super(value); }
           static now() { return now; }
         }
-        const { credential, tokenId, start, renew } = await trialAtCheckout(t, Clock);
+        const { credential, runnerId, tokenId, start, renew } = await trialAtCheckout(t, Clock);
         const { run } = await start();
         if (state === 'waiting') await prisma.agentRun.update({ where: { id: run.id }, data: { state } });
         const deadline = run.leaseUntil.getTime();
@@ -964,7 +964,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
             written = await update.call(prisma.agentRun, input);
             now = deadline + 1000;
           };
-          await check({ tokenId, run, fetchSeat, beginRead, extend, offset });
+          await check({ credential, runnerId, tokenId, run, timed, fetchSeat, beginRead, extend, offset });
           return written;
         };
         try { await renew(run.id); } finally { prisma.agentRun.updateMany = update; }
@@ -1192,9 +1192,9 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
           if (phase === 'selection') now = deadline + 1;
           prisma.$transaction = (operation, ...options) => transact.call(prisma, client => {
             if (phase === 'issuance') now = deadline + 1;
-            return afterRead(client.agentRunner, 'update', () => { reports++; now = deadline + 1; }, () => operation(client));
+            return afterRead(client.agentRun, 'updateMany', () => { reports++; now = deadline + 1; }, () => operation(client));
           }, ...options);
-          pending = timed.fetchSeats(credential, keep ? [tokenId] : [], { state: 'working' });
+          pending = timed.fetchSeats(credential, keep ? [tokenId] : [], { state: 'working', ended: [{ run: 'previous', program: 'test' }] });
           assert.ok(await waitsFor('"AgentRun"'), 'refresh must wait for the uncommitted lease');
           assert.equal(reports, phase === 'selection' ? 0 : 1);
           if (!commit) throw rollback;
@@ -1204,6 +1204,8 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
         reply = await pending;
       } finally { prisma.$transaction = transact; }
       assert.equal(reports, 1);
+      assert.deepEqual(Array.from(reply.refusedRuns), ['previous']);
+      if (commit) assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } })).state, 'working');
       assert.deepEqual(await prisma.agentRun.findUniqueOrThrow({ where: { id: run.id }, select: { state: true, leaseUntil: true } }),
         { state, leaseUntil: commit ? extension : run.leaseUntil });
       assert.ok(reply.runner.trial.usedAt);
@@ -1547,6 +1549,19 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     return { box, have, held, deadline, runnerId: initial.runner.id, renew: () => fetchAda(box, have) };
   };
 
+  await testLeaseRenewal('a late extension cannot commit a pause on failed recovery', async ({
+    credential, runnerId, tokenId, run, timed, beginRead, extend,
+  }) => {
+    await setPendingDeadline(tokenId, new Date(+run.leaseUntil + 86_400_000));
+    const held = await runners.fetchSeats(credential, [tokenId], { state: 'working' });
+    assert.ok(held.seats[0].token);
+    beginRead();
+    await assert.rejects(afterRead(prisma, '$transaction', extend,
+      () => timed.fetchSeats(credential, [], { state: 'paused', rooms: [{ seat: ada.id, room: 0, program: 'test' }] })),
+    { code: 'handoff_unavailable', status: 503 });
+    assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } })).state, 'working');
+  });
+
   await t.test('an empty selection followed by a failed trial recovery keeps the state', async t => {
     const { credential, runnerId, tokenId, start } = await trialAtCheckout(t);
     t.after(() => setTrialOwnerActive(true));
@@ -1554,11 +1569,22 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     await setPendingDeadline(tokenId, new Date(Date.now() + 86_400_000));
     const held = await runners.fetchSeats(credential, [tokenId], { state: 'working' });
     assert.ok(held.seats[0].token);
-    await setTrialOwnerActive(false);
-    await assert.rejects(afterRead(prisma.agentSeat, 'findMany', () => setTrialOwnerActive(true),
-      () => runners.fetchSeats(credential, [], { state: 'paused', rooms: [{ seat: ada.id, room: 0, program: 'test' }] })),
-    { code: 'handoff_unavailable' });
-    assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } })).state, 'working');
+    const arrival = Date.now() + 1000;
+    for (const elapsed of [30_000, 61_000]) {
+      const lastSeenAt = new Date(arrival - elapsed);
+      await prisma.agentRunner.update({ where: { id: runnerId }, data: { lastSeenAt } });
+      let now = arrival;
+      const timed = loadRunners(class extends Date { constructor(value = now) { super(value); } });
+      await setTrialOwnerActive(false);
+      await assert.rejects(afterRead(prisma.agentSeat, 'findMany', () => {
+        now = arrival + 2000;
+        return setTrialOwnerActive(true);
+      }, () => timed.fetchSeats(credential, [], { state: 'paused', rooms: [{ seat: ada.id, room: 0, program: 'test' }] })),
+      { code: 'handoff_unavailable', status: 503 });
+      const current = await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } });
+      assert.equal(current.state, 'working');
+      assert.deepEqual(current.lastSeenAt, elapsed === 30_000 ? lastSeenAt : new Date(arrival));
+    }
   });
 
   for (const fallback of [false, true]) await t.test(`first use waits for a renewal in progress (fallback ${fallback})`, async t => {
