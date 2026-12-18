@@ -359,7 +359,7 @@ test('one seat for a company trial', async t => {
     }
     const issuer = loadTokens(Clock);
     const service = load('src/lib/agent-runners.ts', { ...deps, '@/lib/agent-seats': seats, '@/lib/agent-tokens': issuer }, { ...globals, Date: Clock });
-    return { service, issuer, at, setMinute(minute) { now = +at(minute); } };
+    return { service, issuer, Clock, at, setMinute(minute) { now = +at(minute); } };
   };
 
   for (const kind of ['person', 'company']) for (const figure of [false, true]) for (const recent of [false, true]) for (const pause of [false, true]) await t.test(
@@ -1754,7 +1754,9 @@ test('one seat for a company trial', async t => {
     const personal = await otherRunner('person'), pool = await otherRunner('company');
     t.after(() => runners.runnerGoodbye(pool.credential));
     t.after(() => runners.runnerGoodbye(personal.credential));
-    const own = await runners.fetchSeats(personal.credential, [], { state: 'working' });
+    const { service: peer, issuer, Clock, at, setMinute } = timedRunners();
+    const own = await peer.fetchSeats(personal.credential, [], { state: 'working' });
+    const events = await history();
     const interrupted = new Error('final read failed');
     let failed = false, pause;
     const client = prisma.$extends({ query: {
@@ -1765,18 +1767,21 @@ test('one seat for a company trial', async t => {
       },
       appToken: { async updateMany({ args, query }) {
         const unlocked = await prisma.$queryRaw`SELECT id FROM "AgentSeat" WHERE id = ${away.id} FOR UPDATE SKIP LOCKED`;
-        pause = runners.fetchSeats(personal.credential, [own.seats[0].tokenId], { state: 'paused' });
+        setMinute(2);
+        pause = peer.fetchSeats(personal.credential, [own.seats[0].tokenId], { state: 'paused' });
         if (unlocked.length) await pause;
         return query(args);
       } },
     } });
-    const service = load('src/lib/agent-runners.ts', { ...deps, '@/lib/agent-seats': seats, '@/lib/prisma': { prisma: client } }, globals);
+    const service = load('src/lib/agent-runners.ts', { ...deps, '@/lib/agent-seats': seats, '@/lib/agent-tokens': issuer,
+      '@/lib/prisma': { prisma: client } }, { ...globals, Date: Clock });
+    setMinute(1);
     await assert.rejects(service.fetchSeats(pool.credential, []), error => error === interrupted);
     await pause;
-    assert.equal(await prisma.appToken.count({ where: { runnerId: pool.id, isRevoked: false } }), 0);
-    const last = (await history()).at(-1);
-    assert.equal(last.action, 'agent_seat.no_room');
-    assert.deepEqual(await seats.noRoomDue(prisma, away), new Date(last.createdAt.getTime() + seats.NO_ROOM_MOVE_MS));
+    assert.deepEqual(await prisma.appToken.findMany({ where: { runnerId: pool.id }, select: { isRevoked: true, revokedAt: true } }),
+      [{ isRevoked: true, revokedAt: at(1) }]);
+    assert.deepEqual(await history(), [...events, { action: 'agent_seat.no_room', createdAt: at(2) }]);
+    await checkDeadlines(away, at(2), at(3));
   });
 
   await t.test('without figures a quiet renewal keeps the wait and a revoked working trial reopens it on goodbye', async t => {
