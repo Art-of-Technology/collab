@@ -346,7 +346,10 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
       select: { ownerId: true },
     });
     if (!ordinary) throw error;
-    const seat = { userId, ownerId: ordinary.ownerId ?? { not: null }, byRunner: true, retiredAt: null };
+    const seat = { userId, ownerId: ordinary.ownerId ?? { not: null }, byRunner: true, retiredAt: null,
+      owner: { OR: [{ ownedWorkspaces: { some: { id: workspaceId } } }, { workspaceMemberships: { some: { workspaceId, status: true } } }] },
+      OR: [{ projectId: null }, { project: { workspaceId, OR: [{ isArchived: null }, { isArchived: false }] } }],
+    };
     const runner = { id: runnerId, removedAt: null, ownerId: ordinary.ownerId, trialSeatId: null };
     const eligible = { ...current.where, workspace: { agentSeats: { some: seat }, agentRunners: { some: runner } } };
     if (!await prisma.appToken.findUnique({ where: eligible, select: current.select })) return 'invalid';

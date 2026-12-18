@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import { HandoffError } from '@/lib/agent-handoffs';
 import { createAgentToken } from '@/lib/agent-tokens';
+import * as capacity from '@/lib/agent-seats';
 import { bestRoom, IDLE_MS, markNoRoom, ROOM_FRESH_MS, runnerRoom, runnerRooms, seatRoom, type SeatRoom } from '@/lib/agent-seats';
 import { accessOnPeople, getWorkspaceAuthority, may } from '@/lib/workspace-authority';
 
@@ -298,10 +299,6 @@ const seatIdentity = { id: true, userId: true, ownerId: true, projectId: true } 
 type SeatIdentity = Prisma.AgentSeatGetPayload<{ select: typeof seatIdentity }>;
 const roomFields = { ...seatIdentity, room: true, roomAt: true, roomProgram: true } as const;
 
-const knownRetirements = async (db: DB, workspaceId: string) => new Set((await db.appAuditLog.findMany({
-  where: { workspaceId, action: 'agent_seat.retired' }, select: { id: true },
-})).map(row => row.id));
-
 const retirements = (tx: DB, workspaceId: string, ids: string[]) =>
   tx.$queryRaw<{ id: string; seatId: string }[]>`SELECT id, details->>'seatId' AS "seatId" FROM "AppAuditLog"
     WHERE "workspaceId" = ${workspaceId} AND action = 'agent_seat.retired' AND details->>'seatId' = ANY(${ids})`;
@@ -324,9 +321,11 @@ async function matchingSeats(db: DB, workspaceId: string, selected: SeatIdentity
 /** Capture the spell before removal or revocation. A paused runner can have no
  * cached figure even while the seat has an open spell. */
 async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: string, runnerId: string, selected?: SeatIdentity[], prior?: Set<string>) {
-  const known = selected ? prior : await knownRetirements(tx, workspaceId);
-  const linked = selected ? [] : await tx.$queryRaw<(SeatIdentity & { company: boolean })[]>`
-    SELECT s.id, s."userId", s."ownerId", s."projectId", r.kind = 'company' AS company
+  // Take the history for the linked seats in the same snapshot as their identity.
+  const linked = selected ? [] : await tx.$queryRaw<(SeatIdentity & { company: boolean; retired: string[] })[]>`
+    SELECT s.id, s."userId", s."ownerId", s."projectId", r.kind = 'company' AS company,
+      ARRAY(SELECT e.id FROM "AppAuditLog" e WHERE e."workspaceId" = s."workspaceId"
+        AND e.action = 'agent_seat.retired' AND e.details->>'seatId' = s.id) AS retired
     FROM "AgentSeat" s JOIN "AgentRunner" r ON r."workspaceId" = s."workspaceId"
     LEFT JOIN "AgentSeatRoom" f ON f."seatId" = s.id AND f."runnerId" = r.id
     WHERE r.id = ${runnerId} AND s."workspaceId" = ${workspaceId} AND s."byRunner" AND s."retiredAt" IS NULL
@@ -355,6 +354,7 @@ async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: s
     const rows = sources.get(id)!;
     return company || (rows.some(row => row.id === runnerId) && rows.some(row => row.kind === 'company'));
   }).map(row => row.id);
+  const known = selected ? prior : new Set(linked.flatMap(row => row.retired));
   const seats = await matchingSeats(tx, workspaceId, selected ?? linked, known, {
     OR: [{ id: { in: shared } }, { rooms: { some: { runnerId } }, AND: { rooms: { some: { runner: { kind: 'company' } } } } }],
   });
@@ -503,10 +503,11 @@ function eligibleSeats(workspaceId: string, ownerId: string | null, trialSeatId?
     // Keep the binding even where callers also constrain IDs from a capacity report.
     ...(trialSeatId != null && { AND: [{ id: trialSeatId }] }),
     OR: [{ projectId: null }, { project: { OR: [{ isArchived: null }, { isArchived: false }] } }],
-    ...(ownerId !== null ? { ownerId } : { owner: { OR: [
+    ...(ownerId !== null && { ownerId }),
+    owner: { OR: [
       { ownedWorkspaces: { some: { id: workspaceId } } },
       { workspaceMemberships: { some: { workspaceId, status: true } } },
-    ] } }),
+    ] },
   };
 }
 
@@ -681,10 +682,14 @@ export async function fetchSeats(credential: string, have: string[],
   const capacityReport = !!(report.state || report.rooms?.length);
   const reportedContact = !!runner.lastSeenAt && !trialSeatId && capacityReport;
   const cutoff = new Date(now.getTime() - 60_000);
-  if (!reportedContact && (!runner.lastSeenAt || runner.lastSeenAt < cutoff)) {
-    await prisma.$executeRaw`UPDATE "AgentRunner" SET "lastSeenAt" = ${now} WHERE id = ${runner.id}
+  // CLB-1555 records a proven loss before a silent or refused poll replaces the last contact.
+  const heartbeat = (db: DB) => {
+    if (company && !trialSeatId && runner.lastSeenAt && 'touchCompanyRunner' in capacity &&
+      typeof capacity.touchCompanyRunner === 'function') return capacity.touchCompanyRunner(db, workspaceId, runner.id, now, cutoff);
+    return db.$executeRaw`UPDATE "AgentRunner" SET "lastSeenAt" = ${now} WHERE id = ${runner.id}
       AND "removedAt" IS NULL AND ("lastSeenAt" IS NULL OR "lastSeenAt" < ${cutoff})`;
-  }
+  };
+  if (!reportedContact && (!runner.lastSeenAt || runner.lastSeenAt < cutoff)) await heartbeat(prisma);
 
   const deliver = !trialSeatId || (await trialDelivery(prisma, runner.id, trialSeatId)).deliver;
   const mine = eligibleSeats(workspaceId, ownerId, trialSeatId);
@@ -960,16 +965,20 @@ export async function fetchSeats(credential: string, have: string[],
         notStored.push(seat);
         return false;
       });
-      const denied = capacityReport && !held.trialUsedAt && current.length > 0 && !connected.size;
+      const denied = capacityReport && !held.trialUsedAt && (!!trialSeatId || current.length > 0) && !connected.size;
       const state = denied ? undefined : report.state;
       trialReported = !!trialSeatId && !held.trialUsedAt && connected.has(trialSeatId) && (!!state || rooms.length > 0);
       const sources = trialReported || (!trialSeatId && !denied) ? await runnerRooms(tx, [...allowed], at) : undefined;
       const readings = await refreshRoom(tx, workspaceId, current, at, sources, async () => {
         const reported = new Set<string>();
         const touch = reportedContact && (!held.lastSeenAt || held.lastSeenAt < cutoff);
-        if (state || touch) await tx.agentRunner.update({ where: { id: runner.id }, data: {
+        // The heartbeat may precede the new token. Record when that connection first reports working.
+        const reconnected = trialReported && state === 'working' && connections.some(token =>
+          !token.unavailable && token.createdAt > held.updatedAt && (!held.lastSeenAt || token.createdAt > held.lastSeenAt));
+        if (touch && denied && company) await heartbeat(tx);
+        else if (state || touch) await tx.agentRunner.update({ where: { id: runner.id }, data: {
           ...(state && { state }), ...(touch && { lastSeenAt: now }),
-          updatedAt: state && state !== held.state ? at : held.updatedAt,
+          updatedAt: reconnected || (state && state !== held.state) ? at : held.updatedAt,
         } });
         for (const { seat: seatId, room, program } of rooms) {
           reported.add(seatId);
@@ -995,26 +1004,23 @@ export async function fetchSeats(credential: string, have: string[],
       }
     });
     // Held tokens skip the mint checks. Trials check their single seat with the run below.
-    // For other company runners, check every owner again before returning any seats.
+    // For other runners, check each seat and owner again before returning any seats.
     if (!trialSeatId && answer.length) {
       const original = new Map(seats.map(seat => [seat.id, seat]));
       while (answer.length) {
         const ids = [...new Set([...contributions.keys(), ...answer.flatMap(row => row.tokenId ? [row.tokenId] : [])])];
-        const snapshot = async (db: DB) => ({
-          tokens: await readClaims(db, ids),
-          current: company ? await matchingSeats(db, workspaceId, answer.map(row => original.get(row.id)!), priorRetirements, mine) : null,
-        });
-        const { tokens, current } = company && ids.length
-          ? await prisma.$transaction(snapshot, { isolationLevel: 'RepeatableRead' })
-          : await snapshot(prisma);
-        if (current) {
-          const eligible = new Set(current.map(row => row.id));
-          if (eligible.size < answer.length) {
-            answer = answer.filter(row => eligible.has(row.id));
-            const omitted = [...issued].flatMap(([id, seat]) => eligible.has(seat) ? [] : [id]);
-            const claims = [...contributions].flatMap(([id, seat]) => eligible.has(seat) ? [] : [id]);
-            if (await cleanup(omitted, claims)) continue;
-          }
+        const { tokens, current } = await prisma.$transaction(async tx => ({
+          tokens: await readClaims(tx, ids),
+          current: await matchingSeats(tx, workspaceId, answer.map(row => original.get(row.id)!), priorRetirements, mine),
+        }), { isolationLevel: 'RepeatableRead' });
+        const eligible = new Set(current.map(row => row.id));
+        if (eligible.size < answer.length) {
+          // Personal runners also need the existing failure notice when a seat changed mid-request.
+          answer = answer.filter(row => eligible.has(row.id) ||
+            (!company && !row.tokenId && 'problem' in row && row.problem === 'seat_changed'));
+          const omitted = [...issued].flatMap(([id, seat]) => eligible.has(seat) ? [] : [id]);
+          const claims = [...contributions].flatMap(([id, seat]) => eligible.has(seat) ? [] : [id]);
+          if (await cleanup(omitted, claims)) continue;
         }
         if (ids.length) {
           const now = new Date();

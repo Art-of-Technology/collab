@@ -46,7 +46,7 @@ The reply lists rejected figures by seat ID under `refused`, even when the seat 
 
 Store each accepted figure in `AgentSeatRoom`. Keep the seat's own `room` fields at the best recent value from Q5 so existing readers, including Home and assigner notifications, keep working. In `src/lib/agent-seats.ts`, open the no-room spell (`markNoRoom` / `saysNoRoom`) only when no eligible runner has room.
 
-Both reassignment waits count from the last verified loss of room, even if cleanup happens later. If a refused poll erased the only evidence that a runner was working at revocation, use the cleanup time for a new wait. An uninterrupted renewal or a repeated zero during the same wait preserves the original deadlines. Once room returns, the next loss starts both waits again.
+Both reassignment waits count from the last verified loss of room, even if cleanup happens later. After a trial is spent, CLB-1555 records a proven loss before a refused or silent poll can replace a working company runner's last contact. If a refused poll erased the only evidence that a runner was working at revocation, use the cleanup time for a new wait. An uninterrupted renewal or a repeated zero during the same wait preserves the original deadlines. Once room returns, the next loss starts both waits again.
 
 If a seat goes from unknown to no room, count from the event that caused the change. That can be a report of zero, `paused` or `disk_full`, or the departure of a runner with a stale figure. See `tests/agents/runner-trial.test.cjs`.
 
@@ -139,7 +139,7 @@ When a poll carries no state, room figures or ended runs, it updates the runner 
 
    If Collab detects that the replacement expired during the retirement write, it rolls back the retirement. If retirement commits before Collab detects expiry, the original stays retired and returns `401 invalid_token`. With equal deadlines, neither token can be used once that deadline arrives.
 
-   For ordinary company runners, Collab checks held tokens and seat eligibility in the same snapshot. It omits any seat that lost eligibility or changed owner, account or project, including a seat retired and recreated under the same ID. If a company refresh, including a trial, omits a seat after issuing a token for it, Collab revokes only that new token and rechecks any remaining seats without repeating the report.
+   For personal and ordinary company runners, Collab checks held tokens, active owners and seat eligibility in the same snapshot. It omits any seat that lost eligibility or changed owner, account or project, including a seat retired and recreated under the same ID. If a refresh omits a seat after issuing a token for it, Collab revokes only that new token and rechecks any remaining seats without repeating the report.
 
    If refresh fails on any runner, Collab waits for pending issuance to commit or roll back before attempting to revoke the tokens issued by that request. Withdrawal and the resulting capacity and wait changes commit together. If cleanup cannot complete, the caller receives the original error. See `tests/agents/runners.test.cjs`.
 

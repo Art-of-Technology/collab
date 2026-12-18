@@ -592,13 +592,15 @@ Room is the percent of allowance a seat has left on the program it would run nex
 
 | Field | Type | What it is |
 | --- | --- | --- |
-| `state` | `working`, `paused` or `disk_full` | How the runner itself is. Collab keeps it until you send another, so send it with every call. |
+| `state` | `working`, `paused` or `disk_full` | Send the runner’s current state with every call. If the reply lists seats but none can connect, Collab keeps the previous state. |
 | `rooms` | list, up to 1000 entries | One entry per seat you report for. A seat appears at most once. The body as a whole stays within 64 KiB, which long names reach before 1000 entries. |
 | `seat` | text, 1 to 128 characters | The seat's `id`, as the answer of this call lists it. |
 | `room` | whole number, 0 to 100 | Percent of allowance left, after your own hold-back. `0` means no room: the allowance is used up, or the seat cannot run now for a reason of your own (switched off, paused, or no program signed in). Collab reads it as "its runner reports no room". |
 | `program` | text, 1 to 64 printable ASCII characters after trimming | The name of the program the seat would run next, such as `Claude Code`. Collab stores the trimmed name. |
 
 Both `state` and `rooms` are optional. In an entry of `rooms`, all three fields are required.
+
+A personal, company or trial runner can see a seat in the reply even when it has no usable connection for that seat. Collab lists that seat ID under `refused` if you report a figure for it. Collab keeps eligible figures for other seats in the same report. If the connection was valid when Collab selected it, the report still counts even if the connection is revoked while Collab saves it.
 
 - **Room reports carry only the seat ID, percentage and program name.** Keep the optional account label on checkout. Collab refuses extra keys in a room report.
 - Collab stores a figure with the time it arrived, by its own clock. Send the figures with every call: a figure at least 15 minutes old counts as unknown.
