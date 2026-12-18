@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 
 module.exports = async function runnerRenewalCases(t, {
   prisma, seats, runners, ada, ben, company, personalBox, ordinaryRenewal, trialAtCheckout, me, authenticateToken,
-  loadRunners, loadTokens, timedMiddleware, afterRead, startTimeout, tokens, setTrialOwnerActive, setPendingDeadline, lvOwner,
+  loadRunners, loadTokens, renewalClock, timedMiddleware, afterRead, startTimeout, tokens, setTrialOwnerActive, setPendingDeadline, lvOwner,
 }) {
   for (const kind of ['personal', 'company', 'trial']) await t.test(`${kind} runner: the first-use write rolls back`, async t => {
     const trial = kind === 'trial';
@@ -205,6 +205,32 @@ module.exports = async function runnerRenewalCases(t, {
     const reply = await loadRunners(Date, undefined, client).fetchSeats(box.credential, [held.tokenId]);
     assert.equal(reply.seats.find(row => row.id === held.id).tokenId, held.tokenId);
     await loadRunners(Date, undefined, client).runnerGoodbye(box.credential);
+  });
+
+  await t.test('adopting overlapping company renewals preserves the heartbeat and both offline deadlines', async t => {
+    const { box, have, held, runnerId } = await ordinaryRenewal(t, 'company');
+    const start = Date.now() + 61_000;
+    const poll = async (elapsed, ids) => {
+      const now = start + elapsed;
+      const service = loadRunners(renewalClock(now), loadTokens(renewalClock(now, now + 1)));
+      const reply = await service.fetchSeats(box.credential, ids, { state: 'working' });
+      assert.deepEqual((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } })).lastSeenAt, new Date(start));
+      return reply.seats.find(row => row.id === ada.id);
+    };
+    let previous = held;
+    for (const elapsed of [0, 20_000]) {
+      const next = await poll(elapsed, have);
+      assert.ok(next.token && next.tokenId !== previous.tokenId);
+      const auth = timedMiddleware(() => start + elapsed + 5000);
+      assert.equal((await authenticateToken(auth, next.token)).success, true);
+      assert.equal((await prisma.appToken.findUniqueOrThrow({ where: { id: previous.tokenId } })).isRevoked, true);
+      previous = next;
+    }
+    const heldIds = have.map(id => id === held.tokenId ? previous.tokenId : id);
+    assert.equal((await poll(60_000, heldIds)).tokenId, previous.tokenId);
+    const offline = new Date(start + 11 * 60_000);
+    assert.deepEqual(await seats.noRoomDue(prisma, ada, offline), new Date(start + 10 * 60_000));
+    assert.deepEqual(await seats.noRoomDue(prisma, ada, offline, seats.STARTED_MOVE_MS), new Date(start + 30 * 60_000));
   });
 };
 
