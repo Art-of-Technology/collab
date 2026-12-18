@@ -111,7 +111,9 @@ Compare `runner.trial.usedAt` with the independent Stech run record after the tr
 
 Decision 25 covers pull requests and review only. Pairing a real runner and applying the migration to a shared database need separate approval.
 
-**Release dependency.** CLB-1553 must ship with or after CLB-1555. Criterion 5 of CLB-1555 requires removing bound trials in the seat retirement transaction.
+**Release dependency.** CLB-1553 must ship with or after CLB-1555. Review the two changes together before release. CLB-1553 records when personal and ordinary company runners lose capacity, including the runners sharing a seat with a trial. That timing affects reassignment even in workspaces without trials. CLB-1555 excludes used trials and their saved figures from new work and removes bound trials in the seat retirement transaction. A valid lease can still resume its existing run.
+
+Before release, check both reporting orders with a personal runner at zero and a trial at 80% that spends its only start. The saved 80% must stop counting. A silent runner that later reports zero must keep both established deadlines.
 
 A trial's first contact cannot start or end a wait without an accepted state or room figure. Collab records no separate per-seat history for silent polls or refused reports. See [Room](#room-clb-1396) for how CLB-1555 handles a loss of capacity before the heartbeat.
 

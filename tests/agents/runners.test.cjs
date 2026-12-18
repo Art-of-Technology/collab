@@ -403,21 +403,23 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     mine.token = back;
   });
 
-  await t.test('a project archived while a token is being made leaves none behind', async () => {
+  for (const renewing of [false, true]) await t.test(
+    'a project archived while a token is being made leaves none behind' + (renewing ? ' during renewal' : ''), async () => {
     // Asked a moment ago, so the ask below only reads rows until it makes a token.
     assert.equal((await ask(mine.credential, [mine.token.tokenId]))[0], 200);
     let pending;
     await prisma.$transaction(async tx => {
       await tx.$queryRaw`SELECT "id" FROM "Project" WHERE "id" = ${A} FOR UPDATE`;
-      // Holding nothing, so a token is made for the seat.
-      pending = post(fetchRoute.POST, mine.credential, { have: [], state: 'paused', rooms: [{ seat: mine.id, room: 0, program: 'test' }] });
+      if (renewing) await prisma.appToken.update({ where: { id: mine.token.tokenId }, data: { tokenExpiresAt: new Date(Date.now() + 6 * 86_400_000) } });
+      const have = renewing ? [mine.token.tokenId] : [];
+      pending = post(fetchRoute.POST, mine.credential, { have, state: 'paused', rooms: [{ seat: mine.id, room: 0, program: 'test' }] });
       const waiting = await waitsFor('Project');
       await tx.project.update({ where: { id: A }, data: { isArchived: true } });
       assert.ok(waiting, 'the mint must wait for the project row');
     }, { timeout: 10000 });
     const [status, answer] = await pending;
     assert.equal(status, 200, JSON.stringify(answer));
-    assert.deepEqual(answer.seats.map(row => [row.problem, row.tokenId]), [['seat_changed', null]]);
+    assert.deepEqual(answer.seats.map(row => [row.problem, row.tokenId, row.expiresAt, row.token]), [['seat_changed', null, null, undefined]]);
     assert.deepEqual(answer.refused, [mine.id]);
     assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id: mine.runnerId } })).state, null);
     assert.equal(await prisma.appToken.count({ where: { userId: mine.userId, isRevoked: false, tokenExpiresAt: { gt: new Date() } } }), 1, 'only the token the runner already held');

@@ -161,11 +161,11 @@ const currentSeatToken = Prisma.sql`NOT EXISTS (
 const contributes = (room: ReturnType<typeof seatRoom>, roomAt?: Date | null) =>
   room.kind === 'room' || (room.kind === 'unknown' && !!(room.live || roomAt));
 
-type LossChecks = Map<string, { latest?: { action: string; createdAt: Date }; observed?: Parameters<typeof bestRoom>[0]; withdrawn?: string }>;
+type LossChecks = Map<string, { latest?: { action: string; createdAt: Date }; observed?: Parameters<typeof bestRoom>[0]; withdrawn?: string; unconfirmed?: string }>;
 
 async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now: Date) {
-  const cutoffs = Array.from(checks, ([id, { latest, observed, withdrawn }]) =>
-    Prisma.sql`(${id}, ${latest?.createdAt ?? null}::timestamp, ${latest?.action === 'agent_seat.no_room'}::boolean, ${!!observed}::boolean, ${withdrawn ?? null}::text)`);
+  const cutoffs = Array.from(checks, ([id, { latest, observed, withdrawn, unconfirmed }]) =>
+    Prisma.sql`(${id}, ${latest?.createdAt ?? null}::timestamp, ${latest?.action === 'agent_seat.no_room'}::boolean, ${!!observed}::boolean, ${withdrawn ?? null}::text, ${unconfirmed ?? null}::text)`);
   const losses = cutoffs.length ? await tx.$queryRaw<{
     seatId: string; id: string; at: Date; state: string | null; statusAt: Date; peerRoom: number | null;
     lastSeenAt: Date | null; room: number | null; roomAt: Date | null;
@@ -179,10 +179,11 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
         CASE WHEN r.kind <> 'company' OR cutoff.observed OR (r."trialSeatId" IS NULL AND r.id = cutoff.withdrawn)
           THEN t."createdAt" ELSE GREATEST(r."updatedAt", f.at,
             CASE WHEN r."trialSeatId" IS NULL AND r.state = 'working' AND NOT cutoff.waiting THEN cutoff.since END,
-            CASE WHEN r."lastSeenAt" <= LEAST(t."revokedAt", t."tokenExpiresAt") THEN r."lastSeenAt" END) END AS contact,
+            CASE WHEN r.id IS DISTINCT FROM cutoff.unconfirmed AND (NOT cutoff.waiting OR r."lastSeenAt" > t."createdAt")
+              AND r."lastSeenAt" <= LEAST(t."revokedAt", t."tokenExpiresAt") THEN r."lastSeenAt" END) END AS contact,
         range_agg(tsrange(t."createdAt", LEAST(t."revokedAt", t."tokenExpiresAt"), '[]'))
           OVER (PARTITION BY s.id, r.id) AS coverage
-      FROM (VALUES ${Prisma.join(cutoffs)}) cutoff(id, since, waiting, observed, withdrawn)
+      FROM (VALUES ${Prisma.join(cutoffs)}) cutoff(id, since, waiting, observed, withdrawn, unconfirmed)
       JOIN "AgentSeat" s ON s.id = cutoff.id
       JOIN "AppToken" t ON t."userId" = s."userId" AND t."workspaceId" = s."workspaceId"
       JOIN "AgentRunner" r ON r.id = t."runnerId" AND r."workspaceId" = s."workspaceId"
@@ -252,14 +253,18 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
   const snapshots = [];
   const priorChecks: LossChecks = new Map();
   for (const seat of seats) {
-    const prior = before.get(seat.id)!.filter(row => !silentTrials.has(row.id));
+    // A company offer withdrawn before it contributed cannot revive the runner's old figure.
+    // Check the recorded connections below for a proven loss, including a concurrent report.
+    const unconfirmed = changes && !changes.has(seat.id) ? event.runnerId : undefined;
+    const prior = before.get(seat.id)!.filter(row => !silentTrials.has(row.id)
+      && (row.id !== unconfirmed || row.kind !== 'company' || !contributes(runnerRoom(row, at))));
     const previous = bestRoom(prior, at);
     const latest = history.get(seat.userId);
     const available = !previous.saysNoRoom && contributes(previous.room);
     if (!available && (!reporting || previous.saysNoRoom || latest || seat.roomAt)) {
       // A committed report proves this runner contributed even if the issuer's clock was ahead.
       const withdrawn = !reporting && changes?.get(seat.id) === 'lost' ? event.runnerId : undefined;
-      priorChecks.set(seat.id, { latest, withdrawn });
+      priorChecks.set(seat.id, { latest, withdrawn, unconfirmed });
     }
     snapshots.push({ seat, prior, previous, available, latest });
   }
@@ -284,8 +289,8 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
       if (gone.length) interveningChecks.set(seat.id, { latest, observed: gone });
     }
     const previous = reporting && snapshot.previous.room.kind === 'unknown'
-      && prior.some(row => row.id === event.runnerId && (row.state === 'paused' || row.state === 'disk_full'))
-      ? bestRoom(prior.filter(row => row.id === event.runnerId || row.state !== null || row.room !== null), at)
+      && prior.some(row => row.usable && saysNoRoom(row, row.state, at))
+      ? bestRoom(prior.filter(row => row.state !== null || row.room !== null), at)
       : snapshot.previous;
     transitions.push({ ...snapshot, previous, current, change, connected, next, lostCapacity });
   }
@@ -969,7 +974,7 @@ export async function fetchSeats(credential: string, have: string[],
           if (trialSeatId) continue;
           kept = undefined;
         }
-        answer.push({ ...holding(kept), problem: error.code });
+        answer.push({ ...holding(error.code === 'seat_changed' ? undefined : kept), problem: error.code });
       }
     }
     return answer;
