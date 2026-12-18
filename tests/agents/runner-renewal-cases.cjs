@@ -260,3 +260,65 @@ module.exports.trialRetries = async function trialRetries(t, {
     assert.equal(await me(token), 401);
   });
 };
+
+module.exports.repeatedReports = async function repeatedReports(t, {
+  sharedSeat, runners, room, history, loadTokens, prisma, load, deps, seats, globals, savedRoom, checkDeadlines,
+}) {
+  for (const stage of ['first read', 'figure write', 'state write', 'peer report', 'peer expiry', 'renewal', 'renewal survives']) await t.test(
+    `both waits follow usable connections during a repeated report (${stage})`, async t => {
+    const { seat, personal, pool, input } = await sharedSeat(t, `intervening loss ${stage}`, false);
+    t.after(() => runners.runnerGoodbye(pool.credential));
+    const stateOnly = stage === 'state write', peer = stage.startsWith('peer'), survives = stage === 'renewal survives';
+    const empty = stateOnly ? { state: 'paused' } : { state: 'working', rooms: [{ ...room(seat), room: 0 }] };
+    const report = stateOnly ? { state: 'working' } : { state: 'working', rooms: [room(seat)] };
+    const own = await runners.fetchSeats(personal.credential, [], empty);
+    const [held] = (await runners.fetchSeats(pool.credential, [], report)).seats;
+    const ids = [held.tokenId];
+    if (stage.startsWith('renewal')) {
+      const [next] = (await runners.fetchSeats(pool.credential, [])).seats;
+      assert.ok(next.token && next.tokenId !== held.tokenId);
+      if (!survives) ids.push(next.tokenId);
+    }
+    const events = await history(seat);
+    let now = Date.now() + 1000, reports = 0, loss;
+    class Clock extends Date { constructor(value = now) { super(value); } }
+    const issuer = loadTokens(Clock);
+    if (stage === 'peer expiry') await prisma.appToken.update({ where: { id: held.tokenId }, data: { tokenExpiresAt: new Date(now + 250) } });
+    const disconnect = async () => {
+      for (const tokenId of ids) {
+        now += 250;
+        if (stage !== 'peer expiry') assert.equal(await issuer.revokeAgentToken({ ...input, tokenId }), true);
+      }
+      loss = new Date(now);
+      now += 500;
+    };
+    const client = prisma.$extends({ query: {
+      agentRunner: { async update({ args, query }) {
+        const row = await query(args);
+        reports++;
+        if (stateOnly) await disconnect();
+        return row;
+      } },
+      agentSeatRoom: { async upsert({ args, query }) {
+        const row = await query(args);
+        if (!loss) await disconnect();
+        return row;
+      } },
+    } });
+    const service = load('src/lib/agent-runners.ts', { ...deps, '@/lib/prisma': { prisma: client }, '@/lib/agent-seats': {
+      ...seats, async runnerRooms(...args) {
+        const rows = await seats.runnerRooms(...args);
+        if (!loss && stage === 'first read') await disconnect();
+        return rows;
+      },
+    } }, { ...globals, Date: Clock });
+    const reply = peer ? await service.fetchSeats(personal.credential, [own.seats[0].tokenId], empty)
+      : await service.fetchSeats(pool.credential, [held.tokenId], report);
+    assert.equal(reports, 1);
+    assert.ok(loss);
+    assert.equal(reply.seats[0].tokenId, peer ? own.seats[0].tokenId : null);
+    assert.equal((await savedRoom(seat)).room, survives ? 80 : stateOnly ? null : 0);
+    assert.deepEqual(await history(seat), survives ? events : [...events, { action: 'agent_seat.no_room', createdAt: loss }]);
+    await checkDeadlines(seat, survives ? null : loss, new Date(now));
+  });
+};

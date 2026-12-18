@@ -297,6 +297,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
     const loss = intervening.get(seat.id) ?? (fromUnknown || staleDeparture ? undefined : past.get(seat.id));
     const newLoss = lostCapacity || staleDeparture || (!!loss && (!latest || loss > latest.createdAt));
     const after = saysNoRoom || (silent && (lostCapacity || staleDeparture || !!loss)
+      && !current.some(row => row.usable && row.roomAt && runnerRoom(row, checkedAt).kind === 'unknown')
       && bestRoom(current.filter(row => runnerRoom(row, checkedAt).kind === 'no_room'), checkedAt).saysNoRoom);
     const figure = departing && !best && after
       ? current.find(row => row.usable && row.room === 0 && (row.state === 'paused' || row.state === 'disk_full')) : best;
@@ -998,8 +999,9 @@ export async function fetchSeats(credential: string, have: string[],
       const accounts = new Map(current.map(seat => [seat.userId, seat.id]));
       const last = held.lastSeenAt;
       const contact = last && last > held.updatedAt ? last : held.updatedAt;
-      const repeating = company && held.state === 'working' && report.state === 'working';
-      const coverage = repeating && !trialSeatId ? Prisma.sql`,
+      const status = report.state ?? held.state;
+      const mayReconnect = company && (!status || status === 'working');
+      const coverage = mayReconnect && !trialSeatId ? Prisma.sql`,
         CASE WHEN t."createdAt" > ${contact} THEN (
           SELECT range_agg(tsrange(p."createdAt", LEAST(p."revokedAt", p."tokenExpiresAt"), '[]'))
             @> tsrange(GREATEST(${contact}::timestamp, MIN(p."createdAt")), t."createdAt", '[]')
@@ -1023,26 +1025,26 @@ export async function fetchSeats(credential: string, have: string[],
       const state = denied ? undefined : report.state;
       capacityAccepted = (!!state || rooms.length > 0) && (!trialSeatId || (!held.trialUsedAt && connected.has(trialSeatId)));
       // State applies to the runner. A refused figure still leaves its seat affected by a pause.
-      const affected = [...current, ...former];
+      const measured = new Set(rooms.map(room => room.seat));
+      const affected = [...current.filter(seat => state || measured.has(seat.id)), ...former];
       const sources = capacityAccepted ? await runnerRooms(tx, affected.map(row => row.id), at) : undefined;
       const readings = await refreshRoom(tx, workspaceId, affected, at, sources, { allowed, report: async () => {
-        const reported = new Set<string>();
         const touch = reportedContact && (!last || last < cutoff);
         // An ordinary renewal can overlap its predecessor even if the issuer minted it after the last heartbeat.
-        const reconnected = repeating && connections.some(token => token.active && connected.has(accounts.get(token.userId)!)
+        // A state applies to the whole runner. A figure alone confirms contact only for that seat.
+        const reconnected = mayReconnect && connections.some(token => token.active && (state ? connected : measured).has(accounts.get(token.userId)!)
           && !token.unavailable && token.createdAt > contact && !token.covered);
         const seen = reconnected && !trialSeatId && (!last || at > last) ? at : touch ? now : undefined;
         if (touch && !capacityAccepted && company) await heartbeat(tx);
-        else if (state || touch) await tx.agentRunner.update({ where: { id: runner.id }, data: {
+        else if (state || touch || reconnected) await tx.agentRunner.update({ where: { id: runner.id }, data: {
           ...(state && { state }), ...(seen && { lastSeenAt: seen }),
           updatedAt: (reconnected && trialSeatId) || (state && state !== held.state) ? at : held.updatedAt,
         } });
         for (const { seat: seatId, room, program } of rooms) {
-          reported.add(seatId);
           const key = { seatId, runnerId: runner.id };
           await tx.agentSeatRoom.upsert({ where: { seatId_runnerId: key }, create: { ...key, room, program, at }, update: { room, program, at } });
         }
-        return reported;
+        return measured;
       } });
       // A trial can report its own finished run after delivery stops, so check the eligible seat independently of the reply.
       const ours = { seatId: { in: [...allowed] }, seat: mine, ...(trialSeatId && {

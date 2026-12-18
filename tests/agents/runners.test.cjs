@@ -1309,6 +1309,18 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     headers: { Authorization: `Bearer ${token}` },
   }));
 
+  for (const cached of [false, true]) for (const late of [0, 1]) await t.test(
+    `a clock correction preserves observed expiry (cached ${cached}, late by ${late} ms)`, async t => {
+      const { tokenId, token } = await trialAtCheckout(t);
+      const deadline = Date.now() + 60_000;
+      await prisma.appToken.update({ where: { id: tokenId }, data: { tokenExpiresAt: new Date(deadline) } });
+      let now = deadline - 1;
+      const timed = timedMiddleware(() => { const seen = now; now = deadline - 1; return seen; });
+      if (cached) assert.ok((await authenticateToken(timed, token)).success);
+      now = deadline + late;
+      assert.equal((await authenticateToken(timed, token)).error?.code, late ? 'token_expired' : 'invalid_token');
+    });
+
   await t.test('the runner expiry deadline also applies after adoption', async t => {
     const { tokenId, token } = await trialAtCheckout(t);
     const deadline = Date.now() + 60_000;

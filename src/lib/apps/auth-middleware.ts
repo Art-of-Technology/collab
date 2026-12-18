@@ -121,7 +121,7 @@ export async function authenticateAppRequest(
 
     // Find the installation with this access token
     const installation = await findInstallationByAccessToken(token);
-    if (!installation || !installation.installedBy) {
+    if (!installation || installation === 'deadline' || !installation.installedBy) {
       return {
         success: false,
         error: {
@@ -269,8 +269,14 @@ const adoptedTokens = new Set<string>();
  */
 async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; workspaceId: string | null; userId: string | null; tokenExpiresAt: Date | null; createdAt: Date; updatedAt: Date }) {
   const { id, runnerId, workspaceId, userId, accessToken, tokenExpiresAt } = token;
-  const expired = () => tokenExpiresAt && tokenExpiresAt <= new Date();
-  if (expired()) return 'expired';
+  // Keep the first observation, even if the wall clock moves back during this request.
+  let observed: 'deadline' | 'expired' | undefined;
+  const expired = (now = new Date()) => {
+    if (tokenExpiresAt && tokenExpiresAt <= now) observed ??= +tokenExpiresAt === +now ? 'deadline' : 'expired';
+    return observed;
+  };
+  const initial = expired();
+  if (initial) return initial;
   const renewal = tokenExpiresAt && { runnerId, userId, workspaceId, createdAt: { gt: token.createdAt, gte: tokenExpiresAt },
     workspace: { agentRunners: { some: { id: runnerId, trialSeatId: null } } } };
   const expiredBeforeRenewal = (db: Pick<typeof prisma, 'appToken'>) =>
@@ -278,9 +284,10 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
   if (adoptedTokens.has(id)) {
     try {
       const elapsed = await expiredBeforeRenewal(prisma);
-      return expired() ? 'expired' : elapsed ? 'expiredBeforeRenewal' : 'current';
+      return expired() ?? (elapsed ? 'expiredBeforeRenewal' : 'current');
     } catch (error) {
-      if (expired()) return 'expired';
+      const expiry = expired();
+      if (expiry) return expiry;
       throw error;
     }
   }
@@ -290,6 +297,7 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
   const unused = token.updatedAt.getTime() === token.createdAt.getTime();
   const recordFirstUse = async (db: Pick<typeof prisma, 'appToken'>, where = current.where) => {
     const now = new Date();
+    if (expired(now)) return false;
     // A later issue can commit after the preflight. Confirm eligibility in both first-use decisions.
     const eligible = { ...where, tokenExpiresAt: tokenExpiresAt && { equals: tokenExpiresAt, gt: now },
       ...(renewal && { AND: { workspace: { systemAppTokens: { none: renewal } } } }) };
@@ -362,7 +370,8 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
     if (expired()) return 'expired';
     return await recordFirstUse(prisma, eligible) ? 'retry' : 'invalid';
   }).catch(error => ({ error }));
-  if (result === 'expired' || expired()) return 'expired';
+  const expiry = expired();
+  if (expiry) return expiry;
   if (result === 'expiredBeforeRenewal') return result;
   if (result && typeof result === 'object') throw result.error;
   if (result !== 'adopted' && result !== 'retry') return 'invalid';
@@ -508,10 +517,8 @@ async function matchAccessToken(token: string, fingerprint: string, verified?: V
         if (appToken.runnerId) {
           const state = await adoptRunnerToken({ ...appToken, runnerId: appToken.runnerId });
           if (state === 'invalid') continue;
-          if (state === 'expiredBeforeRenewal') tokenExpiresAt = new Date(0);
-          // The shared expiry check reports token_expired only for a past deadline.
-          // At the exact deadline a runner must already be refused.
-          if (state === 'expired' && !(appToken.tokenExpiresAt && appToken.tokenExpiresAt < new Date())) continue;
+          if (state === 'deadline') return 'deadline' as const;
+          if (state === 'expired' || state === 'expiredBeforeRenewal') tokenExpiresAt = new Date(0);
         }
 
         // Return virtual installation data for system app
