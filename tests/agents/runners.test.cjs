@@ -1552,6 +1552,24 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     return { box, have, held, deadline, runnerId: initial.runner.id, renew: () => fetchAda(box, have) };
   };
 
+  await t.test('held expiry during batch confirmation', async t => {
+    const { box, held, deadline, renew } = await ordinaryRenewal(t, 'company');
+    const pending = await renew();
+    let now = deadline - 1;
+    const client = prisma.$extends({ query: { async $executeRaw({ args, query }) {
+      const count = await query(args);
+      if (args.sql.includes("details - 'pending'")) now = deadline;
+      return count;
+    } } });
+    const timed = loadRunners(class extends Date { constructor(value = now) { super(value); } }, tokens, client);
+    const reply = await timed.fetchSeats(box.credential, [held.tokenId], { ended: [{ run: 'old', program: 'test' }] });
+    assert.equal(now, deadline);
+    const row = reply.seats.find(s => s.id === ada.id);
+    assert.deepEqual([row.token, row.tokenId, row.expiresAt, row.problem], [undefined, null, null, 'handoff_unavailable']);
+    assert.ok(reply.seats.find(s => s.id === ben.id).token);
+    assert.equal(await me(pending.token), 200);
+  });
+
   await testLeaseRenewal('a late extension cannot commit a pause on failed recovery', async ({
     credential, runnerId, tokenId, run, timed, beginRead, extend,
   }) => {
@@ -1565,7 +1583,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } })).state, 'working');
   });
 
-  for (const later of [false, true]) await t.test(`a recovered pause respects a later working report (${later})`, async t => {
+  for (const keep of [false, true]) for (const later of [false, true]) await t.test(`a recovered pause respects a later working report (${later}, held ${keep})`, async t => {
     const { credential, runnerId, tokenId, start } = await trialAtCheckout(t);
     t.after(() => setTrialOwnerActive(true));
     await start();
@@ -1580,8 +1598,9 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
         reported = true;
         const fresh = await timed.fetchSeats(credential, [tokenId], { state: 'working' });
         assert.equal(fresh.seats[0].tokenId, tokenId);
-      }, () => timed.fetchSeats(credential, [], { state: 'paused' })));
+      }, () => timed.fetchSeats(credential, keep ? [tokenId] : [], { state: 'paused' })));
     assert.ok(reply.seats[0].tokenId);
+    if (keep) assert.equal(reply.seats[0].tokenId, tokenId);
     assert.equal(reported, later);
     assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } })).state, later ? 'working' : 'paused');
   });

@@ -63,7 +63,7 @@ async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: Se
   let [current] = await read();
   let now = new Date();
   if (current?.leaseUntil && current.leaseUntil < now) {
-    if (db === prisma) await prisma.$executeRaw`
+    if (db === prisma || reply) await db.$executeRaw`
       SELECT 1 FROM "AgentRun" WHERE "runnerId" = ${runnerId} AND "seatId" = ${seatId}
         AND "endedAt" IS NULL AND state IN ('running', 'waiting') FOR SHARE`;
     [current] = await read();
@@ -231,7 +231,8 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
   for (const row of losses) {
     if (bySeat.has(row.seatId) || (row.peerRoom ?? 0) > 0) continue;
     const { observed } = checks.get(row.seatId)!;
-    const source = observed ? observed.find(item => item.id === row.id) : row;
+    let source = observed ? observed.find(item => item.id === row.id) : row;
+    if (source?.lastSeenAt && source.lastSeenAt > row.at) source = { ...source, lastSeenAt: row.lastSeenAt };
     if (!source || (source.roomAt && source.roomAt > row.at) || (source.lastSeenAt && source.lastSeenAt > row.at)
       || (!observed && row.statusAt > row.at)) continue;
     const reading = seatRoom({ ...source, byRunner: true, roomProgram: null }, source, row.at);
@@ -837,6 +838,7 @@ export async function fetchSeats(credential: string, have: string[],
       AND t."userId" = ANY(${seats.map(seat => seat.userId)}) ${ids ? Prisma.sql`AND t.id = ANY(${ids})` : Prisma.empty}
       ORDER BY t."createdAt" DESC` : [];
   const issued = new Map<string, { seatId: string; auditId: string; peers: Peer[] }>();
+  let confirmation: ((tx: Prisma.TransactionClient) => Promise<boolean>) | undefined;
   const confirm = async (db: DB, ids: string[]) => {
     const audits = ids.flatMap(id => issued.has(id) ? [issued.get(id)!.auditId] : []);
     if (trialSeatId || !audits.length) return;
@@ -846,27 +848,34 @@ export async function fetchSeats(credential: string, have: string[],
     } catch (error) {
       if (db !== prisma) throw error;
       // Wait out the write before deciding whether only its acknowledgement was lost.
-      const rows = await prisma.$queryRaw<{ confirmed: boolean }[]>`
-        SELECT NOT (details ?| ARRAY['pending', 'withdrawn']) AS confirmed FROM "AppAuditLog" WHERE ${scope} FOR UPDATE`;
-      if (rows.length !== audits.length || rows.some(row => !row.confirmed)) throw error;
+      confirmation = async tx => {
+        const rows = await tx.$queryRaw<{ confirmed: boolean }[]>`
+          SELECT NOT (details ?| ARRAY['pending', 'withdrawn']) AS confirmed FROM "AppAuditLog" WHERE ${scope} FOR UPDATE`;
+        if (rows.length !== audits.length || rows.some(row => row.confirmed !== rows[0].confirmed)) throw error;
+        return rows[0].confirmed;
+      };
+      if (!await reconcile()) throw error;
+      confirmation = undefined;
     }
   };
   let contributions = new Map<string, string>();
   let reportTransaction: string | undefined;
   let capacityAccepted = false;
-  let withdrawing = false;
+  let confirmState: ((tx: Prisma.TransactionClient) => Promise<void>) | undefined;
+  let withdrawals = 0;
   const cleanup = async (ids = [...issued.keys()], claims = [...contributions.keys()], recovered?: string) => {
     const seatIds = new Set(claims.map(id => contributions.get(id)!));
     if (recovered && trialSeatId) {
-      contributions.set(recovered, trialSeatId);
+      if (capacityAccepted) contributions.set(recovered, trialSeatId);
       seatIds.add(trialSeatId);
     }
     const related = [...contributions].flatMap(([id, seat]) => seatIds.has(seat) ? [id] : []);
     for (const id of ids) seatIds.add(issued.get(id)!.seatId);
     if (!seatIds.size) return false;
-    withdrawing = true;
-    await prisma.$transaction(async tx => {
+    if (!recovered || !confirmState) withdrawals++;
+    const confirmed = await prisma.$transaction(async tx => {
       await tx.$executeRaw`SELECT 1 FROM "AgentRunner" WHERE id = ${runner.id} FOR UPDATE`;
+      if (recovered && confirmState) return confirmState(tx);
       // A lost acknowledgement can follow either a committed report or a rolled back one.
       if (reportTransaction) {
         const [report] = await tx.$queryRaw<{ status: string }[]>`SELECT pg_xact_status(${reportTransaction}::xid8) AS status`;
@@ -876,6 +885,7 @@ export async function fetchSeats(credential: string, have: string[],
       }
       const audits = ids.filter(id => !contributions.has(id)).map(id => issued.get(id)!.auditId);
       const refresh = await prepareSharedRefresh(tx, workspaceId, runner.id, seats.filter(seat => seatIds.has(seat.id)), priorRetirements);
+      if (confirmation && await confirmation(tx)) return true;
       const now = new Date();
       const deliveries = audits.length ? await tx.$queryRaw<{ id: string }[]>`
         WITH delivery AS (
@@ -927,10 +937,19 @@ export async function fetchSeats(credential: string, have: string[],
       }
       await refresh?.(now, changes);
     });
-    withdrawing = false;
+    withdrawals = 0;
+    if (confirmed) return 'confirmed';
     for (const id of ids) issued.delete(id);
     for (const id of claims) if (id !== recovered) contributions.delete(id);
     return true;
+  };
+  const reconcile = async () => {
+    const attempts = contributions.size ? 3 : 2;
+    while (withdrawals < attempts && (issued.size || contributions.size)) {
+      const result = await cleanup().catch(() => undefined);
+      if (result !== undefined) return result === 'confirmed';
+    }
+    return false;
   };
   const selectedConnections = new Set<string>();
   const prepareSeats = async () => {
@@ -1115,7 +1134,6 @@ export async function fetchSeats(credential: string, have: string[],
     return answer;
   };
   let trial;
-  let confirmState: (() => Promise<unknown>) | undefined;
   try {
     // Finished trials still report their program.
     let answer = deliver ? await prepareSeats() : [];
@@ -1200,10 +1218,15 @@ export async function fetchSeats(credential: string, have: string[],
         const version = trialSeatId && held.trialUsedAt && state ? new Date(Math.max(+at, +held.updatedAt + 1)) : undefined;
         if (stateChanged && trialSeatId && version && !connected.size) {
           await tx.agentRunner.update({ where: { id: runner.id }, data: { updatedAt: version } });
-          confirmState = () => prisma.agentRunner.updateMany({
-            where: { id: runner.id, trialSeatId, removedAt: null, lastSeenAt: last, state: held.state, updatedAt: version },
-            data: { state, updatedAt: version },
-          });
+          confirmState = async tx => {
+            const current = await trialDelivery(tx, runner.id, trialSeatId, seats[0], answer[0]);
+            if (!current.deliver || !current.tokenCurrent) return;
+            await tx.agentRunner.updateMany({
+              where: { id: runner.id, trialSeatId, removedAt: null, lastSeenAt: last, state: held.state, updatedAt: version },
+              data: { state, updatedAt: version },
+            });
+            confirmState = undefined;
+          };
         } else if (touch && !capacityAccepted && company) await heartbeat(tx);
         else if (state || touch || reconnected) await tx.agentRunner.update({ where: { id: runner.id }, data: {
           ...(state && { state }), ...(seen && { lastSeenAt: seen }),
@@ -1249,7 +1272,8 @@ export async function fetchSeats(credential: string, have: string[],
     // Held tokens skipped mint checks. Recheck each owner and seat, including the trial run below.
     if (!trialSeatId && answer.length) {
       const original = new Map(seats.map(seat => [seat.id, seat]));
-      while (answer.length) {
+      let pending = [...issued.keys()].filter(id => !contributions.has(id));
+      validate: while (answer.length) {
         const ids = [...new Set([...contributions.keys(), ...answer.flatMap(row => row.tokenId ? [row.tokenId] : [])])];
         const { tokens, current } = await prisma.$transaction(async tx => {
           const tokens = await readClaims(tx, ids);
@@ -1260,22 +1284,27 @@ export async function fetchSeats(credential: string, have: string[],
         // Personal runners still need the seat change notice.
         answer = answer.filter(row => eligible.has(row.id) ||
           (!company && !row.tokenId && 'problem' in row && row.problem === 'seat_changed'));
-        const now = new Date();
-        const usable = new Set(tokens.filter(row => usableAt(row, now)).map(row => row.id));
-        const withheld = (id: string, seat: string) => !eligible.has(seat) || !usable.has(id);
-        const omitted = [...issued].flatMap(([id, { seatId }]) => withheld(id, seatId) ? [id] : []);
-        const lost = [...contributions].flatMap(([id, seat]) => withheld(id, seat) ? [id] : []);
-        if (omitted.length || lost.length) {
-          await cleanup(omitted, lost);
-          continue;
+        const usable = new Set(tokens.map(row => row.id));
+        for (;;) {
+          const now = new Date();
+          for (const token of tokens) if (!usableAt(token, now)) usable.delete(token.id);
+          const withheld = (id: string, seat: string) => !eligible.has(seat) || !usable.has(id);
+          const omitted = [...issued].flatMap(([id, { seatId }]) => withheld(id, seatId) ? [id] : []);
+          const lost = [...contributions].flatMap(([id, seat]) => withheld(id, seat) ? [id] : []);
+          if (omitted.length || lost.length) {
+            await cleanup(omitted, lost);
+            continue validate;
+          }
+          if (!pending.length) break;
+          // Overlapping replies may transfer a pause until the final check actually returns.
+          await confirm(prisma, pending);
+          pending = [];
         }
         answer = answer.map(row => {
           if (!row.tokenId || usable.has(row.tokenId)) return row;
           if ('token' in row) delete row.token;
           return { ...row, tokenId: null, expiresAt: null, problem: ('problem' in row && row.problem) || 'handoff_unavailable' };
         });
-        // Overlapping replies may transfer a pause until the final check actually returns.
-        await confirm(prisma, [...issued.keys()].filter(id => !contributions.has(id)));
         break;
       }
     }
@@ -1284,12 +1313,6 @@ export async function fetchSeats(credential: string, have: string[],
       const prepared = answer[0];
       trial = await trialDelivery(prisma, runner.id, trialSeatId, seats[0], prepared);
       if (!trial.deliver) break;
-      if (prepared?.tokenId && trial.tokenCurrent && confirmState) {
-        await confirmState();
-        confirmState = undefined;
-        trial = await trialDelivery(prisma, runner.id, trialSeatId, seats[0], prepared);
-        if (!trial.deliver) break;
-      }
       if (prepared && (trial.tokenCurrent || 'problem' in prepared)) {
         if (!trial.tokenCurrent) {
           prepared.tokenId = null;
@@ -1303,7 +1326,7 @@ export async function fetchSeats(credential: string, have: string[],
       if (!seats.length) seats = await readSeats();
       answer = await prepareSeats();
       const recovered = answer[0]?.tokenId;
-      if (recovered && capacityAccepted) await cleanup([], undefined, recovered);
+      if (recovered && (capacityAccepted || confirmState)) await cleanup([], undefined, recovered);
     }
     const delivered = trial && !trial.deliver ? [] : answer;
     if (!delivered.length) await cleanup();
@@ -1312,10 +1335,7 @@ export async function fetchSeats(credential: string, have: string[],
       seats: delivered, ...(notStored.length > 0 && { refused: notStored }),
       ...(runsNotStored.length > 0 && { refusedRuns: runsNotStored }) };
   } catch (error) {
-    const attempts = contributions.size ? 3 : 2;
-    for (let attempt = withdrawing ? 1 : 0; attempt < attempts && (issued.size || contributions.size); attempt++) {
-      await cleanup().catch(() => undefined);
-    }
+    await reconcile();
     throw error;
   }
 }
