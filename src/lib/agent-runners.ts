@@ -147,7 +147,7 @@ async function lockSeats(tx: Prisma.TransactionClient, ids: string[], previous?:
   return rows.filter(row => row.disconnected);
 }
 
-// A failed reply never extended coverage, even if a second reply was still in flight.
+/** A report can commit before its reply fails, so check the audit record when dating a loss of room. */
 const unconfirmedToken = (id: Prisma.Sql) => Prisma.sql`EXISTS (
   SELECT 1 FROM "AppAuditLog" a WHERE a."workspaceId" = t."workspaceId" AND a.action = 'agent_token.created'
     AND a.details->>'tokenId' = ${id} AND (a.details ? 'pending' OR a.details->>'withdrawn' = 'true')
