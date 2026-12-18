@@ -381,13 +381,10 @@ export function bestRoom(sources: RoomSource[], now: Date) {
 }
 
 /**
- * Since when a seat's runner has said the seat has no room is kept as rows of the audit log under the seat's account,
- * the way the daily cap is counted from rows: `agent_seat.no_room` opens a spell and `agent_seat.room_back` ends it.
- * Call it in the transaction of every report that says something, for each seat of the runner, with what the runner
- * had said until then (`before`) and says now (`after`). Afterwards a seat's last row is `agent_seat.no_room` exactly
- * when the report leaves it without room, so a report that gives the seat room ends the spell and no earlier row can
- * count again. A spell also opens anew when the runner had not been saying so although the last row is open: a figure
- * that grew too old in between was unknown, not none.
+ * In the seat account's audit log, `agent_seat.no_room` opens a spell and `agent_seat.room_back` ends it.
+ * `before` and `after` indicate whether the seat had no room across runners before and after a report or connection loss.
+ * A stale figure can leave room unknown between two reports of zero, so the second zero can start a new
+ * spell even if the last one still looks open. Reuse history only from the same locked seats and transaction.
  * shortcut: a seat retired during a spell and made again while its runner stays paused or full counts from the row of
  * its earlier life, so its work can move up to 10 minutes early; an `AgentSeat.noRoomSince` column, reset when a seat
  * is made, would be exact.
@@ -401,8 +398,7 @@ export async function markNoRoom(tx: Prisma.TransactionClient, workspaceId: stri
   const rows = seats.flatMap(seat => {
     const latest = last.get(seat.userId), spell = latest?.action === NO_ROOM;
     const action = seat.after ? (!spell || !seat.before) && NO_ROOM : spell && ROOM_BACK;
-    // Stamped with the report's own time, which the caller takes once it holds the runner's row, and always after the
-    // seat's last row: the rows are read back in the order of their times, so a report handled later is later, whatever a clock said.
+    // A batch can include losses discovered late. Keep each seat's loss time while preserving audit order across clock changes.
     return action ? [{ workspaceId, actorId: seat.userId, action, details: { seatId: seat.id }, createdAt: new Date(Math.max((seat.at ?? now).getTime(), (latest?.createdAt.getTime() ?? 0) + 1)) }] : [];
   });
   if (rows.length) await tx.appAuditLog.createMany({ data: rows });

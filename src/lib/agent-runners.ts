@@ -4,7 +4,7 @@ import { prisma } from '@/lib/prisma';
 import { HandoffError } from '@/lib/agent-handoffs';
 import { createAgentToken } from '@/lib/agent-tokens';
 import * as capacity from '@/lib/agent-seats';
-import { bestRoom, IDLE_MS, markNoRoom, ROOM_FRESH_MS, runnerRoom, runnerRooms, seatRoom, type SeatRoom } from '@/lib/agent-seats';
+import { bestRoom, IDLE_MS, markNoRoom, ROOM_FRESH_MS, runnerRoom, runnerRooms, seatRoom } from '@/lib/agent-seats';
 import { accessOnPeople, getWorkspaceAuthority, may } from '@/lib/workspace-authority';
 
 export { HandoffError };
@@ -138,7 +138,7 @@ const currentSeatToken = Prisma.sql`NOT EXISTS (
     ))
 )`;
 
-const contributes = (room: SeatRoom, roomAt?: Date | null) =>
+const contributes = (room: ReturnType<typeof seatRoom>, roomAt?: Date | null) =>
   room.kind === 'room' || (room.kind === 'unknown' && !!(room.live || roomAt));
 
 type LossChecks = Map<string, { latest?: { action: string; createdAt: Date }; observed?: Parameters<typeof bestRoom>[0]; withdrawn?: string }>;

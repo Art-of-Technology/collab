@@ -87,6 +87,8 @@ The read responses from `openRun` and `getRun` add `runner: { id, name, kind } |
 
 The pairing route and the shape of personal runner replies stay the same.
 
+When processing a report and again before delivery, `fetchSeats` checks that the seat’s owner, service account, project, built-in role and custom role still match the selection. The custom role ID stays internal. For both held and newly issued tokens, Collab checks expiry, revocation and the seat account’s active workspace membership before replying.
+
 #### How a client identifies the seat owner
 
 A personal runner names its owner in `runner.ownerId`.
@@ -109,7 +111,7 @@ Silent polls and refused reports still update the heartbeat (`AgentRunner.lastSe
 
 1. Only managers (Q2) receive `trialSeats` in the workspace runners response. Each eligible seat has an ID, name, built-in role and project. Show the workspace’s role name (`customRole`) when present. A seat with no custom role returns `null` for that field. A workspace-wide seat has a null project. CLB-1554 covers the seat picker.
 2. Send `{ code, kind: "company", trial: { seatId } }` using an ID from `trialSeats`. Omit `trial` for an ordinary company runner. The ID must be 1–128 UTF-16 code units long and contain no whitespace, NUL or unpaired surrogates. An invalid ID, a malformed trial or a trial on a personal runner returns `400`. A well-formed ID that matches no eligible seat in this workspace returns `422 trial_seat_unavailable`. Neither error consumes the pairing code.
-3. Refresh returns at most the selected seat. Collab checks retirement, seat eligibility and the current run inside the issuance transaction and again before replying. The final read also checks any token the reply names, including a held token. If that token was revoked or expired, Collab uses the same recovery attempts below for an eligible trial. A declined renewal keeps its original error and omits the unusable token.
+3. Refresh returns at most the selected seat. Collab checks retirement, seat eligibility and the current run inside the issuance transaction and again before replying. If the token fails the [final checks](#pairing), Collab tries to recover the eligible trial seat as described below. A declined renewal keeps its original error and omits the unusable token.
 
    After checkout, refresh returns no seats unless the original run is `running` or `waiting` and its lease is still valid when the check returns. If the final check sees a late renewal or a returning owner, Collab prepares the same seat again. If the first lookup found no seat, it repeats that lookup. It rechecks the seat, owner and lease without repeating the report. If neither recovery attempt can return the eligible seat with a current token or a `problem`, refresh returns `503 handoff_unavailable`. A finished trial skips seat preparation. Moving the issue to Trash or archiving its project suspends delivery even for a workspace-wide seat. Restoring the issue or project while the lease is valid lets the same run continue without resetting `usedAt`.
 
@@ -119,9 +121,9 @@ Silent polls and refused reports still update the heartbeat (`AgentRunner.lastSe
 
    For a one-seat trial, Collab skips held replacements that expire before the working token and rejects their first use with `401 invalid_token`. If an overlapping renewal creates a shorter token, Collab revokes it before replying with `problem: "shorter_renewal"`. The reply names the working token only if the runner listed it in `have`. Otherwise `tokenId` and `expiresAt` are null. The original keeps its deadline. A replacement with the same or a later deadline retires the original on first use. If retirement fails while the replacement is still valid, Collab returns a server error. Keep the original and retry.
 
-   A trial renewal uses the creation time checked under the seat account lock. If that time is at or before the newest live token's creation time, Collab returns `shorter_renewal` without issuing or revoking a token. Retry on the next poll.
+   Every trial token uses the creation time checked under the seat account lock. If that time is at or before the newest live token's creation time, Collab returns `shorter_renewal` without issuing or revoking a token. Retry on the next poll.
 
-   Personal and ordinary company runners keep the issuer's clock and 30-day schedule. Collab defers issuance if the creation time is at or before that of the newest unrevoked token. After processing the report, Collab rechecks both held and newly issued tokens. If a token expired or was retired, the seat omits `token` and returns null for `tokenId` and `expiresAt`. Collab preserves any existing `problem` or sets it to `handoff_unavailable`. The next poll can retry.
+   Personal and ordinary company runners keep the issuer's clock and 30-day schedule. Collab defers issuance if the creation time is at or before that of the newest unrevoked token. If a token fails the [final checks](#pairing), the seat omits `token` and returns null for `tokenId` and `expiresAt`. Collab preserves any existing `problem` or sets it to `handoff_unavailable`. The next poll can retry.
 
    If the first-use transaction cannot start or rolls back, Collab can recheck an original or replacement token for a personal or ordinary company runner. The seat owner and service account must both be active in the workspace. Any project linked to the seat must belong to that workspace and remain unarchived. Collab may record first use separately in the existing timestamp only if the token is still unused, unexpired, unrevoked and belongs to the same active runner and seat. Concurrent requests keep the first recorded time. The next request retries any pending retirement. Trials still require the transaction.
 
@@ -137,7 +139,7 @@ Silent polls and refused reports still update the heartbeat (`AgentRunner.lastSe
 
    If Collab detects that the replacement expired during the retirement write, it rolls back the retirement. If retirement commits before Collab detects expiry, the original stays retired and returns `401 invalid_token`. With equal deadlines, neither token can be used once that deadline arrives.
 
-   For personal and ordinary company runners, Collab checks held tokens, active owners and seat eligibility in the same snapshot. It omits seats that lost eligibility or changed owner, account or project, including seats retired and recreated under the same ID. Personal replies keep the `seat_changed` notice without a token if the seat changed during issuance. If a refresh omits a seat after issuing a token for it, Collab revokes only that new token and rechecks any remaining seats without repeating the report.
+   For personal and ordinary company runners, Collab checks held tokens, active owners and seat eligibility in the same snapshot. It omits seats that lose eligibility or no longer match the selection, including seats retired and recreated under the same ID. Personal replies keep the `seat_changed` notice without a token if the seat changed during issuance. If a refresh omits a seat after issuing a token for it, Collab revokes only that new token and rechecks any remaining seats without repeating the report.
 
    If refresh fails on any runner, Collab waits for pending issuance to commit or roll back before attempting to revoke the tokens issued by that request. Withdrawal and the resulting capacity and wait changes commit together. If cleanup cannot complete, the caller receives the original error. See `tests/agents/runners.test.cjs`.
 
