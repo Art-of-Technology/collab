@@ -566,33 +566,58 @@ test('one seat for a company trial', async t => {
     } };
   };
 
-  for (const action of ['goodbye', 'remove', 'renew', 'replace', 'revoke then goodbye']) await t.test(
-    `both waits restart when a working runner's zero has gone stale before ${action}`, async t => {
-    const seat = await makeSeat(`stale zero ${action}`, 'owner', 'isolated');
+  for (const reconnect of [false, true]) for (const [action, silent] of [['goodbye'], ['remove'], ['renew'], ['replace'], ['revoke then goodbye'], ['expire then goodbye'],
+    ['goodbye', 'first'], ['goodbye', 'last'], ['revoke then goodbye', 'last']]) await t.test(
+    `both waits restart ${reconnect ? 'after a quiet reconnect with fresh room' : "when a working runner's zero has gone stale"} before ${action}${silent ? ', silent peer leaves ' + silent : ''}`, async t => {
+    const seat = await makeSeat(`room loss ${reconnect} ${action} ${silent ?? ''}`, 'owner', 'isolated');
     const { workspaceId } = seat;
     const replacing = action === 'replace';
-    const paused = await otherRunner(replacing ? 'company' : 'person', undefined, workspaceId);
+    const other = await otherRunner(replacing ? 'company' : 'person', undefined, workspaceId);
     const working = await otherRunner(replacing ? 'person' : 'company', undefined, workspaceId);
-    t.after(() => runners.runnerGoodbye(paused.credential));
+    t.after(() => runners.runnerGoodbye(other.credential));
     t.after(() => seats.retireSeat({ workspaceId, actorId: 'owner', seatId: seat.id }));
-    const peer = await runners.fetchSeats(working.credential, [], { state: 'working', rooms: [{ ...room(seat), room: 0 }] });
-    const own = await runners.fetchSeats(paused.credential, [], { state: 'paused' });
-    const events = await history(seat);
-    assert.deepEqual(events.map(row => row.action), ['agent_seat.no_room']);
-    let now = (await savedRoom(seat)).roomAt.getTime();
-    class Clock extends Date { constructor(value = now) { super(value); } }
-    const service = load('src/lib/agent-runners.ts', { ...deps, '@/lib/agent-seats': seats }, { ...globals, Date: Clock });
-    for (const fresh of [true, false]) {
-      now += 8 * 60_000;
-      await service.fetchSeats(paused.credential, own.seats.map(row => row.tokenId));
-      await service.fetchSeats(working.credential, peer.seats.map(row => row.tokenId));
-      assert.deepEqual(await history(seat), events);
-      await checkDeadlines(seat, fresh ? events[0].createdAt : null, new Date(now));
-    }
     const input = { workspaceId, actorId: 'owner', runnerId: working.id };
+    const empty = { state: 'working', rooms: [{ ...room(seat), room: 0 }] };
+    const zero = await runners.fetchSeats(reconnect ? other.credential : working.credential, [], empty);
+    const own = reconnect ? zero : await runners.fetchSeats(other.credential, [], { state: 'paused' });
+    if (reconnect) {
+      await runners.fetchSeats(working.credential, [], { state: 'working', rooms: [room(seat)] });
+      await runners.renewRunnerTokens(input);
+    }
+    const events = await history(seat), cached = await savedRoom(seat);
+    assert.deepEqual(events.map(row => row.action), reconnect
+      ? ['agent_seat.no_room', 'agent_seat.room_back', 'agent_seat.no_room'] : ['agent_seat.no_room']);
+    const start = events.at(-1).createdAt.getTime() + 500;
+    let now = start;
+    class Clock extends Date { constructor(value = now) { super(value); } }
+    const issuer = loadTokens(Clock);
+    const service = load('src/lib/agent-runners.ts', { ...deps, '@/lib/agent-tokens': issuer, '@/lib/agent-seats': seats }, { ...globals, Date: Clock });
+    const peer = reconnect ? await service.fetchSeats(working.credential, []) : zero;
+    for (const minutes of reconnect ? [8] : [8, 16]) {
+      now = start + minutes * 60_000;
+      await service.fetchSeats(other.credential, own.seats.map(row => row.tokenId));
+      await service.fetchSeats(working.credential, peer.seats.map(row => row.tokenId));
+      assert.deepEqual(await savedRoom(seat), cached);
+      assert.deepEqual(await history(seat), events);
+      await checkDeadlines(seat, !reconnect && minutes === 8 ? events[0].createdAt : null, new Date(now));
+    }
+    if (reconnect) {
+      const sources = await seats.runnerRooms(prisma, [seat.id], new Date(now));
+      assert.equal(seats.bestRoom(sources.get(seat.id), new Date(now)).room.room, 80);
+    }
+    const quiet = silent && await otherRunner('company', undefined, workspaceId);
+    if (quiet) {
+      await service.fetchSeats(quiet.credential, []);
+      if (silent === 'first') await service.runnerGoodbye(quiet.credential);
+      assert.deepEqual(await history(seat), events);
+      now += 250;
+    }
     const loss = new Date(now);
     if (action === 'revoke then goodbye') {
-      assert.equal(await loadTokens(Clock).revokeAgentToken({ ...input, tokenId: peer.seats[0].tokenId }), true);
+      assert.equal(await issuer.revokeAgentToken({ ...input, tokenId: peer.seats[0].tokenId }), true);
+      now += 750;
+    } else if (action === 'expire then goodbye') {
+      await prisma.appToken.update({ where: { id: peer.seats[0].tokenId }, data: { tokenExpiresAt: loss } });
       now += 750;
     }
     if (replacing) {
@@ -604,8 +629,76 @@ test('one seat for a company trial', async t => {
       await service.renewRunnerTokens(input);
       t.after(() => runners.runnerGoodbye(working.credential));
     } else await service.runnerGoodbye(working.credential);
+    if (silent === 'last') {
+      assert.deepEqual(await history(seat), [...events, { action: 'agent_seat.no_room', createdAt: loss }]);
+      if (!reconnect) {
+        now += 250;
+        await service.fetchSeats(other.credential, own.seats.map(row => row.tokenId), { state: 'paused' });
+      }
+      now += 500;
+      await service.runnerGoodbye(quiet.credential);
+    }
+    if (reconnect) assert.deepEqual(await savedRoom(seat), cached);
     assert.deepEqual(await history(seat), [...events, { action: 'agent_seat.no_room', createdAt: loss }]);
     await checkDeadlines(seat, loss, new Date(now));
+  });
+
+  for (const stage of ['first read', 'figure write', 'state write', 'peer report', 'peer expiry', 'renewal', 'renewal survives']) await t.test(
+    `both waits follow usable connections during a repeated report (${stage})`, async t => {
+    const { seat, personal, pool, input } = await sharedSeat(t, `intervening loss ${stage}`, false);
+    t.after(() => runners.runnerGoodbye(pool.credential));
+    const stateOnly = stage === 'state write', peer = stage.startsWith('peer'), survives = stage === 'renewal survives';
+    const empty = stateOnly ? { state: 'paused' } : { state: 'working', rooms: [{ ...room(seat), room: 0 }] };
+    const report = stateOnly ? { state: 'working' } : { state: 'working', rooms: [room(seat)] };
+    const own = await runners.fetchSeats(personal.credential, [], empty);
+    const [held] = (await runners.fetchSeats(pool.credential, [], report)).seats;
+    const ids = [held.tokenId];
+    if (stage.startsWith('renewal')) {
+      const [next] = (await runners.fetchSeats(pool.credential, [])).seats;
+      assert.ok(next.token && next.tokenId !== held.tokenId);
+      if (!survives) ids.push(next.tokenId);
+    }
+    const events = await history(seat);
+    let now = Date.now() + 1000, reports = 0, loss;
+    class Clock extends Date { constructor(value = now) { super(value); } }
+    const issuer = loadTokens(Clock);
+    if (stage === 'peer expiry') await prisma.appToken.update({ where: { id: held.tokenId }, data: { tokenExpiresAt: new Date(now + 250) } });
+    const disconnect = async () => {
+      for (const tokenId of ids) {
+        now += 250;
+        if (stage !== 'peer expiry') assert.equal(await issuer.revokeAgentToken({ ...input, tokenId }), true);
+      }
+      loss = new Date(now);
+      now += 500;
+    };
+    const client = prisma.$extends({ query: {
+      agentRunner: { async update({ args, query }) {
+        const row = await query(args);
+        reports++;
+        if (stateOnly) await disconnect();
+        return row;
+      } },
+      agentSeatRoom: { async upsert({ args, query }) {
+        const row = await query(args);
+        if (!loss) await disconnect();
+        return row;
+      } },
+    } });
+    const service = load('src/lib/agent-runners.ts', { ...deps, '@/lib/prisma': { prisma: client }, '@/lib/agent-seats': {
+      ...seats, async runnerRooms(...args) {
+        const rows = await seats.runnerRooms(...args);
+        if (!loss && stage === 'first read') await disconnect();
+        return rows;
+      },
+    } }, { ...globals, Date: Clock });
+    const reply = peer ? await service.fetchSeats(personal.credential, [own.seats[0].tokenId], empty)
+      : await service.fetchSeats(pool.credential, [held.tokenId], report);
+    assert.equal(reports, 1);
+    assert.ok(loss);
+    assert.equal(reply.seats[0].tokenId, peer ? own.seats[0].tokenId : null);
+    assert.equal((await savedRoom(seat)).room, survives ? 80 : stateOnly ? null : 0);
+    assert.deepEqual(await history(seat), survives ? events : [...events, { action: 'agent_seat.no_room', createdAt: loss }]);
+    await checkDeadlines(seat, survives ? null : loss, new Date(now));
   });
 
   for (const reverse of [false, true]) for (const repeat of ['figure', 'pause', 'figure after expiry']) await t.test(
@@ -656,23 +749,34 @@ test('one seat for a company trial', async t => {
     }
   });
 
-  for (const goodbyeFirst of [true, false]) await t.test(
-    `a working peer without a figure outlasts a positive peer (goodbye first ${goodbyeFirst})`, async t => {
-    const { seat, personal, pool, input } = await sharedSeat(t, `last working peer ${goodbyeFirst}`, false);
-    const peer = await otherRunner('company', undefined, seat.workspaceId);
+  for (const scenario of ['positive peer', 'alone', 'renewed']) for (const goodbyeFirst of [true, false]) await t.test(
+    scenario === 'positive peer' ? `a working peer without a figure outlasts a positive peer (goodbye first ${goodbyeFirst})`
+      : `the last working runner without a figure sets both waits (${scenario}, goodbye first ${goodbyeFirst})`, async t => {
+    const { seat, personal, pool, input } = await sharedSeat(t, `last working peer ${scenario} ${goodbyeFirst}`, false);
+    const measured = scenario === 'positive peer';
+    const peer = measured ? await otherRunner('company', undefined, seat.workspaceId) : pool;
     await runners.fetchSeats(personal.credential, [], { state: 'paused' });
-    await runners.fetchSeats(pool.credential, [], { state: 'working', rooms: [room(seat)] });
+    if (measured) await runners.fetchSeats(pool.credential, [], { state: 'working', rooms: [room(seat)] });
     const pending = await delayDelivery(t, seat, peer, { state: 'working' });
     const events = await history(seat);
     let now = Date.now() + 1000;
     class Clock extends Date { constructor(value = now) { super(value); } }
-    const service = load('src/lib/agent-runners.ts', { ...deps, '@/lib/agent-seats': seats }, { ...globals, Date: Clock });
-    await service.runnerGoodbye(pool.credential);
+    const issuer = loadTokens(Clock);
+    const service = load('src/lib/agent-runners.ts', { ...deps, '@/lib/agent-tokens': issuer, '@/lib/agent-seats': seats }, { ...globals, Date: Clock });
+    if (measured) await service.runnerGoodbye(pool.credential);
+    let tokenId = pending.tokenId;
+    if (scenario === 'renewed') {
+      const [renewal] = (await service.fetchSeats(peer.credential, [])).seats;
+      assert.ok(renewal.token && renewal.tokenId !== tokenId);
+      now += 250;
+      assert.equal(await issuer.revokeAgentToken({ ...input, tokenId }), true);
+      tokenId = renewal.tokenId;
+    }
     assert.deepEqual(await history(seat), events);
     await checkDeadlines(seat, null, new Date(now));
     now += 250;
     const loss = new Date(now);
-    assert.equal(await loadTokens(Clock).revokeAgentToken({ ...input, tokenId: pending.tokenId }), true);
+    assert.equal(await issuer.revokeAgentToken({ ...input, tokenId }), true);
     for (const goodbye of [goodbyeFirst, !goodbyeFirst]) {
       now += 250;
       if (goodbye) assert.equal((await service.runnerGoodbye(peer.credential)).revokedTokens, 0);
@@ -702,7 +806,7 @@ test('one seat for a company trial', async t => {
   });
 
   for (const reverse of [false, true]) for (const [newerLast, refresh = '', state = 'working', figure = 90] of [
-    [false], [true], [true, ' report'], [true, ' renewal'], [true, '', 'working', 0], [true, '', 'paused'], [true, '', 'disk_full'],
+    [false], [true], [true, ' report'], [true, ' renewal'], [true, '', 'working', 0], [true, '', 'working', null], [true, '', 'paused'], [true, '', 'disk_full'],
     [true, ' report', 'working', 0], [true, ' renewal', 'working', 0], [true, ' report', 'paused'], [true, ' report', 'disk_full'],
   ]) await t.test(
     `both waits start at the last working runner's loss (reverse cleanup ${reverse}, newer lost last ${newerLast}${refresh}${state === 'working' && figure === 90 ? '' : `, ${state} ${figure}`})`, async t => {
@@ -712,7 +816,7 @@ test('one seat for a company trial', async t => {
     await runners.fetchSeats(personal.credential, [], { state: 'working', rooms: [{ ...room(seat), room: 0 }] });
     const zero = await savedRoom(seat);
     const a = await delayDelivery(t, seat, pool, { state: 'working', rooms: [room(seat)] });
-    const b = await delayDelivery(t, seat, peer, { state, rooms: [{ ...room(seat), room: figure }] });
+    const b = await delayDelivery(t, seat, peer, { state, rooms: figure === null ? [] : [{ ...room(seat), room: figure }] });
     const available = state === 'working' && figure > 0;
     assert.equal((await savedRoom(seat)).room, available ? 90 : 80);
     const events = await history(seat), last = new Date(Date.now() + 1000);
