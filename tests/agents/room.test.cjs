@@ -200,6 +200,19 @@ test('room: a runner reports room for its seats, and a read gives a number, no r
     assert.deepEqual(await read(dev.id), ['room', 77]);
   });
 
+  const duringRead = async (change, sent) => {
+    const transact = prisma.$transaction;
+    prisma.$transaction = async (...args) => {
+      const result = await transact.apply(prisma, args);
+      if (result?.seats?.some(seat => seat.ownerId === person)) {
+        prisma.$transaction = transact;
+        await change();
+      }
+      return result;
+    };
+    try { return await ask(mac, sent); } finally { prisma.$transaction = transact; }
+  };
+
   await t.test('a seat retired since the runner last asked is refused by id, and the call still answers', async () => {
     const leaving = await seat('leaving', 'reviewer', person, { byRunner: true });
     const [, first] = await ask(mac, { have, rooms: [{ seat: leaving.id, room: 50, program: 'Codex' }] });
@@ -207,15 +220,8 @@ test('room: a runner reports room for its seats, and a read gives a number, no r
     const held = [...have, first.seats.find(found => found.id === leaving.id).tokenId];
     const stored = await row(leaving.id);
     // Retired between the ask's read of the runner's seats and the storing of the figure.
-    const find = prisma.agentSeat.findMany;
-    prisma.agentSeat.findMany = async (...args) => {
-      const found = await find.apply(prisma.agentSeat, args);
-      if (args[0]?.where?.ownerId === person) await prisma.agentSeat.update({ where: { id: leaving.id }, data: { retiredAt: new Date() } });
-      return found;
-    };
-    let racing;
-    try { racing = await ask(mac, { have: held, rooms: [{ seat: leaving.id, room: 10, program: 'Codex' }, { seat: dev.id, room: 77, program: 'Claude Code' }] }); }
-    finally { prisma.agentSeat.findMany = find; }
+    const racing = await duringRead(() => prisma.agentSeat.update({ where: { id: leaving.id }, data: { retiredAt: new Date() } }),
+      { have: held, rooms: [{ seat: leaving.id, room: 10, program: 'Codex' }, { seat: dev.id, room: 77, program: 'Claude Code' }] });
     assert.deepEqual([racing[0], racing[1].refused], [200, [leaving.id]]);
     assert.deepEqual(await row(leaving.id), stored);
     // The next ask no longer lists the seat, which is how the runner learns it is gone; its figure is still refused.
@@ -228,14 +234,7 @@ test('room: a runner reports room for its seats, and a read gives a number, no r
     const stored = await row(dev.id);
     const sent = { have, rooms: [{ seat: dev.id, room: 3, program: 'Codex' }] };
     // Archived between the ask's read of the runner's seats and the storing of the figure.
-    const find = prisma.agentSeat.findMany;
-    prisma.agentSeat.findMany = async (...args) => {
-      const found = await find.apply(prisma.agentSeat, args);
-      if (args[0]?.where?.ownerId === person) await prisma.project.update({ where: { id: A }, data: { isArchived: true } });
-      return found;
-    };
-    let racing;
-    try { racing = await ask(mac, sent); } finally { prisma.agentSeat.findMany = find; }
+    const racing = await duringRead(() => prisma.project.update({ where: { id: A }, data: { isArchived: true } }), sent);
     assert.deepEqual([racing[0], racing[1].refused], [200, [dev.id]]);
     assert.deepEqual(await row(dev.id), stored);
     // Archived before the call: the seat is not listed, and its figure is refused the same way.
@@ -272,15 +271,6 @@ test('room: a runner reports room for its seats, and a read gives a number, no r
   });
 
   await t.test('reports recheck authorization and write the supplied state after a stale read', async () => {
-    const find = prisma.agentSeat.findMany;
-    const duringRead = async (change, sent) => {
-      prisma.agentSeat.findMany = async (...args) => {
-        const found = await find.apply(prisma.agentSeat, args);
-        await change();
-        return found;
-      };
-      try { return await ask(mac, sent); } finally { prisma.agentSeat.findMany = find; }
-    };
     const current = await runnerOf(person);
     const sent = { have, state: 'working', rooms: [{ seat: dev.id, room: 12, program: 'Codex' }] };
     assert.equal((await duringRead(() => prisma.agentRunner.update({ where: { id: current.id }, data: { state: 'paused' } }), sent))[0], 200);
