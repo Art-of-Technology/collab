@@ -326,8 +326,8 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
       await tx.appToken.updateMany({ where: { id, runnerId, userId, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
       return 'shorter';
     }
-    if (unused && !await recordFirstUse(tx)) return 'invalid';
     validating = false;
+    if (unused && !await recordFirstUse(tx)) return 'invalid';
     if (replacing) {
       await tx.appToken.updateMany({
         where: older,
