@@ -48,11 +48,11 @@ When an ordinary company poll skips a disconnected seat, use its previous connec
 
 A lone personal runner's figure can outlast its last token. If `paused` or `disk_full` takes that room away, both waits start at the report even if the new figure is refused.
 
-Collab updates `AgentRunner.lastSeenAt` when the heartbeat is over a minute old, even on silent or refused reports. Within a minute of contact, an ordinary company runner can confirm reconnection after a gap with an accepted state (including a repeated pause or full disk) or an accepted figure for the reconnected seat. A figure alone preserves a pause. An overlapping renewal keeps the earlier heartbeat even after first use.
+Even silent or refused polls update `AgentRunner.lastSeenAt` if it is over a minute old. After a gap in coverage, an ordinary company runner can confirm reconnection sooner with an accepted state (even a repeated pause or full disk) or figure for that seat. A figure alone preserves a pause. Overlapping renewals keep the prior heartbeat even after first use.
 
 Both waits start at the last verified loss of room. After a trial is spent, CLB-1555 records a proven loss before a silent or refused poll replaces a working company runner's last contact. Use cleanup time if a refusal erased the only evidence of work at revocation. An uninterrupted renewal preserves both deadlines. After recovery the next loss starts new waits.
 
-Contact after issuance can confirm a company runner reconnected. If Collab withdraws an undelivered token after an `ended`-only poll, use the end of the last confirmed connection for both personal and company runners.
+A check-in after issuance can confirm recovery. For personal and ordinary company runners, withdrawing an unconfirmed token after an `ended`-only poll preserves the last verified loss. A new or repeated `paused` or `disk_full` report during delivery can start both waits at withdrawal. A prior state alone cannot.
 
 In `src/lib/agent-seats.ts`, `markNoRoom` / `saysNoRoom` require no eligible runner with room. After a working runner's zero goes stale, start both waits at the next zero, `paused` or `disk_full`. A silent company runner can mask a paused owner's first zero. If the last runner with a stale figure leaves during that pause, both waits start at its departure despite a silent peer. Resuming with zero keeps those deadlines. See `tests/agents/runner-trial.test.cjs`.
 
