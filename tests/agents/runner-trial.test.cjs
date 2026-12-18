@@ -786,6 +786,45 @@ test('one seat for a company trial', async t => {
     await checkDeadlines(seat, loss, new Date(now));
   });
 
+  for (const action of ['goodbye', 'remove', 'renew']) for (const repeat of [false, true]) await t.test(
+    `a stale figure starts both waits at ${action} when it covered an earlier departure (repeated ${repeat})`, async t => {
+    const { seat, personal, pool, input } = await sharedSeat(t, `stale peer ${action} ${repeat}`, false);
+    const first = await otherRunner('company', undefined, seat.workspaceId);
+    const { service, at, setMinute } = timedRunners();
+    const [owner] = (await service.fetchSeats(personal.credential, [], { state: 'paused' })).seats;
+    setMinute(1);
+    await service.fetchSeats(first.credential, [], { state: 'working', rooms: [room(seat)] });
+    setMinute(2);
+    const report = { rooms: [{ ...room(seat), room: 60 }] };
+    const [held] = (await service.fetchSeats(pool.credential, [], report)).seats;
+    setMinute(3);
+    await service.runnerGoodbye(first.credential);
+    assert.equal((await savedRoom(seat)).room, 60);
+    const events = await history(seat);
+    assert.equal(events.at(-1).action, 'agent_seat.room_back');
+    if (repeat) {
+      setMinute(4);
+      await service.fetchSeats(pool.credential, [held.tokenId], report);
+    }
+    for (const minute of [8, 16]) {
+      setMinute(minute);
+      await service.fetchSeats(personal.credential, [owner.tokenId]);
+      await service.fetchSeats(pool.credential, [held.tokenId]);
+    }
+    const minute = repeat ? 20 : 18;
+    setMinute(minute);
+    const rows = await seats.runnerRooms(prisma, [seat.id], at(minute));
+    assert.equal(seats.bestRoom(rows.get(seat.id), at(minute)).room.kind, 'unknown');
+    if (action === 'goodbye') await service.runnerGoodbye(pool.credential);
+    else if (action === 'remove') await service.removeRunner(input);
+    else {
+      await service.renewRunnerTokens(input);
+      t.after(() => runners.runnerGoodbye(pool.credential));
+    }
+    assert.deepEqual(await history(seat), [...events, { action: 'agent_seat.no_room', createdAt: at(minute) }]);
+    await checkDeadlines(seat, at(minute), at(minute));
+  });
+
   for (const stage of ['first read', 'figure write', 'state write', 'peer report', 'peer expiry', 'renewal', 'renewal survives']) await t.test(
     `both waits follow usable connections during a repeated report (${stage})`, async t => {
     const { seat, personal, pool, input } = await sharedSeat(t, `intervening loss ${stage}`, false);
@@ -1406,7 +1445,7 @@ test('one seat for a company trial', async t => {
     const events = await history(seat);
     const last = events.at(-1);
     assert.equal(last.action, 'agent_seat.no_room');
-    const since = revoked && (tracksLoss || (!trial && !implicit)) ? prior : change;
+    const since = revoked && !implicit ? prior : change;
     assert.deepEqual(last.createdAt, since);
     await checkDeadlines(seat, since, change);
     if (action === 'renew') {
@@ -1693,23 +1732,22 @@ test('one seat for a company trial', async t => {
 
   for (const trial of [false, true]) await t.test(
     `disconnect restores personal zero after separate revocation of the last ${trial ? 'trial' : 'company'} token`, async t => {
-    const personal = await otherRunner('person');
-    t.after(() => runners.runnerGoodbye(personal.credential));
-    await runners.fetchSeats(personal.credential, [], { state: 'working', rooms: [{ ...room(away), room: 0 }] });
-    const zero = await savedRoom();
+    const { seat, personal, pool, input } = await sharedSeat(t, `revoked winner ${trial}`, trial);
+    const { service, issuer, at, setMinute } = timedRunners();
+    await service.fetchSeats(personal.credential, [], { state: 'working', rooms: [{ ...room(seat), room: 0 }] });
+    const zero = await savedRoom(seat);
     assert.equal(zero.room, 0);
-    const pool = await otherRunner('company', trial ? { seatId: away.id } : undefined);
-    const { seats: [holder] } = await runners.fetchSeats(pool.credential, [], { state: 'working', rooms: [room(away)] });
-    assert.equal((await savedRoom()).room, 80);
-    assert.equal((await history()).at(-1).action, 'agent_seat.room_back');
-    const tracksLoss = trial && await hasTrialHistory(away, pool.id);
-    assert.equal(await tokens.revokeAgentToken({ workspaceId: 'other', actorId: 'owner', tokenId: holder.tokenId }), true);
-    const { revokedAt } = await prisma.appToken.findUniqueOrThrow({ where: { id: holder.tokenId } });
-    assert.equal((await runners.runnerGoodbye(pool.credential)).revokedTokens, 0);
-    assert.deepEqual(await savedRoom(), zero);
-    const last = (await history()).at(-1);
-    assert.equal(last.action, 'agent_seat.no_room');
-    await checkDeadlines(away, tracksLoss ? revokedAt : last.createdAt);
+    setMinute(1);
+    const { seats: [holder] } = await service.fetchSeats(pool.credential, [], { state: 'working', rooms: [room(seat)] });
+    assert.equal((await savedRoom(seat)).room, 80);
+    assert.equal((await history(seat)).at(-1).action, 'agent_seat.room_back');
+    setMinute(5);
+    assert.equal(await issuer.revokeAgentToken({ ...input, tokenId: holder.tokenId }), true);
+    setMinute(7);
+    assert.equal((await service.runnerGoodbye(pool.credential)).revokedTokens, 0);
+    assert.deepEqual(await savedRoom(seat), zero);
+    assert.deepEqual((await history(seat)).at(-1), { action: 'agent_seat.no_room', createdAt: at(5) });
+    await checkDeadlines(seat, at(5), at(7));
   });
 
   await t.test('a peer pausing during a quiet withdrawal keeps its no-room deadline', async t => {
@@ -1759,8 +1797,7 @@ test('one seat for a company trial', async t => {
     assert.ok(revokedAt);
     await checkDeadlines(seat, tracksLoss ? revokedAt : null);
     await runners.runnerGoodbye(pool.credential);
-    const { removedAt } = await prisma.agentRunner.findUniqueOrThrow({ where: { id: pool.id } });
-    await checkDeadlines(seat, tracksLoss ? revokedAt : removedAt);
+    await checkDeadlines(seat, revokedAt);
   });
 
   await t.test('quiet peer polls update contact without changing zero room or closing its spell after a trial', async () => {

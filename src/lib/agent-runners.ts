@@ -137,13 +137,13 @@ const currentSeatToken = Prisma.sql`NOT EXISTS (
 
 const contributes = (room: SeatRoom) => room.kind === 'room' || !!room.live;
 
-type LossChecks = Map<string, { latest?: { action: string; createdAt: Date }; includeTrial: boolean; observed?: Parameters<typeof bestRoom>[0] }>;
+type LossChecks = Map<string, { latest?: { action: string; createdAt: Date }; observed?: Parameters<typeof bestRoom>[0] }>;
 
 async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now: Date) {
-  const cutoffs = Array.from(checks, ([id, { latest, includeTrial }]) =>
-    Prisma.sql`(${id}, ${latest?.createdAt ?? null}::timestamp, ${latest?.action === 'agent_seat.no_room'}::boolean, ${includeTrial}::boolean)`);
+  const cutoffs = Array.from(checks, ([id, { latest }]) =>
+    Prisma.sql`(${id}, ${latest?.createdAt ?? null}::timestamp, ${latest?.action === 'agent_seat.no_room'}::boolean)`);
   const losses = cutoffs.length ? await tx.$queryRaw<{
-    seatId: string; id: string; at: Date; state: string | null; statusAt: Date; masked: boolean;
+    seatId: string; id: string; at: Date; state: string | null; statusAt: Date; peerRoom: number | null;
     lastSeenAt: Date | null; room: number | null; roomAt: Date | null;
   }[]>`
     WITH connections AS (
@@ -151,8 +151,8 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
         r.state, r."updatedAt" AS "statusAt", f.room, f.at AS "roomAt",
         CASE WHEN r."lastSeenAt" > LEAST(t."revokedAt", t."tokenExpiresAt")
           THEN GREATEST(t."createdAt", r."updatedAt", f.at) ELSE r."lastSeenAt" END AS "lastSeenAt",
-        cutoff.waiting, r."trialSeatId" IS NULL OR cutoff.trial AS eligible
-      FROM (VALUES ${Prisma.join(cutoffs)}) cutoff(id, since, waiting, trial)
+        cutoff.waiting
+      FROM (VALUES ${Prisma.join(cutoffs)}) cutoff(id, since, waiting)
       JOIN "AgentSeat" s ON s.id = cutoff.id
       JOIN "AppToken" t ON t."userId" = s."userId" AND t."workspaceId" = s."workspaceId"
       JOIN "AgentRunner" r ON r.id = t."runnerId" AND r."workspaceId" = s."workspaceId"
@@ -163,25 +163,26 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
         AND t."createdAt" <= ${now} AND LEAST(t."revokedAt", t."tokenExpiresAt") >= GREATEST(t."createdAt", cutoff.since)
         AND ${currentSeatToken}
     ), last_connection AS (
-      SELECT DISTINCT ON ("seatId", id) * FROM connections WHERE eligible ORDER BY "seatId", id, at DESC, "createdAt" DESC
+      SELECT DISTINCT ON ("seatId", id) * FROM connections ORDER BY "seatId", id, at DESC, "createdAt" DESC
     )
-    SELECT loss.*, EXISTS (
-      SELECT 1 FROM connections z WHERE z."seatId" = loss."seatId" AND z.id <> loss.id
-        AND loss.at BETWEEN z."createdAt" AND z.at AND z.room = 0
-        AND (z."roomAt" <= loss.at OR z.waiting)
-        AND z."roomAt" > loss.at - ${ROOM_FRESH_MS} * interval '1 millisecond'
-        AND z."lastSeenAt" > loss.at - ${IDLE_MS} * interval '1 millisecond'
-        AND (z.state IS NULL OR z.state = 'working' OR (z.waiting AND z."statusAt" > loss.at))
-    ) AS masked FROM last_connection loss WHERE loss.at <= ${now} ORDER BY loss.at DESC` : [];
+    SELECT loss.*, (
+      SELECT MAX(peer.room) FROM connections peer WHERE peer."seatId" = loss."seatId" AND peer.id <> loss.id
+        AND peer."roomAt" > loss.at - ${ROOM_FRESH_MS} * interval '1 millisecond'
+        AND peer."lastSeenAt" > loss.at - ${IDLE_MS} * interval '1 millisecond'
+        AND (peer.state IS NULL OR peer.state = 'working' OR (peer.room = 0 AND peer.waiting AND peer."statusAt" > loss.at))
+        AND ((peer.room = 0 AND loss.at BETWEEN peer."createdAt" AND peer.at AND (peer."roomAt" <= loss.at OR peer.waiting))
+          OR (peer.room > 0 AND GREATEST(peer."createdAt", peer."statusAt") <= GREATEST(loss.at, peer."roomAt")
+            AND GREATEST(loss.at, peer."roomAt") < peer.at))
+    ) AS "peerRoom" FROM last_connection loss WHERE loss.at <= ${now} ORDER BY loss.at DESC` : [];
   const bySeat = new Map<string, Date>();
   for (const row of losses) {
-    if (bySeat.has(row.seatId)) continue;
+    if (bySeat.has(row.seatId) || (row.peerRoom ?? 0) > 0) continue;
     const { observed } = checks.get(row.seatId)!;
     const source = observed ? observed.find(item => item.id === row.id) : row;
     if (!source || (source.roomAt && source.roomAt > row.at) || (source.lastSeenAt && source.lastSeenAt > row.at)
       || (!observed && row.statusAt > row.at)) continue;
     const reading = seatRoom({ ...source, byRunner: true, roomProgram: null }, source, row.at);
-    if (reading.kind === 'room' || (reading.live && !row.masked)) bySeat.set(row.seatId, row.at);
+    if (reading.kind === 'room' || (reading.live && row.peerRoom === null)) bySeat.set(row.seatId, row.at);
   }
   return bySeat;
 }
@@ -217,7 +218,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
     const latest = history.get(seat.userId);
     const available = !previous.saysNoRoom && contributes(previous.room);
     if (!available && (!reporting || previous.saysNoRoom || latest || seat.roomAt)) {
-      priorChecks.set(seat.id, { latest, includeTrial: reporting || changes?.get(seat.id) === 'lost' });
+      priorChecks.set(seat.id, { latest });
     }
     snapshots.push({ seat, prior, previous, available, latest });
   }
@@ -239,7 +240,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
     if (lostCapacity) {
       const gone = prior.filter(row => row.usable && contributes(runnerRoom(row, at))
         && !current.some(source => source.id === row.id && source.usable));
-      if (gone.length) interveningChecks.set(seat.id, { latest, includeTrial: true, observed: gone });
+      if (gone.length) interveningChecks.set(seat.id, { latest, observed: gone });
     }
     transitions.push({ ...snapshot, current, change, connected, next, lostCapacity });
   }
