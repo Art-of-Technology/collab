@@ -148,8 +148,10 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
   }[]>`
     WITH connections AS (
       SELECT s.id AS "seatId", r.id, t."createdAt", LEAST(t."revokedAt", t."tokenExpiresAt") AS at,
-        r.state, r."lastSeenAt", r."updatedAt" AS "statusAt", f.room, f.at AS "roomAt", cutoff.waiting,
-        s.room = 0 AND s."roomAt" >= f.at AS "settledZero", r."trialSeatId" IS NULL OR cutoff.trial AS eligible
+        r.state, r."updatedAt" AS "statusAt", f.room, f.at AS "roomAt",
+        CASE WHEN r."lastSeenAt" > LEAST(t."revokedAt", t."tokenExpiresAt")
+          THEN GREATEST(t."createdAt", r."updatedAt", f.at) ELSE r."lastSeenAt" END AS "lastSeenAt",
+        cutoff.waiting, r."trialSeatId" IS NULL OR cutoff.trial AS eligible
       FROM (VALUES ${Prisma.join(cutoffs)}) cutoff(id, since, waiting, trial)
       JOIN "AgentSeat" s ON s.id = cutoff.id
       JOIN "AppToken" t ON t."userId" = s."userId" AND t."workspaceId" = s."workspaceId"
@@ -166,7 +168,7 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
     SELECT loss.*, EXISTS (
       SELECT 1 FROM connections z WHERE z."seatId" = loss."seatId" AND z.id <> loss.id
         AND loss.at BETWEEN z."createdAt" AND z.at AND z.room = 0
-        AND (z."roomAt" <= loss.at OR (z.waiting AND z."settledZero"))
+        AND (z."roomAt" <= loss.at OR z.waiting)
         AND z."roomAt" > loss.at - ${ROOM_FRESH_MS} * interval '1 millisecond'
         AND z."lastSeenAt" > loss.at - ${IDLE_MS} * interval '1 millisecond'
         AND (z.state IS NULL OR z.state = 'working' OR (z.waiting AND z."statusAt" > loss.at))
@@ -196,8 +198,8 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
     return before;
   }
   const changes = reporting ? undefined : event.changes;
-  const quietCompany = (row: Parameters<typeof runnerRoom>[0]) => row.kind === 'company' && row.state === null && row.room === null;
-  const quiet = new Set([...before.values()].flat().filter(quietCompany).map(row => row.id));
+  const quiet = new Set([...before.values()].flat()
+    .filter(row => row.kind === 'company' && row.state === null && row.room === null).map(row => row.id));
   const silentTrials = new Set(quiet.size ? (await tx.agentRunner.findMany({
     where: { workspaceId, id: { in: [...quiet] }, trialSeatId: { not: null } }, select: { id: true },
   })).map(row => row.id) : []);
@@ -249,7 +251,8 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
     const waiting = latest?.action === 'agent_seat.no_room';
     const { figure: best, saysNoRoom, room: availability } = next;
     const silent = availability.kind === 'unknown' && !availability.live;
-    const loss = intervening.get(seat.id) ?? past.get(seat.id);
+    const fromUnknown = reporting && previous.room.kind === 'unknown' && saysNoRoom;
+    const loss = intervening.get(seat.id) ?? (fromUnknown ? undefined : past.get(seat.id));
     const newLoss = lostCapacity || (!!loss && (!latest || loss > latest.createdAt));
     const after = saysNoRoom || (silent && (lostCapacity || !!loss)
       && bestRoom(current.filter(row => runnerRoom(row, checkedAt).kind === 'no_room'), checkedAt).saysNoRoom);
@@ -269,9 +272,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
     }
     if (departing && silent && !after) continue;
     if (change && !newLoss && (departing || after) && after === waiting) continue;
-    const firstZero = reported?.has(seat.id) && !previous.saysNoRoom && saysNoRoom
-      && prior.some(row => quietCompany(row) && current.some(source => source.id === row.id && source.usable && source.room === 0));
-    spells.push({ id: seat.id, userId: seat.userId, before: !newLoss && !firstZero && (!reporting || previous.saysNoRoom || !!loss),
+    spells.push({ id: seat.id, userId: seat.userId, before: !newLoss && (!reporting || previous.saysNoRoom || !!loss),
       after, at: after && loss && (!waiting || newLoss) ? loss : at });
   }
   for (const group of Map.groupBy(spells, spell => spell.at.getTime()).values()) {
