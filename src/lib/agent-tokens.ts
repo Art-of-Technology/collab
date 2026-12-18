@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'crypto';
-import type { Prisma } from '@prisma/client';
+import { Prisma, type AppToken } from '@prisma/client';
 import { encryptToken } from '@/lib/apps/crypto';
 import { prisma } from '@/lib/prisma';
 import { SEAT_RANK_REFUSAL, seatOwnerAccess } from '@/lib/workspace-authority';
@@ -76,34 +76,35 @@ export async function listSeatOwnerChoices(workspaceId: string) {
   };
 }
 
-async function expiredRunnerTokens(db: Pick<Prisma.TransactionClient, '$queryRaw'>, tokens: { id: string; runnerId: string | null }[], now: Date) {
-  const ids = tokens.filter(token => token.runnerId).map(token => token.id);
-  const expired = ids.length ? await db.$queryRaw<{ id: string }[]>`
-    SELECT t.id FROM "AppToken" t WHERE t.id = ANY(${ids}) AND (t."tokenExpiresAt" <= ${now} OR EXISTS (
-      SELECT 1 FROM "AppToken" n JOIN "AgentRunner" r ON r.id = n."runnerId" AND r."trialSeatId" IS NULL
-      WHERE n."runnerId" = t."runnerId" AND n."userId" = t."userId" AND n."workspaceId" = t."workspaceId"
+// Only ordinary runners lose the original for good when renewal follows expiry, even after a clock correction.
+const ordinaryExpired = (now: Date) => Prisma.sql`EXISTS (
+  SELECT 1 FROM "AgentRunner" r WHERE r.id = t."runnerId" AND r."trialSeatId" IS NULL
+    AND (t."tokenExpiresAt" <= ${now} OR EXISTS (
+      SELECT 1 FROM "AppToken" n WHERE n."runnerId" = t."runnerId" AND n."userId" = t."userId" AND n."workspaceId" = t."workspaceId"
         AND n."createdAt" > t."createdAt" AND n."createdAt" >= t."tokenExpiresAt"
-    ))` : [];
-  return new Set(expired.map(row => row.id));
-}
+    ))
+)`;
 
 async function hasLiveToken(tx: Prisma.TransactionClient, appId: string, workspaceId: string, userId: string) {
   const now = new Date();
-  const tokens = await tx.appToken.findMany({
-    where: { appId, workspaceId, userId, isRevoked: false, tokenExpiresAt: { gte: now } }, select: { id: true, runnerId: true },
-  });
-  return tokens.length > (await expiredRunnerTokens(tx, tokens, now)).size;
+  const [token] = await tx.$queryRaw<{ id: string }[]>`
+    SELECT t.id FROM "AppToken" t
+    WHERE t."appId" = ${appId} AND t."workspaceId" = ${workspaceId} AND t."userId" = ${userId}
+      AND NOT t."isRevoked" AND t."tokenExpiresAt" >= ${now} AND NOT ${ordinaryExpired(now)}
+    LIMIT 1`;
+  return !!token;
 }
 
 /** Unrevoked agent tokens of a workspace, or null while the agent app is not provisioned and published. */
 export async function listAgentTokens(workspaceId: string) {
   const app = await agentApp();
   if (app?.status !== 'PUBLISHED') return null;
-  const tokens = await prisma.appToken.findMany({
-    where: { appId: app.id, workspaceId, isRevoked: false },
-    select: { id: true, userId: true, runnerId: true, scopes: true, createdAt: true, tokenExpiresAt: true },
-    orderBy: { createdAt: 'desc' },
-  });
+  const now = new Date();
+  type Listed = Pick<AppToken, 'id' | 'userId' | 'scopes' | 'createdAt' | 'tokenExpiresAt'> & { expired: boolean };
+  const tokens = await prisma.$queryRaw<Listed[]>`
+    SELECT t.id, t."userId", t.scopes, t."createdAt", t."tokenExpiresAt", ${ordinaryExpired(now)} AS expired
+    FROM "AppToken" t WHERE t."appId" = ${app.id} AND t."workspaceId" = ${workspaceId} AND NOT t."isRevoked"
+    ORDER BY t."createdAt" DESC`;
   const names = new Map((await serviceAccounts(prisma, app.id, workspaceId)).map(user => [user.id, user.name]));
   // Other workspaces an account was let into (setAgentWorkspaceAccess): its tokens work there too.
   const elsewhere = names.size ? await prisma.workspaceMember.findMany({
@@ -122,8 +123,6 @@ export async function listAgentTokens(workspaceId: string) {
     return seat ? { id: seat.id, role: seat.role, customRole: seat.customRole?.name ?? null, project: seat.project?.name ?? null, isDefault: seat.isDefault, retired: !!seat.retiredAt,
       owner: seat.owner && personLabel(seat.owner) } : null;
   };
-  const now = new Date();
-  const expired = await expiredRunnerTokens(prisma, tokens, now);
   return tokens.map(token => ({
     id: token.id,
     name: names.get(token.userId ?? '') ?? 'Unknown',
@@ -133,7 +132,7 @@ export async function listAgentTokens(workspaceId: string) {
     access: (token.scopes.every(scope => scope.endsWith(':read')) ? 'read' : 'write') as AgentTokenAccess,
     createdAt: token.createdAt,
     expiresAt: token.tokenExpiresAt,
-    expired: expired.has(token.id) || (!!token.tokenExpiresAt && token.tokenExpiresAt < now),
+    expired: token.expired || (!!token.tokenExpiresAt && token.tokenExpiresAt < now),
   }));
 }
 

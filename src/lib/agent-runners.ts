@@ -209,7 +209,7 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
         AND peer."lastSeenAt" > loss.at - ${IDLE_MS} * interval '1 millisecond'
         AND (peer.state IS NULL OR peer.state = 'working' OR (peer.room = 0 AND peer.waiting AND peer."statusAt" > loss.at))
         AND ((peer.room = 0 AND loss.at BETWEEN peer."createdAt" AND peer.at
-            AND (peer."roomAt" <= loss.at OR (peer.waiting AND peer.since < loss.at)))
+            AND CASE WHEN peer.waiting THEN peer.since < loss.at ELSE peer."roomAt" <= loss.at END)
           OR (peer.room > 0 AND GREATEST(peer."createdAt", peer."statusAt") <= GREATEST(loss.at, peer."roomAt")
             AND GREATEST(loss.at, peer."roomAt") < peer.at))
     ) AS "peerRoom" FROM last_connection loss WHERE loss.at <= ${now} ORDER BY loss.at DESC` : [];
@@ -1026,7 +1026,7 @@ export async function fetchSeats(credential: string, have: string[],
         return false;
       });
       const denied = !connected.size && (trialSeatId
-        ? !held.trialUsedAt || !allowed.has(trialSeatId) || answer.length > 0
+        ? !held.trialUsedAt || answer.length > 0
         : seats.length > 0 || notStored.length > 0);
       const state = denied ? undefined : report.state;
       const stateChanged = state && state !== held.state;
@@ -1034,7 +1034,10 @@ export async function fetchSeats(credential: string, have: string[],
       // State applies to the runner. A refused figure still leaves its seat affected by a pause.
       const measured = new Set(rooms.map(room => room.seat));
       const reportedSeats = state ? connected : measured;
-      const affected = [...current.filter(seat => stateChanged || reportedSeats.has(seat.id)), ...former.filter(seat => !allowed.has(seat.id))];
+      // Rechecking an owner can restore eligibility without restoring a lost connection.
+      const disconnected = former.filter(seat => !connected.has(seat.id));
+      for (const seat of disconnected) allowed.delete(seat.id);
+      const affected = [...current.filter(seat => (stateChanged && allowed.has(seat.id)) || reportedSeats.has(seat.id)), ...disconnected];
       const sources = capacityAccepted ? await runnerRooms(tx, affected.map(row => row.id), at) : undefined;
       // Changing between two states without room does not end a refused seat's existing wait.
       const changed = stateChanged ? affected.filter(seat => {
@@ -1051,15 +1054,18 @@ export async function fetchSeats(credential: string, have: string[],
         const reconnected = company && connections.some(token => token.active && reportedSeats.has(accounts.get(token.userId)!)
           && !token.unavailable && token.createdAt > contact && !token.covered);
         const seen = reconnected && !trialSeatId && (!last || at > last) ? at : touch ? now : undefined;
-        if (stateChanged && trialSeatId && !connected.size) {
+        // Used trials no longer supply capacity. Order their reports even when contact is throttled or the state repeats.
+        const version = trialSeatId && held.trialUsedAt && state ? new Date(Math.max(+at, +held.updatedAt + 1)) : undefined;
+        if (stateChanged && trialSeatId && version && !connected.size) {
+          await tx.agentRunner.update({ where: { id: runner.id }, data: { updatedAt: version } });
           confirmState = () => prisma.agentRunner.updateMany({
-            where: { id: runner.id, trialSeatId, removedAt: null, lastSeenAt: last, state: held.state, updatedAt: held.updatedAt },
-            data: { state, updatedAt: at },
+            where: { id: runner.id, trialSeatId, removedAt: null, lastSeenAt: last, state: held.state, updatedAt: version },
+            data: { state, updatedAt: version },
           });
         } else if (touch && !capacityAccepted && company) await heartbeat(tx);
         else if (state || touch || reconnected) await tx.agentRunner.update({ where: { id: runner.id }, data: {
           ...(state && { state }), ...(seen && { lastSeenAt: seen }),
-          updatedAt: (reconnected && trialSeatId) || stateChanged ? at : held.updatedAt,
+          updatedAt: version ?? ((reconnected && trialSeatId) || stateChanged ? at : held.updatedAt),
         } });
         for (const { seat: seatId, room, program } of rooms) {
           const key = { seatId, runnerId: runner.id };
@@ -1068,7 +1074,7 @@ export async function fetchSeats(credential: string, have: string[],
         return measured;
       } });
       // A trial can report its own finished run after delivery stops, so check the eligible seat independently of the reply.
-      const ours = { seatId: { in: [...allowed] }, seat: mine, ...(trialSeatId && {
+      const ours = { seatId: { in: current.map(seat => seat.id) }, seat: mine, ...(trialSeatId && {
         runnerId: runner.id, workspaceId, issue: { workspaceId, projectId: current[0]?.projectId ?? undefined,
           project: { workspaceId, OR: [{ isArchived: null }, { isArchived: false }] } },
       }) };

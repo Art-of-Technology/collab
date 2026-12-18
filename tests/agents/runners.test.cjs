@@ -950,8 +950,8 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
         now = deadline - 1;
         const beginRead = () => { now = deadline + offset; };
         const timed = loadRunners(Clock);
-        const fetchSeat = async have => {
-          const reply = await timed.fetchSeats(credential, have, { rooms: [{ seat: ada.id, room: 80, program: 'test' }] });
+        const fetchSeat = async (have, state) => {
+          const reply = await timed.fetchSeats(credential, have, { state, rooms: [{ seat: ada.id, room: 80, program: 'test' }] });
           assert.deepEqual(Array.from(reply.refused), [ada.id], 'the used trial refuses the room report exactly once');
           assert.deepEqual(Array.from(reply.seats, s => [s.id, s.ownerId]), [[ada.id, lvMember]]);
           return reply.seats[0];
@@ -1020,17 +1020,18 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
       else assert.equal(await me(seat.token), 200);
     });
 
-    await testLeaseRenewal(`a returning owner and a late extension recover the ${keep ? 'held' : 'new'} seat after empty selection`, async ({ tokenId, fetchSeat, beginRead, extend }) => {
+    await testLeaseRenewal(`a returning owner and a late extension recover the ${keep ? 'held' : 'new'} seat after empty selection`, async ({ runnerId, tokenId, fetchSeat, beginRead, extend }) => {
       beginRead();
       let reads = 0;
       const request = () => afterRead(prisma, '$queryRaw', () => {
         if (++reads === 1) return setTrialOwnerActive(false);
-      }, () => fetchSeat(keep ? [tokenId] : []));
+      }, () => fetchSeat(keep ? [tokenId] : [], keep ? undefined : 'paused'));
       try {
         const seat = await afterRead(prisma, '$transaction', async () => {
           await setTrialOwnerActive(true);
           await extend();
         }, request);
+        if (!keep) assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } })).state, 'paused');
         assert.equal(seat.problem, undefined);
         if (keep) assert.equal(seat.tokenId, tokenId);
         else assert.equal(await me(seat.token), 200);
@@ -1560,6 +1561,27 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
       () => timed.fetchSeats(credential, [], { state: 'paused', rooms: [{ seat: ada.id, room: 0, program: 'test' }] })),
     { code: 'handoff_unavailable', status: 503 });
     assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } })).state, 'working');
+  });
+
+  for (const later of [false, true]) await t.test(`a recovered pause respects a later working report (${later})`, async t => {
+    const { credential, runnerId, tokenId, start } = await trialAtCheckout(t);
+    t.after(() => setTrialOwnerActive(true));
+    await start();
+    await runners.fetchSeats(credential, [tokenId], { state: 'working' });
+    const now = Date.now() + 1000;
+    const timed = loadRunners(class extends Date { constructor(value = now) { super(value); } });
+    await setTrialOwnerActive(false);
+    let reported = false;
+    const reply = await afterRead(prisma.agentSeat, 'findMany', () => setTrialOwnerActive(true), () =>
+      afterRead(prisma, '$transaction', async () => {
+        if (reported || !later) return;
+        reported = true;
+        const fresh = await timed.fetchSeats(credential, [tokenId], { state: 'working' });
+        assert.equal(fresh.seats[0].tokenId, tokenId);
+      }, () => timed.fetchSeats(credential, [], { state: 'paused' })));
+    assert.ok(reply.seats[0].tokenId);
+    assert.equal(reported, later);
+    assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } })).state, later ? 'working' : 'paused');
   });
 
   await t.test('an empty selection followed by a failed trial recovery keeps the state', async t => {
