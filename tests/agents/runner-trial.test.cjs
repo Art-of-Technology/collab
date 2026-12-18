@@ -350,6 +350,53 @@ test('one seat for a company trial', async t => {
     return { seat, personal, pool, input: { workspaceId: seat.workspaceId, actorId: 'owner', runnerId: pool.id } };
   };
 
+  await t.test('losing a working peer and repeating a company pause take constant reads across seats', async t => {
+    const { seat, personal, pool, input } = await sharedSeat(t, 'batch wait', false);
+    t.after(() => runners.runnerGoodbye(pool.credential));
+    let reads = 0, now = Date.now() + 1000, held = [];
+    class Clock extends Date { constructor(value = now) { super(value); } }
+    const issuer = loadTokens(Clock);
+    const client = prisma.$extends({ query: { $queryRaw({ args, query }) { reads++; return query(args); } } });
+    const service = load('src/lib/agent-runners.ts', { ...deps, '@/lib/agent-seats': seats, '@/lib/agent-tokens': issuer,
+      '@/lib/prisma': { prisma: client } }, { ...globals, Date: Clock });
+    const pause = () => service.fetchSeats(pool.credential, held, { state: 'paused' });
+    const measure = async selected => {
+      held = (await pause()).seats.map(row => row.tokenId);
+      now += 1000;
+      await service.fetchSeats(personal.credential, [], { state: 'working' });
+      now += 1000;
+      const loss = new Date(now);
+      reads = 0;
+      assert.equal((await service.renewRunnerTokens({ ...input, runnerId: personal.id })).revokedTokens, selected.length);
+      const onLoss = reads;
+      now += 60_000;
+      reads = 0;
+      assert.equal((await pause()).seats.length, selected.length);
+      assert.ok(onLoss && reads);
+      for (const row of selected) await checkDeadlines(row, loss, new Date(now));
+      return [onLoss, reads];
+    };
+    const single = await measure([seat]);
+    const batch = [seat];
+    for (let i = 1; i < 5; i++) {
+      const extra = await makeSeat(`batch wait ${i}`, 'owner', seat.workspaceId);
+      t.after(() => seats.retireSeat({ workspaceId: seat.workspaceId, actorId: 'owner', seatId: extra.id }));
+      batch.push(extra);
+    }
+    assert.deepEqual(await measure(batch), single);
+
+    const working = await service.fetchSeats(personal.credential, [], { state: 'working', rooms: batch.map(room) });
+    const losses = new Map();
+    for (const { id, tokenId } of working.seats) {
+      now += 1000;
+      assert.equal(await issuer.revokeAgentToken({ ...input, tokenId }), true);
+      losses.set(id, new Date(now));
+    }
+    now += 1000;
+    await pause();
+    for (const row of batch) await checkDeadlines(row, losses.get(row.id), new Date(now));
+  });
+
   for (const item of ['room', 'ended']) await t.test(`a rejected ${item} on first trial contact preserves the paused owner's wait`, async t => {
     const { seat, personal, pool } = await sharedSeat(t, `rejected first ${item}`, true);
     await runners.fetchSeats(personal.credential, [], { state: 'paused', rooms: [{ ...room(seat), room: 0 }] });
