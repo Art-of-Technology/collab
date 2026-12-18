@@ -230,7 +230,7 @@ type RoomChanges = Map<string, 'lost' | 'recovered'>;
 async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
   seats: Prisma.AgentSeatGetPayload<{ select: typeof roomFields }>[],
   at: Date, before: Awaited<ReturnType<typeof runnerRooms>> | undefined,
-  event: { allowed: Set<string>; report: () => Promise<Set<string>> } | { runnerId: string; changes?: RoomChanges }) {
+  event: { runnerId: string; allowed: Set<string>; report: () => Promise<Set<string>> } | { runnerId: string; changes?: RoomChanges }) {
   const reporting = 'report' in event;
   if (!before || !seats.length) {
     if (reporting) await event.report();
@@ -282,7 +282,10 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
         && !current.some(source => source.id === row.id && source.usable));
       if (gone.length) interveningChecks.set(seat.id, { latest, observed: gone });
     }
-    transitions.push({ ...snapshot, current, change, connected, next, lostCapacity });
+    const previous = reporting && snapshot.previous.room.kind === 'unknown' && next.saysNoRoom
+      ? bestRoom(prior.filter(row => row.id === event.runnerId || row.state !== null || row.room !== null), at)
+      : snapshot.previous;
+    transitions.push({ ...snapshot, previous, current, change, connected, next, lostCapacity });
   }
   const intervening = await roomLosses(tx, interveningChecks, new Date());
   const spells = [];
@@ -962,7 +965,6 @@ export async function fetchSeats(credential: string, have: string[],
             continue;
           }
           kept = undefined;
-          if (trialSeatId) continue;
         }
         answer.push({ ...holding(kept), problem: error.code });
       }
@@ -1033,10 +1035,12 @@ export async function fetchSeats(credential: string, have: string[],
       // Changing between two states without room does not end a refused seat's existing wait.
       const changed = stateChanged ? affected.filter(seat => {
         if (reportedSeats.has(seat.id) || !allowed.has(seat.id)) return true;
-        const prior = sources?.get(seat.id)?.find(source => source.id === runner.id);
-        return prior?.usable && !(saysNoRoom(prior, held.state, at) && saysNoRoom(prior, state, at));
+        const rows = sources?.get(seat.id) ?? [];
+        const prior = rows.find(source => source.id === runner.id);
+        return prior && (prior.usable || bestRoom(rows, at).figure === prior)
+          && !(saysNoRoom(prior, held.state, at) && saysNoRoom(prior, state, at));
       }) : affected;
-      const readings = await refreshRoom(tx, workspaceId, changed, at, sources, { allowed, report: async () => {
+      const readings = await refreshRoom(tx, workspaceId, changed, at, sources, { runnerId: runner.id, allowed, report: async () => {
         const touch = reportedContact && (!last || last < cutoff);
         // An ordinary renewal can overlap its predecessor even if the issuer minted it after the last heartbeat.
         // A state applies to the whole runner. A figure alone confirms contact only for that seat.
@@ -1111,7 +1115,7 @@ export async function fetchSeats(credential: string, have: string[],
       const prepared = answer[0];
       trial = await trialDelivery(prisma, runner.id, trialSeatId, seats[0], prepared);
       if (!trial.deliver) break;
-      if (prepared && (trial.tokenCurrent || 'problem' in prepared)) {
+      if (prepared && ('problem' in prepared ? prepared.problem !== 'handoff_unavailable' : trial.tokenCurrent)) {
         if (!trial.tokenCurrent) {
           prepared.tokenId = null;
           prepared.expiresAt = null;
