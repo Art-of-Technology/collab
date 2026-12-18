@@ -271,11 +271,10 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
   const { id, runnerId, workspaceId, userId, accessToken, tokenExpiresAt } = token;
   const expired = () => tokenExpiresAt && tokenExpiresAt <= new Date();
   if (expired()) return 'expired';
-  const expiredBeforeRenewal = (db: Pick<typeof prisma, 'appToken'>) => tokenExpiresAt && db.appToken.findFirst({
-    where: { runnerId, userId, workspaceId, createdAt: { gt: token.createdAt, gte: tokenExpiresAt },
-      workspace: { agentRunners: { some: { id: runnerId, trialSeatId: null } } } },
-    select: { id: true },
-  });
+  const renewal = tokenExpiresAt && { runnerId, userId, workspaceId, createdAt: { gt: token.createdAt, gte: tokenExpiresAt },
+    workspace: { agentRunners: { some: { id: runnerId, trialSeatId: null } } } };
+  const expiredBeforeRenewal = (db: Pick<typeof prisma, 'appToken'>) =>
+    renewal && db.appToken.findFirst({ where: renewal, select: { id: true } });
   if (adoptedTokens.has(id)) {
     try {
       const elapsed = await expiredBeforeRenewal(prisma);
@@ -291,11 +290,14 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
   const unused = token.updatedAt.getTime() === token.createdAt.getTime();
   const recordFirstUse = async (db: Pick<typeof prisma, 'appToken'>, where = current.where) => {
     const now = new Date();
+    // A later issue can commit after the preflight. Confirm eligibility in both first-use decisions.
+    const eligible = { ...where, tokenExpiresAt: tokenExpiresAt && { equals: tokenExpiresAt, gt: now },
+      ...(renewal && { AND: { workspace: { systemAppTokens: { none: renewal } } } }) };
     const recorded = await db.appToken.updateMany({
-      where: { ...where, updatedAt: token.createdAt, tokenExpiresAt: tokenExpiresAt && { equals: tokenExpiresAt, gt: now } },
+      where: { ...eligible, updatedAt: token.createdAt },
       data: { updatedAt: new Date(Math.max(now.getTime(), token.createdAt.getTime() + 1)) },
     });
-    return recorded.count > 0 || !!await db.appToken.findUnique({ where: { ...where, updatedAt: { not: token.createdAt } }, select: current.select });
+    return recorded.count > 0 || !!await db.appToken.findUnique({ where: { ...eligible, updatedAt: { not: token.createdAt } }, select: current.select });
   };
   const older = { runnerId, userId, isRevoked: false, createdAt: { lt: token.createdAt } };
   let validating = false;
