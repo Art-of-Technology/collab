@@ -145,7 +145,7 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
     seatId: string; id: string; at: Date; state: string | null;
     lastSeenAt: Date | null; room: number | null; roomAt: Date | null;
   }[]>`
-    SELECT s.id AS "seatId", r.id, LEAST(t."revokedAt", t."tokenExpiresAt") AS at,
+    SELECT s.id AS "seatId", r.id, MAX(LEAST(t."revokedAt", t."tokenExpiresAt")) AS at,
       r.state, r."lastSeenAt", f.room, f.at AS "roomAt"
     FROM (VALUES ${Prisma.join(cutoffs)}) cutoff(id, since, trial)
     JOIN "AgentSeat" s ON s.id = cutoff.id
@@ -155,8 +155,11 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
       AND (r."trialSeatId" IS NULL OR (cutoff.trial AND r."trialUsedAt" IS NULL AND r."trialSeatId" = s.id AND NOT ${retiredTrial()}))
     LEFT JOIN "AgentSeatRoom" f ON f."seatId" = s.id AND f."runnerId" = r.id
     WHERE t."tokenExpiresAt" IS NOT NULL AND (NOT t."isRevoked" OR t."revokedAt" IS NOT NULL)
-      AND LEAST(t."revokedAt", t."tokenExpiresAt") BETWEEN GREATEST(t."createdAt", cutoff.since) AND ${now}
-      AND ${currentSeatToken} ORDER BY at DESC` : [];
+      AND t."createdAt" <= ${now} AND LEAST(t."revokedAt", t."tokenExpiresAt") >= GREATEST(t."createdAt", cutoff.since)
+      AND ${currentSeatToken}
+    GROUP BY s.id, r.id, f.id
+    HAVING MAX(LEAST(t."revokedAt", t."tokenExpiresAt")) <= ${now}
+    ORDER BY at DESC` : [];
   const bySeat = new Map<string, { measured?: Date; working?: typeof losses[number] }>();
   for (const row of losses) {
     const loss = bySeat.get(row.seatId);
@@ -200,7 +203,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string,
     const prior = before.get(seat.id)!.filter(row => !silentTrials.has(row.id));
     const previous = bestRoom(prior, at);
     const latest = history.get(seat.userId);
-    const available = contributes(previous.room);
+    const available = !previous.saysNoRoom && contributes(previous.room);
     if (!available && (!reporting || previous.saysNoRoom || latest || seat.roomAt)) {
       priorChecks.set(seat.id, { since: latest?.createdAt, includeTrial: reporting || changes?.get(seat.id) === 'lost' });
     }
