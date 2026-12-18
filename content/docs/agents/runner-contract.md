@@ -600,11 +600,13 @@ Room is the percent of allowance a seat has left on the program it would run nex
 
 Both `state` and `rooms` are optional. In an entry of `rooms`, all three fields are required.
 
-Check `refused` for the IDs of seats whose figures Collab skipped. A personal, company or trial runner can see a seat in both `seats` and `refused` if it could not connect to that seat. Collab keeps eligible figures for other seats in the same report. An accepted `state` applies to all the runner’s eligible seats, even those in `refused`.
+Check `refused` for the IDs of seats whose figures Collab skipped. A personal, company or trial runner can see a seat in both `seats` and `refused` if it could not connect to that seat. Collab keeps eligible figures for other seats in the same report.
+
+An accepted change to `state` applies to all the runner’s eligible seats, even those in `refused`. If you omit `state` or repeat it, Collab keeps the saved figure and any existing reassignment waits for seats listed in both `seats` and `refused`.
 
 Collab checks the connection before saving the report. If the token expires or is revoked, or if the seat account becomes inactive, the final reply may omit the token or seat. Collab keeps the state and figures it already accepted.
 
-For a one-seat trial, report room only for the selected seat before checkout. Once the run starts, Collab refuses new figures even while it still returns the seat for that run.
+For a one-seat trial, report room only for the selected seat before checkout. Once the run starts, Collab refuses new figures even while it still returns the seat for that run. If the selected seat becomes ineligible, Collab keeps the runner’s previous state even when the reply lists no seats.
 
 - **Room reports carry only the seat ID, percentage and program name.** Keep the optional account label on checkout. Collab refuses extra keys in a room report.
 - Collab stores a figure with the time it arrived, by its own clock. Send the figures with every call: a figure at least 15 minutes old counts as unknown.
