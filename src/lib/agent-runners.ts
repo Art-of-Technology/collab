@@ -1085,7 +1085,7 @@ export async function fetchSeats(credential: string, have: string[],
       for (const row of answer) if (row.tokenId && allowed.has(row.id)) connected.add(row.id);
       if (trialSeatId && !answer.length && connections.some(token => token.active && !token.unavailable && have.includes(token.id))) connected.add(trialSeatId);
       // A token may expire after selection. Its account must still be active at the report check.
-      if (capacityReport && !held.trialUsedAt && connected.size) {
+      if (capacityReport && connected.size) {
         const active = new Map(connections.map(row => [row.userId, row.active]));
         const missing = current.filter(row => connected.has(row.id) && !active.has(row.userId)).map(row => row.userId);
         if (missing.length) {
@@ -1187,18 +1187,24 @@ export async function fetchSeats(credential: string, have: string[],
     reportTransaction = undefined;
     if (!trialSeatId && answer.length) {
       const original = new Map(seats.map(seat => [seat.id, seat]));
+      const checkDelivery = (tokens: Claim[], current: SeatIdentity[]) => {
+        const eligible = new Set(current.map(row => row.id)), now = new Date();
+        const usable = new Set(tokens.filter(token => usableAt(token, now)).map(token => token.id));
+        const withheld = (id: string, seat: string) => !eligible.has(seat) || !usable.has(id);
+        const omitted = [...issued].flatMap(([id, { seatId }]) => withheld(id, seatId) ? [id] : []);
+        const lost = [...contributions].flatMap(([id, seat]) => withheld(id, seat) ? [id] : []);
+        return { eligible, usable, omitted, lost };
+      };
       let prepared = false;
       while (answer.length) {
         const ids = [...new Set([...contributions.keys(), ...answer.flatMap(row => row.tokenId ? [row.tokenId] : [])])];
-        const waiting = [...issued].filter(([id]) => !contributions.has(id));
-        const pending = waiting.map(([, row]) => row.auditId);
+        const pending = [...issued].flatMap(([id, row]) => contributions.has(id) ? [] : [row.auditId]);
         const read = async (tx: Prisma.TransactionClient) => {
           const tokens = await readClaims(tx, ids);
           const current = await matchingSeats(tx, workspaceId, answer.map(row => original.get(row.id)!), priorRetirements, mine);
           if (prepared && pending.length && !handoff) {
-            const eligible = new Set(current.map(row => row.id)), now = new Date();
-            const live = new Set(tokens.filter(token => usableAt(token, now)).map(token => token.id));
-            if (waiting.some(([id, row]) => !eligible.has(row.seatId) || !live.has(id))) return { tokens, current };
+            const { omitted, lost } = checkDelivery(tokens, current);
+            if (omitted.length || lost.length) return { tokens, current };
             const [row] = await tx.$queryRaw<{ pending: string | null }[]>`
               SELECT jsonb_object_agg(id, details->'pending')::text AS pending FROM (
                 SELECT id, details FROM "AppAuditLog" WHERE ${creationScope(pending)} AND details ? 'pending' ORDER BY id FOR UPDATE
@@ -1213,15 +1219,9 @@ export async function fetchSeats(credential: string, have: string[],
           await acknowledged(pending, error, true);
           return prisma.$transaction(read, { isolationLevel: 'RepeatableRead' });
         });
-        const eligible = new Set(current.map(row => row.id));
+        const { eligible, usable, omitted, lost } = checkDelivery(tokens, current);
         answer = answer.filter(row => eligible.has(row.id) ||
           (!company && !row.tokenId && 'problem' in row && row.problem === 'seat_changed'));
-        const usable = new Set(tokens.map(row => row.id));
-        const now = new Date();
-        for (const token of tokens) if (!usableAt(token, now)) usable.delete(token.id);
-        const withheld = (id: string, seat: string) => !eligible.has(seat) || !usable.has(id);
-        const omitted = [...issued].flatMap(([id, { seatId }]) => withheld(id, seatId) ? [id] : []);
-        const lost = [...contributions].flatMap(([id, seat]) => withheld(id, seat) ? [id] : []);
         if (omitted.length || lost.length) {
           await cleanup(omitted, lost);
           continue;

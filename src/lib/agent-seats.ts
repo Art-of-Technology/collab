@@ -399,7 +399,6 @@ export async function roomLosses(tx: Prisma.TransactionClient, checks: LossCheck
           THEN GREATEST(began, r."updatedAt", f.at) ELSE r."lastSeenAt" END AS "lastSeenAt",
         cutoff.waiting, cutoff.since,
         CASE WHEN (r.kind = 'person' AND cutoff.waiting AND f.room = 0) OR (cutoff.observed AND r."trialSeatId" IS NOT NULL)
-          OR (r."trialSeatId" IS NULL AND t.id = ANY(cutoff.withdrawn))
           THEN began ELSE GREATEST(r."updatedAt", f.at,
             CASE WHEN r."trialSeatId" IS NULL AND r.state = 'working' AND NOT cutoff.waiting THEN cutoff.since END,
             CASE WHEN r."lastSeenAt" <> began AND (NOT cutoff.waiting OR r."lastSeenAt" > began
@@ -423,7 +422,8 @@ export async function roomLosses(tx: Prisma.TransactionClient, checks: LossCheck
     ), connections AS (
       SELECT "seatId", id, "createdAt", at, state, "statusAt", room, "roomAt", "lastSeenAt", waiting, since FROM periods
       WHERE (since IS NULL OR at >= since) AND (coverage @> tsrange(LEAST(contact, "createdAt"), "createdAt", '[]')
-        OR (contact = GREATEST("statusAt", "roomAt") AND contact >= since AND contact < "createdAt" AND NOT coverage @> contact))
+        OR (contact = GREATEST("statusAt", "roomAt") AND (since IS NULL OR contact >= since)
+          AND NOT EXISTS (SELECT 1 FROM unnest(coverage) span WHERE upper(span) >= contact AND upper(span) < "createdAt")))
     ), last_connection AS (
       SELECT DISTINCT ON ("seatId", id) * FROM connections ORDER BY "seatId", id, at DESC, "createdAt" DESC
     )
