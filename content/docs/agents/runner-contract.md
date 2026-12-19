@@ -592,20 +592,28 @@ Room is the percent of allowance a seat has left on the program it would run nex
 
 | Field | Type | What it is |
 | --- | --- | --- |
-| `state` | `working`, `paused` or `disk_full` | How the runner itself is. Collab keeps it until you send another, so send it with every call. |
+| `state` | `working`, `paused` or `disk_full` | Send the runner’s current state with every call. |
 | `rooms` | list, up to 1000 entries | One entry per seat you report for. A seat appears at most once. The body as a whole stays within 64 KiB, which long names reach before 1000 entries. |
-| `seat` | text, 1 to 128 characters | The seat's `id`, as the answer of this call lists it. |
+| `seat` | text, 1 to 128 characters | The seat's `id` from `seats`. |
 | `room` | whole number, 0 to 100 | Percent of allowance left, after your own hold-back. `0` means no room: the allowance is used up, or the seat cannot run now for a reason of your own (switched off, paused, or no program signed in). Collab reads it as "its runner reports no room". |
 | `program` | text, 1 to 64 printable ASCII characters after trimming | The name of the program the seat would run next, such as `Claude Code`. Collab stores the trimmed name. |
 
 Both `state` and `rooms` are optional. In an entry of `rooms`, all three fields are required.
 
+Check `refused` for the IDs of seats whose figures Collab skipped. A personal, company or trial runner can see a seat in both `seats` and `refused` if it could not connect to that seat. Collab keeps eligible figures for other seats in the same report.
+
+An accepted state change applies to every eligible seat. For a seat listed in both `seats` and `refused`, Collab keeps its saved figure. Its reassignment waits continue if the state is unchanged or the seat still has no room after the change.
+
+For personal runners, ordinary company runners and unused trials, Collab checks the connection when it selects the seat for the report. Later token expiry or revocation alone does not cancel that reading. Collab refuses figures for seats that could not connect then or have since changed, lost eligibility or had their account deactivated. One qualifying seat is enough to accept `state`. If all listed seats fail these checks, Collab keeps the previous state. Collab rechecks each token before delivery.
+
+For a one-seat trial, report room only for the selected seat before checkout. After checkout, Collab refuses new figures even if it still returns the seat. A change to `state` still requires an active seat account. If the trial reconnects during the same call, Collab can accept the new state then.
+
 - **Room reports carry only the seat ID, percentage and program name.** Keep the optional account label on checkout. Collab refuses extra keys in a room report.
 - Collab stores a figure with the time it arrived, by its own clock. Send the figures with every call: a figure at least 15 minutes old counts as unknown.
 - A seat that is retired and made again, or given another project, role or owner, starts with no figure. Send the figures with your first call after pairing.
-- A call without `state` and `rooms` stores no state and no figure, and is answered exactly as before.
+- If Collab accepts neither a state nor a figure, the call still counts as a check-in and leaves the saved state and figures unchanged. This includes calls that only [report a run’s program](#report-the-program-a-run-used) under `ended`.
 - A value outside the table is `400 invalid_request`, and a body over 64 KiB is `413 body_too_large`. Nothing of that call is stored and no seats are answered.
-- A figure for a seat that this call's answer does not list is not stored. The call is still answered, and the answer names those seats' ids under `refused`. That happens when a seat was retired since your last call: stop running it, as in step 5.
+- If a seat was retired since your last call, stop running it and delete its token as in step 5.
 
 Collab keeps reports separately for each runner. When several runners serve a seat, the largest recent figure from a working runner with a usable token counts. Each runner’s reading follows these rules.
 
@@ -615,7 +623,7 @@ Collab keeps reports separately for each runner. When several runners serve a se
 | No room | No runner is connected, or the runner has not called for 10 minutes (offline), or it said `paused` or `disk_full`, or the seat's fresh figure is `0`. |
 | Unknown | The seat is run by hand, or its runner is connected, online and working but no figure was sent or the figure is at least 15 minutes old. |
 
-A runner that never sent a `state` counts as working. What a runner says about itself comes before the figure: a paused runner has no room, however new its figure is.
+A runner with a fresh figure counts as working even before the first `state` report. A paused runner has no room. A silent second runner can leave room unknown, keeping work in place. If the owner’s runner is paused, has a full disk or has a fresh zero, the silent runner’s first zero preserves both deadlines. The owner can repeat a fresh zero before or after it, even during renewal.
 
 Eligible work can move after a seat has had no room: see [When a seat has had no room for 10 minutes](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes). Keep sending `state` and the figures with every call, also while you are paused or at your cap.
 
