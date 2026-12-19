@@ -406,11 +406,11 @@ export const connectionStart = (token: Prisma.Sql) => Prisma.sql`JOIN LATERAL (
     AND NOT ${unconfirmedToken(Prisma.sql`b.id`)}
 ) start_time`;
 
-export type LossChecks = Map<string, { latest?: { action: string; createdAt: Date }; observed?: Parameters<typeof bestRoom>[0] }>;
+export type LossChecks = Map<string, { latest?: { action: string; createdAt: Date }; observed?: Parameters<typeof bestRoom>[0]; withdrawing?: string }>;
 
 export async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now: Date, history: Prisma.Sql, retired: Prisma.Sql) {
-  const cutoffs = Array.from(checks, ([id, { latest, observed }]) =>
-    Prisma.sql`(${id}, ${latest?.createdAt ?? null}::timestamp, ${latest?.action === 'agent_seat.no_room'}::boolean, ${!!observed}::boolean)`);
+  const cutoffs = Array.from(checks, ([id, { latest, observed, withdrawing }]) =>
+    Prisma.sql`(${id}, ${latest?.createdAt ?? null}::timestamp, ${latest?.action === 'agent_seat.no_room'}::boolean, ${!!observed}::boolean, ${withdrawing ?? null}::text)`);
   const losses = cutoffs.length ? await tx.$queryRaw<{
     seatId: string; id: string; at: Date; state: string | null; statusAt: Date; peerRoom: number | null;
     lastSeenAt: Date | null; room: number | null; roomAt: Date | null;
@@ -429,7 +429,7 @@ export async function roomLosses(tx: Prisma.TransactionClient, checks: LossCheck
               AND r."lastSeenAt" <= LEAST(t."revokedAt", t."tokenExpiresAt") THEN r."lastSeenAt" END) END AS contact,
         range_agg(tsrange(began, LEAST(t."revokedAt", t."tokenExpiresAt"), '[]'))
           OVER (PARTITION BY s.id, r.id) AS coverage
-      FROM (VALUES ${Prisma.join(cutoffs)}) cutoff(id, since, waiting, observed)
+      FROM (VALUES ${Prisma.join(cutoffs)}) cutoff(id, since, waiting, observed, withdrawing)
       JOIN "AgentSeat" s ON s.id = cutoff.id
       JOIN "AppToken" t ON t."userId" = s."userId" AND t."workspaceId" = s."workspaceId"
       JOIN "AgentRunner" r ON r.id = t."runnerId" AND r."workspaceId" = s."workspaceId"
@@ -438,6 +438,15 @@ export async function roomLosses(tx: Prisma.TransactionClient, checks: LossCheck
       ${history}
       LEFT JOIN "AgentSeatRoom" f ON f."seatId" = s.id AND f."runnerId" = r.id
       WHERE t."tokenExpiresAt" IS NOT NULL AND (NOT t."isRevoked" OR t."revokedAt" IS NOT NULL)
+        -- A silent replacement still awaiting withdrawal cannot move the original loss on its own.
+        AND (cutoff.withdrawing IS NULL OR NOT EXISTS (
+          SELECT 1 FROM "AppAuditLog" a JOIN "AppToken" p ON p.id = a.details->'renewal'->>'tokenId'
+          WHERE t."runnerId" = cutoff.withdrawing AND r."trialSeatId" IS NULL AND a."workspaceId" = t."workspaceId"
+            AND a.action = 'agent_token.created' AND a.details->>'tokenId' = t.id AND p."runnerId" = t."runnerId"
+            AND p."workspaceId" = t."workspaceId" AND p."userId" = t."userId" AND NOT (a.details ? 'peerRecovery')
+            AND NOT (a.details->'renewal' ? 'reported') AND LEAST(p."revokedAt", p."tokenExpiresAt") BETWEEN t."createdAt" AND ${now}
+            AND GREATEST(r."updatedAt", f.at) <= LEAST(p."revokedAt", p."tokenExpiresAt")
+        ))
         AND began <= ${now} AND LEAST(t."revokedAt", t."tokenExpiresAt") >= began
         AND (cutoff.since IS NULL OR LEAST(t."revokedAt", t."tokenExpiresAt") >= LEAST(cutoff.since, GREATEST(r."lastSeenAt", r."updatedAt", f.at)))
     ), connections AS (
