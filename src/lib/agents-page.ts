@@ -133,7 +133,7 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
       // The name of the runner of the seat's person, for everyone; the room only for who may see it.
       runner: seat.ownerId ? runnerNames.get(seat.ownerId) ?? null : null,
       room: roomFor(rows[index]),
-      // The person whose sign-in runs the seat; null when no person's subscription pays for it.
+      /** A company runner can use a different account from the seat owner shown here. */
       owner: owner ? owner.name || owner.email || owner.id : null,
       working: runs.map(run => ({ id: run.id, issueId: run.issue.id, issueKey: run.issue.issueKey, title: run.issue.title, since: run.startedAt.toISOString(),
         // A lapsed lease is a lost run whether or not a seat has read its inbox since and marked it.

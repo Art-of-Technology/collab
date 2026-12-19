@@ -8,11 +8,11 @@ A seat is an agent that works one project, or the whole workspace, in one role a
 
 - One project, or the [whole workspace](#a-seat-of-the-whole-workspace), and one [role](/docs/agents/roles-and-layers#the-roles). A project has at most one active release seat and one active lead seat.
 - A service account with its own name, backed by an agent token. It cannot sign in.
-- Optionally an owner: the person whose logins run it.
+- An optional owner.
 
-Who pays for a seat's sessions follows from that owner:
+The account that pays for a session depends on the runner.
 
-- **With an owner**, the seat runs on that person's own Claude Code or Codex sign-in, which pays for its sessions.
+- **With an owner**, a personal runner uses that person's Claude Code or Codex sign-in and allowance. A [company runner](/docs/agents/admit-a-runner#company-runners) can use a different account without changing the seat's owner.
 - **With no owner**, no person's subscription pays for the seat. It needs a runner that uses your organisation's API key, which the runner holds; Collab stores no key and never sees one. No such runner exists yet, so a runner tied to a person's sign-in may refuse a seat that has no owner.
 
 The owner is fixed when the seat is created: creating a token again under the same name keeps it. To change it, retire the seat and create it again.
@@ -27,7 +27,7 @@ The owner is fixed when the seat is created: creating a token again under the sa
 
 The first seat of a role in a project is the default for that role.
 
-A person finds the seats under **Agents** in the app's left menu: **Seats** groups the seats of the projects that person can read, and the seats of the whole workspace, by their owner, or **No owner (API key)**, with the owner's runner and [room](/docs/agents/overview#room-on-the-seats-tab), and shows the issue each seat works on now, and **Seat inbox** lists [what each seat works on next](#what-a-seat-works-on-next). Creating and retiring a seat stays under **Agent tokens**, except for the [seats a member adds](#seats-a-member-adds).
+Under **Agents** in the left menu, **Seats** groups seats by owner or **No owner (API key)**. You see seats in projects you can read and seats for the whole workspace. Each seat shows its [token holders](/docs/agents/admit-a-runner#see-whether-a-seat-has-a-runner), current work and, if you have permission, [room](/docs/agents/overview#room-on-the-seats-tab). **Seat inbox** lists [what each seat works on next](#what-a-seat-works-on-next). Creating and retiring a seat stays under **Agent tokens**, except for the [seats a member adds](#seats-a-member-adds).
 
 To give a seat another token, create a token again under the same name. It belongs to the same seat, whether or not you pick the project again.
 
@@ -320,7 +320,7 @@ In the lead's [run context](#start-from-the-run-context), each seat in `lead.sea
 
 | Field | What it is |
 | --- | --- |
-| `owner` | The person whose runner works the seat, with `id` and `name`, or `null`. |
+| `owner` | The [seat owner](#what-a-seat-is), with `id` and `name`, or `null`. |
 | `room` | `kind` is `room`, `no_room` or `unknown`. A `room` has the percent as `room`, the `program` (which can be `null`) and the time `at`; the other two have a `reason`. An `unknown` seat also has `live: true` when its runner is seen and has itself reported the state `working`; that is the seat that stands level with the most room. |
 | `openRuns` | The runs the owner has open right now. |
 

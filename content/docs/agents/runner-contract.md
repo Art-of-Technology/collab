@@ -144,7 +144,7 @@ Collab sends the repository with each checked-out issue, so no address is typed 
 - In Project settings, under repository connections, anyone with the **Manage agent seats and tokens** permission can select the default repository for agents. One connected repository is automatically the default. Only active connections in the issue's project can resolve as its default. What was chosen is the repository and not the row it was connected by: connecting the same repository a second time, or switching off the row the choice was saved as while another of the same repository stays, keeps the default.
 - With several repositories, if neither the seat's pick nor the project default resolves, checkout for a role that works in a repository returns `409 repository_required` before creating a run. Ask an administrator to choose a default in Project settings.
 - With no connected repository and no typed address, checkout still returns `repository: null` and starts the run, preserving compatibility with runners that have a configured copy.
-- No token, secret or credential is ever in the reply. The runner clones with its owner's own sign-in.
+- No token, secret or credential is ever in the reply. The runner clones using the repository access configured on its machine.
 
 ## The run object
 
@@ -553,7 +553,7 @@ A runner can get its seats' tokens from Collab instead of having them entered by
 1. Call `pair` once. Keep the credential in a file only the runner's user can read. Show the code to the person.
 2. Call `seats` about once a minute, not more often. Until a person has typed the code into Collab it answers `403 runner_pending`.
 3. Keep each token you are given. Send the ids of the tokens you hold as `have` on every call: `{"have":[]}` only while you hold none, because every new token costs the server work.
-4. When an answer carries a token for a seat you already have one for, that is a renewal: start using the new one. The token it replaces ends on your first request with the new one.
+4. When a reply carries a replacement token, [switch to it](#renewal) before discarding the current one.
 5. When a valid reply omits a seat, stop running it and delete its token. This also applies when `seats` is empty.
 6. To report room, add `state` and `rooms` to the same call: see [Report room](#report-room).
 7. Before the machine is deleted on purpose, call `goodbye` as the last act.
@@ -591,7 +591,7 @@ curl -X POST -H "Authorization: Bearer $RUNNER_CREDENTIAL" -H "Content-Type: app
 
 If both token fields are `null`, skip that seat and retry on the next poll with the IDs you still hold in `have`. Keep working on other eligible seats. If a valid reply omits the seat entirely, stop running it and delete its token.
 
-Overlapping requests can finish out of order. A late reply can name a token that has already been revoked. If Collab refuses a token or you lose a reply, poll again with the IDs you still hold.
+Overlapping requests can finish out of order. A late reply can name a token that has already been revoked. If Collab refuses a token, poll again with the IDs you still hold. If you lose the reply or `seats` returns `503 handoff_unavailable`, keep your stored tokens and send their IDs in `have` on the next poll.
 
 ### Report room
 
@@ -654,7 +654,7 @@ Collab places work by the figure: see [Placed by room](/docs/agents/seats#placed
 
 ### Report the program a run used
 
-The issue can show whose allowance a finished or lost run used and its program: see [Give a seat work](/docs/agents/give-a-seat-work). Send the program with the same `seats` call, once a run has ended:
+The [issue timeline](/docs/agents/give-a-seat-work) can show the program beside the [seat owner's](/docs/agents/seats#what-a-seat-is) name for a finished or lost run. A company runner's [account label](#check-an-issue-out-post-runs) appears separately when supplied. Once a run ends, send its program with the same `seats` call.
 
 ```json
 {
@@ -684,9 +684,9 @@ A fetched token lasts 30 days. Renewal applies only to seats Collab still return
 
 When a token has a week or less left, Collab tries to renew it on the next poll. A one-seat trial keeps its current deadline if a proposed replacement would expire sooner. The reply can include `problem: "shorter_renewal"`. Collab can also defer another renewal while a longer one is pending.
 
-- If the reply names the token you hold, keep using it until its expiry or revocation. Poll again as usual.
+- If the reply names the token you hold, keep using it until its expiry or revocation. Poll again as usual. If you lost a renewal reply, Collab may keep returning the same `tokenId` without a new `token` until the one you hold expires.
 - When a replacement arrives, start using it. The first successful switch retires the previous token. Until then, the previous token keeps its own expiry. The seat can show **Renewal not picked up**.
-- A token also ends when a second newer one is made for the same seat: you hold at most two usable tokens for a seat.
+- Each runner can have at most two usable tokens per seat. Issuing another can revoke one of that runner's earlier tokens. Other runners keep their tokens.
 - A runner that is away for the whole week comes back to an expired token. Ask with what you hold to get a replacement for each seat still listed. The seat can still run elsewhere if another runner has a usable token.
 
 Nothing is renewed for a seat run by hand. Those tokens keep the expiry they were made with.

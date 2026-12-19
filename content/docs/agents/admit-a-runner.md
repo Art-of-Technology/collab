@@ -20,7 +20,7 @@ Follow the steps below for a **personal runner**. If the runner will belong to t
 
 > Only type a code your own runner shows you. Whoever shows the code gets the tokens of your seats.
 
-The runner gets its seats the next time it asks.
+The runner gets its seats the next time it asks. If you lose the reply or see **Connection unconfirmed**, refresh **Runners** and check the runner's name and **Runs under**. If the runner is already listed, do not [connect it again](#good-to-know).
 
 ## Company runners
 
@@ -30,7 +30,7 @@ Only workspace Admins, Owners and the primary owner see the selected trial seat 
 
 Choose which seats the machine can use before you enter a code. Neither option is selected by default. For a first test, use **One-seat trial**. **All eligible seats** gives the machine continuing access to every eligible seat in the workspace, including seats added later.
 
-For either option, a seat is eligible if it is set up for a runner and owned by an active workspace member. Retired seats, seats in archived projects and seats run by hand are excluded. The owner does not need a personal runner.
+For either option, a seat must be set up for a runner and belong to the workspace's primary owner or an active member. Retired seats, seats in archived projects and seats run by hand are excluded. The owner does not need a personal runner.
 
 **If you can't confirm the connection**, stop and refresh the page. If the runner is listed, check its access, including the seat and status for a trial. Do not reconnect it. If Collab cannot verify the list, **Connect** stays disabled for both company options. Wait for the workspace owner to check the connection.
 
@@ -43,10 +43,11 @@ For either option, a seat is eligible if it is set up for a runner and owned by 
 3. In **Trial seat**, choose one eligible seat. Match the project, seat name, role and ID with the operator. For a custom role, use the name shown on **Seats**. Stop if the seat is missing or any detail differs.
 4. Start pairing on the trusted company machine. Enter its code in **Company runner code** within 15 minutes, then choose **Connect**.
    - If Collab rejects the seat, the form keeps **One-seat trial** and the code. Check the refreshed list, match the details and select the seat again. A bad code alone does not clear the seat.
-   - If the reply is unclear, [check the company runner list](#company-runners) before trying again.
+   - After a lost reply, **Connection unconfirmed** or **Trial unconfirmed**, [check the company runner list](#company-runners) before trying again.
+   - If you see **Seat details changed**, stop and verify the updated project, seat name and role with the operator before using the runner.
    - If Collab says the company runner did not confirm your selected seat, remove the connection as in step 7 before using the machine.
-5. Check for **1 run available** beside the selected seat. **Seat unavailable** means this runner cannot start a run. It will never substitute another seat.
-6. **Trial used** means the first run started. That run can finish. The runner keeps receiving the seat only while the run is running or waiting with a valid lease. If no run was saved, Collab keeps its allowance. A run that stops early, loses its lease or has its issue deleted still counts.
+5. Check **Access** beside the selected seat. **1 run available** means the seat is eligible and the trial is unused. **Seat unavailable** means this runner cannot start a run. It will never substitute another seat.
+6. **Trial used** means the first run started, even if you see it as soon as you connect. That run can finish. The runner keeps receiving the seat only while the run is running or waiting with a valid lease. If no run was saved, Collab keeps its allowance. A run that stops early, loses its lease or has its issue deleted still counts.
 7. When the test ends or you need to stop it early, choose **Remove**, then **Remove runner**. This disconnects the machine and revokes the tokens it fetched. Other runners stay connected.
 
 If the selected seat is retired, stop the trial. A replacement seat cannot use the old machine's allowance, even if it has the same name or ID. If you used Stech, check both products before arranging another test.
