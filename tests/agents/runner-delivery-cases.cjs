@@ -80,7 +80,7 @@ module.exports = async function runnerDeliveryCases(t, {
     } finally { await setTrialOwnerActive(true); }
   });
 
-  for (const trial of [true, false]) await t.test(`a ${trial ? 'trial' : 'company runner'} omits an account disabled after reporting`, async t => {
+  for (const trial of [true, false]) await t.test(`a ${trial ? 'trial' : 'company runner'} withholds the connection for an account disabled after reporting`, async t => {
     const { credential, tokenId, runnerId } = trial ? await trialAtCheckout(t) : await ordinaryRenewal(t, 'company').then(({ box, held, runnerId }) =>
       ({ credential: box.credential, tokenId: held.tokenId, runnerId }));
     assert.ok(tokenId);
@@ -93,7 +93,12 @@ module.exports = async function runnerDeliveryCases(t, {
         }
       }, () => runners.fetchSeats(credential, [tokenId], { state: 'working' }));
       assert.ok(disabled);
-      assert.equal(reply.seats.find(row => row.id === ada.id)?.tokenId ?? null, null);
+      const target = reply.seats.filter(row => row.id === ada.id);
+      assert.equal(target.length, 1);
+      assert.ok(target[0].token === undefined);
+      assert.equal(target[0].tokenId, null);
+      assert.equal(target[0].expiresAt, null);
+      assert.equal(target[0].problem, trial ? 'paused' : 'handoff_unavailable');
     } finally { await status(true); }
   });
 
@@ -222,9 +227,13 @@ module.exports = async function runnerDeliveryCases(t, {
     const unrelated = new Set(ids);
     const client = prisma.$extends({ query: { async $allOperations({ args, query }) {
       const rows = await query(args);
-      if (Array.isArray(rows)) assert.ok(!rows.some(row => unrelated.has(row.id)));
+      if (Array.isArray(rows)) assert.ok(!rows.some(row =>
+        unrelated.has(row?.id) || unrelated.has(row?.seatId) || unrelated.has(row?.details?.seatId)
+      ), 'read an unrelated retirement');
       return rows;
     } } });
+    await assert.rejects(client.appAuditLog.findMany({ where: { id: ids[0] }, select: { details: true } }), /read an unrelated retirement/);
+    await assert.rejects(client.$queryRaw`SELECT details->>'seatId' AS "seatId" FROM "AppAuditLog" WHERE id = ${ids[0]}`, /read an unrelated retirement/);
     const reply = await loadRunners(Date, undefined, client).fetchSeats(box.credential, [held.tokenId]);
     assert.equal(reply.seats.find(row => row.id === held.id).tokenId, held.tokenId);
     await loadRunners(Date, undefined, client).runnerGoodbye(box.credential);
