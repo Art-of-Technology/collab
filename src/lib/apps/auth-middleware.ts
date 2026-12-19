@@ -121,7 +121,7 @@ export async function authenticateAppRequest(
 
     // Find the installation with this access token
     const installation = await findInstallationByAccessToken(token);
-    if (!installation || installation === 'deadline' || !installation.installedBy) {
+    if (!installation || !installation.installedBy) {
       return {
         success: false,
         error: {
@@ -263,8 +263,9 @@ const tokenHash = (token: string) => createHash('sha256').update(token).digest('
 const adoptedTokens = new Set<string>();
 
 /**
- * A renewal can revoke a replacement between lookup and first use. Recheck it under the same locks
- * used for pruning. Trials lock the seat account. Other runners lock the affected token rows.
+ * A renewal can invalidate a token between lookup and first use. Recheck it under the locks used
+ * for pruning. Only trial replacements lock the seat account here. Locking token rows for originals
+ * preserves checkout's lock order.
  * Cache only successful adoptions so a later request can retry a failed revocation.
  */
 async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; workspaceId: string | null; userId: string | null; tokenExpiresAt: Date | null; createdAt: Date; updatedAt: Date }) {
@@ -311,13 +312,12 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
   let validating = false;
   const result = await prisma.$transaction(async tx => {
     validating = true;
-    // Only a replacement competes with a renewal. The initial token must leave
-    // the seat account available until checkout takes its own locks in order.
     const replacing = await tx.appToken.findFirst({ where: older, select: { id: true } });
     const runner = replacing && await tx.agentRunner.findUnique({ where: { id: runnerId }, select: { trialSeatId: true } });
     const trial = runner?.trialSeatId != null;
     if (trial && !(await tx.$queryRaw<unknown[]>`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`).length) return 'invalid';
-    if (replacing && !trial) {
+    // An original can wait behind issuance even when its replacement is not visible yet.
+    if (!trial && (replacing || unused)) {
       validating = false;
       await tx.$queryRaw`SELECT id FROM "AppToken"
         WHERE "runnerId" = ${runnerId} AND "userId" = ${userId} AND NOT "isRevoked"
@@ -333,15 +333,19 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
       where: { ...older, OR: [{ tokenExpiresAt: null }, { tokenExpiresAt: { gt: tokenExpiresAt } }] },
       select: { id: true },
     })) {
-      await tx.appToken.updateMany({ where: { id, runnerId, userId, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
+      const revokedAt = new Date();
+      expired(revokedAt);
+      await tx.appToken.updateMany({ where: { id, runnerId, userId, isRevoked: false }, data: { isRevoked: true, revokedAt } });
       return 'shorter';
     }
     validating = false;
     if (unused && !await recordFirstUse(tx)) return 'invalid';
     if (replacing) {
+      const revokedAt = new Date();
+      if (expired(revokedAt)) throw expiredDuringWrite;
       await tx.appToken.updateMany({
         where: older,
-        data: { isRevoked: true, revokedAt: new Date() },
+        data: { isRevoked: true, revokedAt },
       });
       // Roll back the retirement if the replacement expired while the write waited.
       if (expired()) throw expiredDuringWrite;
@@ -365,10 +369,13 @@ async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; works
       members: { some: { userId, status: true } }, agentSeats: { some: seat }, agentRunners: { some: runner },
     } };
     if (!await prisma.appToken.findUnique({ where: eligible, select: current.select })) return 'invalid';
+    // Without a transaction, wait for issuance and check again after recording first use.
+    if (unused) await prisma.$queryRaw`SELECT id FROM "AppToken" WHERE id = ${id} FOR UPDATE`;
     if (await expiredBeforeRenewal(prisma)) return 'expiredBeforeRenewal';
     if (!unused) return 'retry';
     if (expired()) return 'expired';
-    return await recordFirstUse(prisma, eligible) ? 'retry' : 'invalid';
+    if (!await recordFirstUse(prisma, eligible)) return 'invalid';
+    return await expiredBeforeRenewal(prisma) ? 'expiredBeforeRenewal' : 'retry';
   }).catch(error => ({ error }));
   const expiry = expired();
   if (expiry) return expiry;
@@ -517,7 +524,7 @@ async function matchAccessToken(token: string, fingerprint: string, verified?: V
         if (appToken.runnerId) {
           const state = await adoptRunnerToken({ ...appToken, runnerId: appToken.runnerId });
           if (state === 'invalid') continue;
-          if (state === 'deadline') return 'deadline' as const;
+          if (state === 'deadline') return { installedBy: null };
           if (state === 'expired' || state === 'expiredBeforeRenewal') tokenExpiresAt = new Date(0);
         }
 
