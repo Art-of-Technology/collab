@@ -129,19 +129,24 @@ export async function sweepHeartbeat(now = new Date()) {
   const errors: unknown[] = [];
   let swept = false;
   for (const { workspaceId } of workspaces) {
-    await prisma.$transaction(async tx => {
-      // A durable claim and its wakes commit together. A failed sweep can retry the same interval.
-      const claim = await tx.appAuditLog.createMany({ skipDuplicates: true, data: [{
+    try {
+      // The claim commits first, on its own: one sweep per interval and workspace. Each seat is then checked in its
+      // own short transaction, so its row and its issues are held only while that seat is checked and a runner's
+      // seat sync never waits for the rest of the workspace (CLB-1823). A seat whose check fails keeps no wakes and
+      // is checked again at the next interval; the other seats keep theirs.
+      const claim = await prisma.appAuditLog.createMany({ skipDuplicates: true, data: [{
         id: `heartbeat:${interval}:${workspaceId}`, workspaceId, action: 'agent.heartbeat', createdAt: now,
       }] });
-      if (!claim.count) return false;
-      const seats = await tx.agentSeat.findMany({ where: { workspaceId, retiredAt: null },
+      if (!claim.count) continue;
+      swept = true;
+      const seats = await prisma.agentSeat.findMany({ where: { workspaceId, retiredAt: null },
         select: { userId: true, projectId: true, role: true } });
-      for (const seat of seats) await sweepSeat(tx, workspaceId, seat, now);
-      return true;
-    }, { timeout: 30_000 }).then(claimed => {
-      if (claimed) swept = true;
-    }).catch(error => errors.push(error));
+      for (const seat of seats) {
+        await prisma.$transaction(tx => sweepSeat(tx, workspaceId, seat, now)).catch(error => errors.push(error));
+      }
+    } catch (error) {
+      errors.push(error);
+    }
   }
   // Home uses waitsOn above. Load the mail path only when due, outside the wake transactions.
   if (swept && now.getUTCHours() >= 8 && process.env.RESEND_API_KEY?.trim()) {
