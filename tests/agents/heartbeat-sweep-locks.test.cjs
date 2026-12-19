@@ -13,11 +13,15 @@ const at = minutes => new Date(+now + minutes * 60_000);
 const sizes = [54, 53, 53];
 const RUNNER_SEATS = 5;
 const workspaces = sizes.map((count, k) => ({ id: `w${k}`, project: `p${k}`, credential: `collab_rc_test_${k}`,
-  seats: Array.from({ length: count }, (_, i) => ({ id: `seat-${k}-${i}`, userId: `s-${k}-${i}`, issue: `i-${k}-${i}` })) }));
+  seats: Array.from({ length: count }, (_, i) => {
+    // Padded, so the ids sort in the order the seats were made.
+    const n = String(i).padStart(3, '0');
+    return { id: `seat-${k}-${n}`, userId: `s-${k}-${n}`, issue: `i-${k}-${n}` };
+  }) }));
 const all = workspaces.flatMap(workspace => workspace.seats);
 const GATE = workspaces[0].seats.at(-1);
 
-let db, raw, deps, runners;
+let db, raw, deps, sweepDeps, runners;
 before(async () => {
   db = await seatsDatabase();
   raw = db.prisma;
@@ -28,7 +32,7 @@ before(async () => {
     await raw.workspaceMember.createMany({ data: workspace.seats.map(seat => ({ workspaceId: workspace.id, userId: seat.userId })) });
     await raw.project.create({ data: { id: workspace.project, workspaceId: workspace.id, name: workspace.project,
       slug: workspace.project, issuePrefix: `P${k}`, agentMode: 'seats' } });
-    // One at a time, in order: a sweep reads the seats in the order they were written.
+    // The sweep below reads the seats in id order, so the runner's seats come first and GATE last in its workspace.
     for (const [i, seat] of workspace.seats.entries()) {
       await raw.agentSeat.create({ data: { id: seat.id, userId: seat.userId, name: seat.userId, workspaceId: workspace.id,
         projectId: workspace.project, role: 'developer', ownerId: 'owner', byRunner: i < RUNNER_SEATS } });
@@ -42,6 +46,10 @@ before(async () => {
     '@/lib/prisma': { prisma }, '@/lib/issue-finder': load('src/lib/issue-finder.ts', { '@/lib/prisma': { prisma } }), '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts') }, { Date });
   deps['@/lib/agent-seats'] = load('src/lib/agent-seats.ts', { ...deps, '@/lib/agent-handoffs': handoffs, '@/lib/issue-assignee': {} }, { Date });
   deps['@/lib/agent-runs'] = load('src/lib/agent-runs.ts', deps, { Date });
+  // The sweep takes the seats in the order PostgreSQL returns them; here that order is fixed, so the tests do not rest on how rows lie on disk.
+  sweepDeps = { ...deps, '@/lib/prisma': { prisma: prisma.$extends({ query: { agentSeat: {
+    findMany: ({ args, query }) => query({ ...args, orderBy: args.orderBy ?? { id: 'asc' } }),
+  } } }) } };
   // Tokens are not under test: every mint answers that it made none, and the sync goes on to the report.
   const tokens = { createAgentToken: async () => ({ error: 'not_in_this_test' }) };
   runners = load('src/lib/agent-runners.ts', { '@/lib/agent-seats': deps['@/lib/agent-seats'], crypto: require('node:crypto'),
@@ -59,7 +67,7 @@ beforeEach(async () => {
 });
 after(() => db?.stop());
 
-const heartbeat = () => load('src/lib/agent-heartbeat.ts', deps, { Date, process: { env: { COLLAB_HEARTBEAT: 'enabled' } } });
+const heartbeat = () => load('src/lib/agent-heartbeat.ts', sweepDeps, { Date, process: { env: { COLLAB_HEARTBEAT: 'enabled' } } });
 /** A body run by PostgreSQL before each wake row is written. */
 const onWake = body => db.psql(`CREATE FUNCTION wake_hook() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body} RETURN NEW; END $$;
   CREATE TRIGGER wake_hook BEFORE INSERT ON "AgentWake" FOR EACH ROW EXECUTE FUNCTION wake_hook();`);
@@ -87,7 +95,8 @@ test('a seat sync that reports rooms finishes while a sweep is mid-way through i
     await new Promise(resolve => { release = resolve; });
   }, { timeout: 60_000 });
   try {
-    await locked;
+    // A gate that fails to start rejects here instead of leaving the test waiting.
+    await Promise.race([locked, gate]);
     let open = true;
     const sweep = heartbeat().sweepHeartbeat(now).finally(() => { open = false; });
     const swept = settle(sweep);
