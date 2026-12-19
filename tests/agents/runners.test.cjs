@@ -1552,6 +1552,30 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     return { box, have, held, deadline, runnerId: initial.runner.id, renew: () => fetchAda(box, have) };
   };
 
+  for (const lost of [false, true]) await t.test('eligibility changes during delivery confirmation, lost reply ' + lost, async t => {
+    const { box, held, renew } = await ordinaryRenewal(t, 'company');
+    await renew();
+    const active = status => prisma.workspaceMember.updateMany({ where: { workspaceId: 'lv', userId: lvAdmin }, data: { status } });
+    let writes = 0;
+    const client = prisma.$extends({ query: { async $executeRaw({ args, query }) {
+      const count = await query(args);
+      if (args.sql.includes("details - 'pending'")) {
+        writes++;
+        await active(false);
+        await prisma.appToken.update({ where: { id: held.tokenId }, data: { isRevoked: true, revokedAt: new Date() } });
+        if (lost) throw new Error('lost confirmation');
+      }
+      return count;
+    } } });
+    try {
+      const reply = await loadRunners(Date, tokens, client).fetchSeats(box.credential, [held.tokenId], { ended: [{ run: 'old', program: 'test' }] });
+      assert.equal(writes, 1);
+      assert.deepEqual(Array.from(reply.seats, row => row.id), [ada.id]);
+      const [row] = reply.seats;
+      assert.deepEqual([row.token, row.tokenId, row.expiresAt, row.problem], [undefined, null, null, 'handoff_unavailable']);
+    } finally { await active(true); }
+  });
+
   await t.test('held expiry during batch confirmation', async t => {
     const { box, held, deadline, renew } = await ordinaryRenewal(t, 'company');
     const pending = await renew();

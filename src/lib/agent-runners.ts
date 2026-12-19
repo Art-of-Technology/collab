@@ -190,7 +190,8 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
         CASE WHEN r."lastSeenAt" > LEAST(t."revokedAt", t."tokenExpiresAt")
           THEN GREATEST(began, r."updatedAt", f.at) ELSE r."lastSeenAt" END AS "lastSeenAt",
         cutoff.waiting, cutoff.since,
-        CASE WHEN r.kind <> 'company' OR cutoff.observed OR (r."trialSeatId" IS NULL AND t.id = ANY(cutoff.withdrawn))
+        CASE WHEN r.kind <> 'company' OR (cutoff.observed AND r."trialSeatId" IS NOT NULL)
+          OR (r."trialSeatId" IS NULL AND t.id = ANY(cutoff.withdrawn))
           THEN began ELSE GREATEST(r."updatedAt", f.at,
             CASE WHEN r."trialSeatId" IS NULL AND r.state = 'working' AND NOT cutoff.waiting THEN cutoff.since END,
             CASE WHEN (NOT cutoff.waiting OR r."lastSeenAt" > began
@@ -245,7 +246,7 @@ type Peer = { id: string; updatedAt: Date; roomAt: Date | null };
 type RoomChanges = Map<string, Set<string> | 'recovered' | Peer[]>;
 
 async function roomHistory(tx: Prisma.TransactionClient, workspaceId: string, seats: RoomSeat[], at: Date, departing?: string) {
-  const rows = await tx.$queryRaw<{ actorId: string; action: string | null; createdAt: Date | null; unconfirmed: string[]; coveredAt: Date | null; repeated: boolean | null }[]>`
+  const rows = await tx.$queryRaw<{ actorId: string; action: string | null; createdAt: Date | null; unconfirmed: string[]; coveredAt: Date | null; repeated: boolean | null; pendingOnly: boolean }[]>`
     SELECT s."userId" AS "actorId", a.action, a."createdAt", ARRAY(
       SELECT r.id FROM "AppToken" t JOIN "AgentRunner" r ON r.id = t."runnerId"
       WHERE a.action = 'agent_seat.no_room' AND t."workspaceId" = a."workspaceId" AND t."userId" = a."actorId"
@@ -255,7 +256,12 @@ async function roomHistory(tx: Prisma.TransactionClient, workspaceId: string, se
     ) AS unconfirmed, pending.*
     FROM "AgentSeat" s LEFT JOIN LATERAL (
       SELECT MAX((e.details->'pending'->>'loss')::timestamp) AS "coveredAt",
-        bool_or(e.details->'pending' ? 'repeated') AS repeated
+        bool_or(e.details->'pending' ? 'repeated') AS repeated,
+        count(*) > 0 AND NOT EXISTS (
+          SELECT 1 FROM "AppToken" t WHERE t."runnerId" = ${departing ?? null} AND t."userId" = s."userId"
+            AND t."workspaceId" = s."workspaceId" AND NOT t."isRevoked" AND t."tokenExpiresAt" > ${at}
+            AND NOT ${replacedAtExpiry} AND NOT ${unconfirmedToken(Prisma.sql`t.id`)}
+        ) AS "pendingOnly"
       FROM "AppAuditLog" e
       WHERE e."workspaceId" = s."workspaceId" AND e.action = 'agent_token.created' AND e.details ? 'pending'
         AND e.details->>'runnerId' = ${departing ?? null} AND e.details->>'serviceUserId' = s."userId"
@@ -264,8 +270,8 @@ async function roomHistory(tx: Prisma.TransactionClient, workspaceId: string, se
         AND action IN ('agent_seat.no_room', 'agent_seat.room_back')
       ORDER BY "createdAt" DESC, id DESC LIMIT 1
     ) a ON TRUE WHERE s."workspaceId" = ${workspaceId} AND s.id = ANY(${seats.map(seat => seat.id)})`;
-  return new Map(rows.map(({ actorId, action, createdAt, unconfirmed, coveredAt, repeated }) =>
-    [actorId, { latest: action && createdAt ? { action, createdAt, unconfirmed } : undefined, coveredAt, repeated }] as const));
+  return new Map(rows.map(({ actorId, action, createdAt, unconfirmed, coveredAt, repeated, pendingOnly }) =>
+    [actorId, { latest: action && createdAt ? { action, createdAt, unconfirmed } : undefined, coveredAt, repeated, pendingOnly }] as const));
 }
 
 // A repeated report can replace the only reading from the instant a peer lost its last connection.
@@ -321,16 +327,18 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string, se
   const snapshots = [];
   const priorChecks: LossChecks = new Map();
   const seatIds = seats.map(seat => seat.id);
-  const settled = changes && await runnerRooms(tx, seatIds, at);
+  const settled = !reporting ? await runnerRooms(tx, seatIds, at) : undefined;
   for (const seat of seats) {
     const change = changes?.get(seat.id);
     const pending = Array.isArray(change) ? change : undefined;
-    const { latest, coveredAt, repeated } = history.get(seat.userId)!;
+    const { latest, coveredAt, repeated, pendingOnly } = history.get(seat.userId)!;
+    // Removing a runner with only undelivered tokens must not turn an old pause into a new report.
+    const unproven = !reporting && !changes && pendingOnly;
     const confirmed = (row: typeof sources[number]) => !latest?.unconfirmed.includes(row.id)
       || (row.roomAt && row.roomAt > latest.createdAt) || !contributes(runnerRoom(row, at));
-    const prior = (pending && settled ? settled : before).get(seat.id)!.filter(row => !silentTrials.has(row.id) && confirmed(row));
-    const concurrentPause = pending && !statuses.get(event.runnerId)?.trialSeatId && prior.some(row => (row.usable || !row.tokens)
-      && saysNoRoom(row, row.state, at) && (repeated || !pending.some(old =>
+    const prior = ((pending || unproven) && settled ? settled : before).get(seat.id)!.filter(row => !silentTrials.has(row.id) && confirmed(row));
+    const concurrentPause = (pending || (unproven && repeated)) && !statuses.get(event.runnerId)?.trialSeatId
+      && prior.some(row => (row.usable || !row.tokens) && saysNoRoom(row, row.state, at) && (repeated || !pending?.some(old =>
         old.id === row.id && +old.updatedAt === +statuses.get(row.id)!.updatedAt && old.roomAt?.getTime() === row.roomAt?.getTime())));
     const previous = bestRoom(prior, at);
     const available = !previous.saysNoRoom && contributes(previous.room);
@@ -339,7 +347,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string, se
     if (!available && (!reporting || previous.saysNoRoom || latest || seat.roomAt)) {
       priorChecks.set(seat.id, { latest, withdrawn });
     }
-    snapshots.push({ seat, prior, previous, available, latest, change, concurrentPause, pending, confirmed, coveredAt, withdrawn });
+    snapshots.push({ seat, prior, previous, available, latest, change, concurrentPause, pending: pending || unproven, confirmed, coveredAt, withdrawn });
   }
   const past = await roomLosses(tx, priorChecks, at);
   const reported = reporting ? await event.report() : undefined;
@@ -399,7 +407,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string, se
     const unchanged = matches(figure, seat);
     if (departing && !newLoss && !concurrentPause && !masked && previous.saysNoRoom === after) {
       if (pending && !best && !previous.figure) continue;
-      if (unchanged && (!after || changes)) continue;
+      if (unchanged && (!after || changes || pending)) continue;
       if (holder?.room === null && holder.state === null && matches(best, previous.figure) && (!after || waiting)) continue;
     }
     if (!unchanged && (!reporting || event.allowed.has(seat.id))) {
@@ -1237,6 +1245,11 @@ export async function fetchSeats(credential: string, have: string[],
             && runnerRoom(source, at).kind === 'room') resumed.add(seatId);
         }
       }
+      // Management can revoke a pending delivery before its own cleanup can compare peer versions.
+      if ((state === 'paused' || state === 'disk_full') && changed.length) await tx.$executeRaw`
+        UPDATE "AppAuditLog" SET details = jsonb_set(details, '{pending,repeated}', 'true')
+        WHERE "workspaceId" = ${workspaceId} AND action = 'agent_token.created' AND details ? 'pending'
+          AND details->>'runnerId' <> ${runner.id} AND details->>'serviceUserId' = ANY(${changed.map(seat => seat.userId)})`;
       const evidence = losses.flatMap(({ id, seat, loss, covered }) => covered || resumed.has(seat)
         ? [Prisma.sql`(${id}, ${loss}::timestamp)`] : []);
       if (evidence.length) await tx.$executeRaw`
@@ -1251,7 +1264,7 @@ export async function fetchSeats(credential: string, have: string[],
     if (!trialSeatId && answer.length) {
       const original = new Map(seats.map(seat => [seat.id, seat]));
       let pending = [...issued.keys()].filter(id => !contributions.has(id));
-      validate: while (answer.length) {
+      while (answer.length) {
         const ids = [...new Set([...contributions.keys(), ...answer.flatMap(row => row.tokenId ? [row.tokenId] : [])])];
         const { tokens, current } = await prisma.$transaction(async tx => {
           const tokens = await readClaims(tx, ids);
@@ -1263,20 +1276,20 @@ export async function fetchSeats(credential: string, have: string[],
         answer = answer.filter(row => eligible.has(row.id) ||
           (!company && !row.tokenId && 'problem' in row && row.problem === 'seat_changed'));
         const usable = new Set(tokens.map(row => row.id));
-        for (;;) {
-          const now = new Date();
-          for (const token of tokens) if (!usableAt(token, now)) usable.delete(token.id);
-          const withheld = (id: string, seat: string) => !eligible.has(seat) || !usable.has(id);
-          const omitted = [...issued].flatMap(([id, { seatId }]) => withheld(id, seatId) ? [id] : []);
-          const lost = [...contributions].flatMap(([id, seat]) => withheld(id, seat) ? [id] : []);
-          if (omitted.length || lost.length) {
-            await cleanup(omitted, lost);
-            continue validate;
-          }
-          if (!pending.length) break;
-          // Overlapping replies may transfer a pause until the final check actually returns.
+        const now = new Date();
+        for (const token of tokens) if (!usableAt(token, now)) usable.delete(token.id);
+        const withheld = (id: string, seat: string) => !eligible.has(seat) || !usable.has(id);
+        const omitted = [...issued].flatMap(([id, { seatId }]) => withheld(id, seatId) ? [id] : []);
+        const lost = [...contributions].flatMap(([id, seat]) => withheld(id, seat) ? [id] : []);
+        if (omitted.length || lost.length) {
+          await cleanup(omitted, lost);
+          continue;
+        }
+        if (pending.length) {
+          // Membership or another token can change during confirmation, even if only the reply was lost.
           await confirm(prisma, pending);
           pending = [];
+          continue;
         }
         answer = answer.map(row => {
           if (!row.tokenId || usable.has(row.tokenId)) return row;
