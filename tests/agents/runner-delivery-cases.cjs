@@ -333,7 +333,7 @@ module.exports = async function runnerDeliveryCases(t, {
       const { box, held, deadline, renew, runnerId } = await ordinaryRenewal(t, kind);
       const expired = await renew();
       const expiry = deadline - 1000;
-      await prisma.appToken.update({ where: { id: expired.tokenId }, data: { tokenExpiresAt: new Date(expiry) } });
+      await setPendingDeadline(expired.tokenId, new Date(expiry));
       const have = claim === 'empty' ? [] : [expired.tokenId];
       let now = expiry + 1, audits = 0, reports = 0;
       class Clock extends Date {
@@ -371,7 +371,8 @@ module.exports = async function runnerDeliveryCases(t, {
     await t.test(`${kind} runner: the issuer must follow the newer expired token for first use to retire it`, async t => {
       const { box, held, renew } = await ordinaryRenewal(t, kind);
       const expired = await renew();
-      const { createdAt } = await prisma.appToken.update({ where: { id: expired.tokenId }, data: { tokenExpiresAt: new Date(0) } });
+      await setPendingDeadline(expired.tokenId, new Date(0));
+      const { createdAt } = await prisma.appToken.findUniqueOrThrow({ where: { id: expired.tokenId }, select: { createdAt: true } });
       const stamp = createdAt.getTime();
       const service = loadRunners(renewalClock(stamp + 500), loadTokens(renewalClock(stamp + 500, stamp)));
       const seat = (await service.fetchSeats(box.credential, [])).seats.find(row => row.id === ada.id);
@@ -387,7 +388,7 @@ module.exports = async function runnerDeliveryCases(t, {
       const { box, held, deadline, renew, runnerId } = await ordinaryRenewal(t, kind);
       const expired = await renew();
       const past = new Date(Date.now() - 1000);
-      await prisma.appToken.update({ where: { id: expired.tokenId }, data: { tokenExpiresAt: past } });
+      await setPendingDeadline(expired.tokenId, past);
       const fresh = await fetchAda(box, claim === 'empty' ? [] : [expired.tokenId]);
       assert.ok(fresh.token && fresh.tokenId !== held.tokenId && fresh.tokenId !== expired.tokenId);
       assert.equal(await delayedError(expired.token), 'token_expired');
@@ -846,7 +847,7 @@ module.exports = async function runnerDeliveryCases(t, {
       const { box, have, held, deadline, renew, runnerId } = await ordinaryRenewal(t, kind);
       const expired = await renew();
       const expiry = deadline - 1000;
-      await prisma.appToken.update({ where: { id: expired.tokenId }, data: { tokenExpiresAt: new Date(expiry) } });
+      await setPendingDeadline(expired.tokenId, new Date(expiry));
       const other = have.filter(id => id !== held.tokenId);
       let now = expiry + 1;
       class Clock extends Date {
@@ -980,13 +981,16 @@ module.exports = async function runnerDeliveryCases(t, {
       assert.equal(await me(previous.token), 401);
       const deadline = run ? run.leaseUntil.getTime() - 1000 : Date.now() + 86_400_000;
       const newestExpiresFirst = !trial && claim === 'missing';
+      const setDeadline = (row, until) => row === held
+        ? prisma.appToken.update({ where: { id: row.tokenId }, data: { tokenExpiresAt: until } })
+        : setPendingDeadline(row.tokenId, until);
       const expiring = newestExpiresFirst ? await fetchAda(box) : held;
-      await prisma.appToken.update({ where: { id: expiring.tokenId }, data: { tokenExpiresAt: new Date(deadline) } });
+      await setDeadline(expiring, new Date(deadline));
       const have = initial.seats.map(row => row.tokenId);
       const survivor = newestExpiresFirst ? held : await fetchAda(box, have);
       const audit = phase === 'audit clock correction';
       const later = audit ? new Date(deadline + 10) : new Date(survivor.expiresAt);
-      if (audit) await prisma.appToken.update({ where: { id: survivor.tokenId }, data: { tokenExpiresAt: later } });
+      if (audit) await setDeadline(survivor, later);
       assert.ok(later.getTime() > deadline);
       if (claim === 'revoked') have[have.indexOf(held.tokenId)] = previous.tokenId;
       if (claim === 'missing') have.length = 0;
@@ -1230,7 +1234,7 @@ module.exports = async function runnerDeliveryCases(t, {
       const [, renewal] = await refresh();
       const [replacement] = renewal.seats;
       const deadline = Date.now() + 60_000;
-      await prisma.appToken.update({ where: { id: replacement.tokenId }, data: { tokenExpiresAt: new Date(deadline) } });
+      await setPendingDeadline(replacement.tokenId, new Date(deadline));
       let now;
       const auth = timedMiddleware(() => now);
       const attempt = () => authenticateToken(auth, replacement.token);
@@ -1570,10 +1574,12 @@ module.exports = async function runnerDeliveryCases(t, {
     const personal = await admit('paused owner', 'person'), pool = await admit('paused pool', 'company', trial ? { seatId: seat.id } : undefined);
     const peer = await admit('silent peer', 'company');
     const warmup = await runners.fetchSeats(pool.credential, []);
+    const held = warmup.seats.find(row => row.id === seat.id);
+    assert.ok(held.token && held.tokenId);
     const report = outage === 'zero' ? { state: 'working', rooms: [{ seat: seat.id, room: 0, program: 'pool' }] } : { state: outage ?? 'paused' };
     await runners.fetchSeats(personal.credential, [], { state: 'paused', rooms: [{ seat: seat.id, room: 0, program: 'personal' }] });
     const first = await runners.fetchSeats(pool.credential, warmup.seats.map(row => row.tokenId), report);
-    const held = first.seats.find(row => row.id === seat.id);
+    assert.equal(first.seats.find(row => row.id === seat.id).tokenId, held.tokenId);
     const have = first.seats.map(row => row.tokenId);
     const renew = async service => (await service.fetchSeats(pool.credential, [])).seats.find(row => row.id === seat.id);
     let pending = trial || outage ? null : await renew(runners);

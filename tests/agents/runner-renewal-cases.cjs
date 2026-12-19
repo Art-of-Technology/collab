@@ -705,7 +705,7 @@ module.exports.trialRetries = async function trialRetries(t, {
       assert.equal(status, 200);
       const [replacement] = renewal.seats;
       assert.notEqual(replacement.tokenId, tokenId);
-      await prisma.appToken.update({ where: { id: replacement.tokenId }, data: { tokenExpiresAt: new Date(deadline) } });
+      await setPendingDeadline(replacement.tokenId, new Date(deadline));
 
       // Advance only the middleware clock at the selected transaction boundary.
       let now = deadline - 1;
@@ -721,7 +721,8 @@ module.exports.trialRetries = async function trialRetries(t, {
         ? transact.call(prisma, operation, ...options).then(value => { advance(); return value; })
         : transact.call(prisma, tx => phase === 'account lock'
           ? afterRead(tx, '$queryRaw', advance, () => operation(tx))
-          : afterRead(tx.appToken, 'updateMany', async () => {
+          : afterRead(tx.appToken, 'updateMany', async ({ data }) => {
+            if (!data.isRevoked) return;
             retiredDuringWrite = (await held(tx)).isRevoked;
             advance();
           }, () => operation(tx)), ...options);
@@ -731,7 +732,10 @@ module.exports.trialRetries = async function trialRetries(t, {
       assert.equal(result.error?.statusCode, 401);
       assert.equal(result.error.code, delay === 0 ? 'invalid_token' : 'token_expired');
       if (phase === 'retirement') assert.equal(retiredDuringWrite, true);
-      if (!equal) assert.equal(await me(token), 200);
+      if (equal) {
+        const row = await prisma.appToken.findUniqueOrThrow({ where: { id: replacement.tokenId }, select: { createdAt: true, updatedAt: true } });
+        assert.deepEqual(row.updatedAt, retired ? new Date(deadline - 1) : row.createdAt);
+      } else assert.equal(await me(token), 200);
       assert.deepEqual(await held(prisma), { isRevoked: retired, revokedAt: retired ? new Date(deadline - 1) : null, tokenExpiresAt: original });
       if (retired) {
         assert.deepEqual(await held(prisma, replacement.tokenId), { isRevoked: false, revokedAt: null, tokenExpiresAt: original });
@@ -761,7 +765,7 @@ module.exports.trialRetries = async function trialRetries(t, {
       const [replacement] = renewal.seats;
       const audit = wait !== 'pruning';
       const pendingDeadline = audit ? new Date(deadline + 10) : new Date(replacement.expiresAt);
-      if (audit) await prisma.appToken.update({ where: { id: replacement.tokenId }, data: { tokenExpiresAt: pendingDeadline } });
+      if (audit) await setPendingDeadline(replacement.tokenId, pendingDeadline);
       let now = deadline - 1;
       class Clock extends Date {
         constructor(value = now) { super(value); }
@@ -1409,7 +1413,8 @@ module.exports.repeatedReports = async function repeatedReports(t, {
         assert.deepEqual(await history(seat), [...events, { action: 'agent_seat.no_room', createdAt: earlier }]);
         await checkDeadlines(seat, earlier, new Date(at));
       }
-      if (renew) await prisma.appToken.update({ where: { id: updated.tokenId }, data: { tokenExpiresAt: last } });
+      if (renew) assert.equal(await prisma.$executeRaw`UPDATE "AppToken" SET "tokenExpiresAt" = ${last}
+        WHERE id = ${updated.tokenId} AND "updatedAt" = "createdAt"`, 1);
     }
     const revokedAt = renew ? new Date(last.getTime() - 250) : last;
     await prisma.appToken.update({ where: { id: second.tokenId }, data: newerLast && !refresh && figure ? { tokenExpiresAt: last } : { isRevoked: true, revokedAt } });

@@ -1224,7 +1224,7 @@ test('one seat for a company trial', async t => {
   for (const order of ['12', '21', '123', '132', '213', '231', '312', '321']) for (const company of [true, false]) await t.test(
     `${order.length} overlapping interrupted replies, company ${company}${order === '12' || order === '123' ? '' : ', order ' + order}`, async t => {
     const count = order.length;
-    const { seat, personal, pool, input } = await sharedSeat(t, `withdraw ${count} ${company}`, false);
+    const { seat, personal, pool, input } = await sharedSeat(t, `withdraw ${order} ${company}`, false);
     cleanupRunner(t, pool);
     const [holder, peer] = company ? [pool, personal] : [personal, pool];
     const { service, issuer, at, setMinute } = timedRunners();
@@ -2056,7 +2056,7 @@ test('one seat for a company trial', async t => {
 
   for (const action of ['goodbye', 'remove', 'renew', 'revocation', 'expiry', 'expiry during a report']) for (const repeat of [false, true]) for (const silent of [false, true]) await t.test(
     `a stale figure starts both waits at ${action} when it covered an earlier departure (repeated ${repeat}, silent peer ${silent})`, async t => {
-    const { seat, personal, pool, input } = await sharedSeat(t, `stale peer ${action} ${repeat}`, false);
+    const { seat, personal, pool, input } = await sharedSeat(t, `stale peer ${action} ${repeat} ${silent}`, false);
     const first = await otherRunner('company', undefined, seat.workspaceId);
     const { service, issuer, at, setMinute, Clock } = timedRunners();
     const [owner] = (await fetchFor(service, personal, [], { state: 'paused' })).seats;
