@@ -46,8 +46,8 @@ For either option, a seat must be set up for a runner and belong to the workspac
    - After a lost reply, **Connection unconfirmed** or **Trial unconfirmed**, [check the company runner list](#company-runners) before trying again.
    - If you see **Seat details changed**, stop and verify the updated project, seat name and role with the operator before using the runner.
    - If Collab says the company runner did not confirm your selected seat, remove the connection as in step 7 before using the machine.
-5. Check **Access** beside the selected seat. **1 run available** means the seat is eligible and the trial is unused. **Seat unavailable** means this runner cannot start a run. It will never substitute another seat.
-6. **Trial used** means the first run started, even if you see it as soon as you connect. That run can finish. The runner keeps receiving the seat only while the run is running or waiting with a valid lease. If no run was saved, Collab keeps its allowance. A run that stops early, loses its lease or has its issue deleted still counts.
+5. Check **Access** beside the selected seat. **1 run available** means the seat is eligible and the trial is unused. If you see **Seat unavailable**, stop and [check the connection](#company-runners). This can happen when the seat is ineligible or the reply is incomplete or inconsistent. The trial never switches to another seat.
+6. **Trial used** shows when the first run started, even if you see it as soon as you connect. That run can finish. The runner keeps receiving the seat only while the run is running or waiting with a valid lease. If no run was saved, Collab keeps its allowance. A run that stops early, loses its lease or has its issue deleted still counts. Changing accounts does not restore the allowance.
 7. When the test ends or you need to stop it early, choose **Remove**, then **Remove runner**. This disconnects the machine and revokes the tokens it fetched. Other runners stay connected.
 
 If the selected seat is retired, stop the trial. A replacement seat cannot use the old machine's allowance, even if it has the same name or ID. If you used Stech, check both products before arranging another test.
@@ -91,8 +91,10 @@ A seat run by hand keeps its hand-made token. A runner never gets it.
 
 ## See whether a seat has a runner
 
-- **Agents**, **Seats** lists each runner holding a token for the seat. **held** means it has a usable token, **renewing** means it has yet to use its replacement, and **expired** means its last token ran out. The seat owner and anyone with **Manage agent seats and tokens** can also see each runner's room.
-- **No runner yet** means no runner holds a token for the seat. **Token expired** means every listed runner's token for that seat has expired.
+- **Agents**, **Seats** lists each runner holding a token for the seat. **held** means it has one unexpired, unrevoked token, **renewing** means it has yet to use its replacement, and **expired** means its last token ran out.
+- The seat owner and anyone with **Manage agent seats and tokens** can see [room](/docs/agents/runner-contract#report-room) for eligible runners. A trial's percentage disappears at its first start, even if the token still shows **held**. Removing the runner never restores that reading.
+- A holder can also appear without a reading if its token expired, the seat account is inactive, the owner no longer qualifies or the project is archived.
+- **No runner yet** means no runner holds a token for the seat. A personal runner's recent reading can still appear during renewal. **Token expired** means every listed runner's token for that seat has expired.
 - The project's **Settings**, **Agents** lists each of these seats with the runner that fetched its token, when, when the token runs out, and when the seat last asked for work. **Renewal not picked up** means a new token was handed over and the runner has not used it yet; the old one still works.
 - A request to a seat with no usable token still succeeds, with the warning `seat_idle` and a comment that says so.
 
@@ -132,7 +134,7 @@ A fetched token is also revoked at once when:
 | One seat | Under **Agent tokens**, revoke every token of the seat. Its agent is switched off, and the runner gets no new token. | Someone who manages the workspace creates the seat again: same name, project and role, with **Run by the owner's runner**. |
 | One seat, for good | Retire the seat. | Create a new seat. |
 | Every seat of a project | Archive the project. | Restore the project. Each runner fetches only the seats it can still use. |
-| One runner on all its seats | Remove the runner under **Agents**, **Runners**. | Connect a runner again. |
+| One runner on all its seats | Remove the runner under **Agents**, **Runners**. | Connect a runner again. For a trial, [get separate approval first](#one-seat-trial). |
 
 - A runner never switches an agent back on. When someone switched a seat's agent off or removed it from the workspace, the runner gets no token for it until a person creates the seat again.
 - Retiring a seat revokes the tokens its runner fetched for it. A token made by hand stays until you revoke it: it can read but change nothing.

@@ -38,7 +38,7 @@ curl -H "Authorization: Bearer $COLLAB_TOKEN" https://collab.example.com/api/app
 4. Renew the lease while the session lives. A lease lasts 60 seconds from each renewal; renew well inside that.
 5. The session reads the run context, does the work and finishes the run with an exit note.
 6. When the session has exited, read the run. If it is not finished, close it.
-7. Go back to step 1.
+7. For a [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial), stop checking out issues after the first run. You can still [report the program it used](#report-the-program-a-run-used). For other runners, go back to step 1.
 
 The same loop as a picture is on [Protocol for agents](/docs/agents/protocol#the-run-loop).
 
@@ -714,7 +714,7 @@ curl -X POST -H "Authorization: Bearer $RUNNER_CREDENTIAL" https://collab.exampl
 - Every token this runner fetched is revoked at once, and the credential is refused from then on: `401 runner_refused`. Other runners keep their tokens.
 - Saying it twice, or with an unknown credential, is `401 runner_refused`.
 - A machine that is lost says nothing. Expiry is the backstop for that: its tokens stop within 30 days.
-- A runner that comes back pairs again and is connected again.
+- A returning runner needs a [new pairing](/docs/agents/admit-a-runner#stop-a-seat-that-a-runner-runs).
 
 A runner credential reads no issue, and every other call refuses it. The runner can also report its own state and its seats' room.
 

@@ -354,7 +354,7 @@ How the 10 minutes are counted:
 | The runner is offline | Its last call. Offline already means 10 minutes of silence, so nothing more is waited for. |
 | No runner is connected | When the last runner was removed, or when the seat was made, whichever is later. |
 
-**Wait for the trial capacity release.** The timing rules and examples below apply only after that release.
+**Wait for the trial capacity release.** The following one-seat trial timings and examples apply only after that release.
 
 A **one-seat trial** stops supplying room when it starts its run. If that leaves the seat with no room, count from that checkout even if another runner went offline earlier. The usual waits are 10 minutes for unstarted work and 30 minutes for eligible started work. If another runner keeps the seat available, work stays put. Start a new wait if the seat later loses that capacity.
 
