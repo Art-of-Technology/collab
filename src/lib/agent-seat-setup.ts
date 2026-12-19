@@ -90,7 +90,7 @@ async function previewSetup(workspaceId: string, actorId: string, projectRef: st
   const state = await agentModeState(prisma, project.id);
   const existing = await prisma.agentSeat.findMany({ where: { workspaceId, OR: [{ projectId: project.id }, { projectId: null }], retiredAt: null },
     orderBy: { createdAt: 'asc' }, select: { projectId: true, name: true, role: true, byRunner: true, isDefault: true } });
-  const catalogue = ROLE_CATALOGUE.roles.map(entry => {
+  const rows = ROLE_CATALOGUE.roles.map(entry => {
     const role = entry.id, scope = entry.setupScope ?? 'project';
     const has = existing.find(seat => seat.role === role && seat.projectId === project.id)
       ?? (scope === 'workspace' ? existing.find(seat => seat.role === role && seat.projectId === null) : undefined);
@@ -99,6 +99,12 @@ async function previewSetup(workspaceId: string, actorId: string, projectRef: st
       name: has?.name ?? seatName(scope === 'workspace' ? 'Workspace' : project.name, entry.name),
       byRunner: has?.byRunner ?? true, isDefault: has?.isDefault ?? true };
   });
+  const workspaceDenied = rows.some(seat => seat.create && seat.scope === 'workspace') &&
+    !(await checkUserPermission(actorId, workspaceId, Permission.MANAGE_WORKSPACE_PERMISSIONS)).hasPermission;
+  const catalogue = workspaceDenied && !input.roles
+    ? rows.map(row => row.create && row.scope === 'workspace'
+      ? { ...row, create: false, reason: STOPS.workspace_scope_forbidden } : row)
+    : rows;
   const seats = catalogue.filter(row => row.selected);
   // The person's own runner runs the new seats; with none of their own, the workspace's single runner does.
   const { runners, runner } = await setupRunner(workspaceId, actorId);
@@ -108,11 +114,9 @@ async function previewSetup(workspaceId: string, actorId: string, projectRef: st
   const missing = seats.filter(seat => seat.create);
   // The seats would be the runner's person's, and someone else's seat follows the rank rule (CLB-1185): the apply would refuse.
   const above = !!missing.length && !!runner && (await seatOwnerAccess(actorId, workspaceId, runner.ownerId))() === 'refused';
-  const workspaceDenied = missing.some(seat => seat.scope === 'workspace') &&
-    !(await checkUserPermission(actorId, workspaceId, Permission.MANAGE_WORKSPACE_PERMISSIONS)).hasPermission;
   const needsDeveloper = !state.carryTo && !roles.has('developer') && state.claims.some(claim =>
     !input.carryOver || input.carryOver.includes(claim.issueId) || input.carryOver.includes(claim.issueKey ?? ''));
-  const blocked = workspaceDenied ? 'workspace_scope_forbidden' : needsDeveloper ? 'no_default_seat' : project.isArchived ? 'project_archived' : missingGroups.length ? 'status_groups'
+  const blocked = workspaceDenied && input.roles ? 'workspace_scope_forbidden' : needsDeveloper ? 'no_default_seat' : project.isArchived ? 'project_archived' : missingGroups.length ? 'status_groups'
     : !missing.length ? null : !runner ? runners.length ? 'runner_choice' : 'no_runner' : above ? 'runner_above' : null;
 
   return {
@@ -221,7 +225,7 @@ export async function setSeatRule(input: { workspaceId: string; actorId: string;
 }
 
 /**
- * Seats rule 6: a project was just created. With the workspace's rule on, it gets its four seats as `collab seat setup`
+ * Seats rule 6: a project was just created. With the workspace's rule on, it gets its default seats as `collab seat setup`
  * gives them, on the owner's word: run by the owner's runner (or the single one), which fetches their tokens on its
  * next ask, and the project switches to seats. Nothing is minted here, so whoever created the project is handed no
  * token and their own token is unchanged. Past the day's limit, or when the setup is stopped, the project stays in
@@ -239,10 +243,13 @@ export async function applySeatRule(input: { workspaceId: string; projectId: str
     try {
       const project = await prisma.project.findUniqueOrThrow({ where: { id: projectId }, select: { name: true, issuePrefix: true } });
       // A setup stopped part of the way keeps the seats it made: say which, and that the setup makes only the rest.
-      const made = new Set((await prisma.agentSeat.findMany({ where: { projectId, retiredAt: null }, select: { role: true } })).map(seat => seat.role));
-      const have = SETUP_ROLES.filter(role => made.has(role)), still = SETUP_ROLES.filter(role => !made.has(role));
+      const active = await prisma.agentSeat.findMany({ where: { workspaceId, retiredAt: null, OR: [{ projectId }, { projectId: null }] },
+        select: { projectId: true, role: true } });
+      const made = new Set(active.filter(seat => seat.projectId === projectId).map(seat => seat.role));
+      const shared = new Set(active.filter(seat => seat.projectId === null && ROLE_CATALOGUE.getRole(seat.role)?.setupScope === 'workspace').map(seat => seat.role));
+      const have = SETUP_ROLES.filter(role => made.has(role)), still = SETUP_ROLES.filter(role => !made.has(role) && !shared.has(role));
       // The seats are made in the preview's order, so the first one still missing is the one that failed.
-      const failed = nameHeld ? preview?.seats.find(seat => !seat.exists && !made.has(seat.role)) : undefined;
+      const failed = nameHeld ? preview?.seats.find(seat => seat.create && still.includes(seat.role)) : undefined;
       const got = have.length ? `got only its ${have.length > 1 ? `${have.slice(0, -1).join(', ')} and ${have[have.length - 1]}` : have[0]} seat${have.length > 1 ? 's' : ''} and stays in handoffs` : 'got no seats';
       const then = failed ? `, or add its ${failed.role} seat under another name. Then, to` : '. To';
       await prisma.notification.create({ data: { type: 'AGENT_SEATS_SKIPPED', userId: ownerId, senderId: creatorId,

@@ -81,7 +81,7 @@ export const commands = {
   }),
   'seat setup': command('POST', 'seats/setup/:project', { carryOver: array, roles: array }, {}, {
     setupPreview: true,
-    description: 'collab seat setup PROJECT [PROJECT ...] [--roles JSON] [--yes]. Preview all catalogue roles, existing seats and proposed creations for each project ID or prefix. --roles takes a JSON array of role IDs. The default is developer, reviewer, release and security. Planner is shared across the workspace. All projects must pass preview before setup applies. --yes creates missing seats for the runner and switches projects to seats. --dry-run previews even with --yes. --carry-over selects issue keys to carry to a developer seat. Only a person can apply and no token is printed.',
+    description: 'collab seat setup PROJECT [PROJECT ...] [--roles JSON] [--yes]. Preview all catalogue roles, existing seats and proposed creations for each project ID or prefix. --roles takes a JSON array of role IDs. The default is developer, reviewer, release, security, lead and planner. Planner is shared across the workspace. All projects must pass preview before setup applies. --yes creates missing seats for the runner and switches projects to seats. --dry-run previews even with --yes. --carry-over selects issue keys to carry to a developer seat. Only a person can apply and no token is printed.',
   }),
   'seat run': command('GET', 'seats/me/inbox', {}, {}, {
     seatRun: true, localOptions: { once: boolean },
@@ -90,7 +90,7 @@ export const commands = {
   'run start': command('POST', 'runs', { issue: string, generation: string, runner: string }, {}, {
     required: ['issue'], description: 'Take an issue assigned to you. One run is open per issue. The reply carries the generation that renew and finish need.',
   }),
-  'run context': command('GET', 'issues/:id/run-context', {}, {}, { description: 'What a fresh session needs to work an issue, in one read: the issue, its instructions in three layers (platform, organisation, seat), the last exit note and its checked facts (pull request, head commit, next step), comments since, blockers and requests.' }),
+  'run context': command('GET', 'issues/:id/run-context', {}, {}, { description: 'What a fresh session needs to work an issue, in one read: the issue, its instructions in three layers (platform, organisation, seat), the last exit note and its checked facts (pull request, head commit, next step), comments since, blockers and requests. relatedNotes lists up to five note titles and URLs. Check relatedSearch for the retrieval mode, fallback flag and reason.' }),
   'run renew': command('PATCH', 'runs/:id', { generation: string }, {}, { event: 'renew', required: ['generation'], description: "Extend a seat's 60 second lease. collab seat run does this for the program it starts." }),
   'run ask': command('PATCH', 'runs/:id', { generation: string, ask: string }, {}, {
     event: 'ask', required: ['generation', 'ask'],
@@ -105,8 +105,8 @@ export const commands = {
     assigneeId: string, after: string, before: string, ...offset, maxTokens: integer }, {
     requiredQuery: ['query'], defaults: { mode: 'hybrid', limit: 20, offset: 0, maxTokens: 8000 },
     defaultDescriptions: { type: 'all (server default)' },
-    description: 'status and assigneeId filter issues and their activity; neither can be used with type=note. after must not follow before.',
-    constraints: { ...retrievalBounds, query: { trim: true, minLength: 1, maxLength: 500 },
+    description: 'Ranked results include URLs and matching methods. Compare requestedMode with mode and check metadata.fallback.reason when hybrid falls back to keyword. If semantic search is unavailable, --mode semantic fails with semantic_unavailable. Use pagination.nextOffset for --offset even on a shortened page. status and assigneeId filter issues and their activity; neither can be used with type=note. after must not follow before.',
+    constraints: { ...retrievalBounds, offset: { minimum: 0, maximum: Number.MAX_SAFE_INTEGER - 50 }, query: { trim: true, minLength: 1, maxLength: 500 },
       projectId: retrievalIdentifier, status: retrievalIdentifier, assigneeId: retrievalIdentifier,
       mode: { enum: ['exact', 'keyword', 'semantic', 'hybrid', 'fuzzy'] }, type: { enum: ['all', 'issue', 'note', 'activity'] },
       after: { format: 'date-time' }, before: { format: 'date-time' } },
@@ -177,8 +177,8 @@ export const commands = {
     deletePreview: true,
     description: 'Permanently delete one Note you authored, after reading its identity. Notes have no trash. Requires --yes; --dry-run reads only the preview without --yes.',
   }),
-  'folders list': command('GET', 'context/folders', {}, { ...projectQuery, offset: integer }, { description: 'List workspace folders and optionally project folders, up to 500; Follow nextOffset with --offset to read more folders.' }),
-  'folders get': command('GET', 'context/folders/:id', {}, { offset: integer }, { description: 'Read a folder and up to 200 child folders, shared Notes and files per type; Follow nextOffset with --offset to read more items. Personal, encrypted and secret Notes are excluded.' }),
+  'folders list': command('GET', 'context/folders', {}, { ...projectQuery, offset: integer }, { constraints: { offset: retrievalBounds.offset }, description: 'List workspace folders and optionally project folders, up to 500; Follow nextOffset with --offset to read more folders.' }),
+  'folders get': command('GET', 'context/folders/:id', {}, { offset: integer }, { constraints: { offset: retrievalBounds.offset }, description: 'Read a folder and up to 200 child folders, shared Notes and files per type; Follow nextOffset with --offset to read more items. Personal, encrypted and secret Notes are excluded.' }),
   'files get': command('GET', 'context/files/:id', {}, {}, { description: 'Read metadata and up to 256 KiB of text/CSV or embedded PDF text (8 MiB input, first 100 pages, 256 KiB output). Other types and unreadable PDFs return metadata and a reason; no OCR.' }),
   'context get': command('GET', 'ai-context', {}, { ...projectQuery, includeKnowledge: boolean, includePipeline: boolean,
     ...offset, maxTokens: integer, since: string }, {

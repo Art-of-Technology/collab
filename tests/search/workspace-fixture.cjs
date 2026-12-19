@@ -97,7 +97,7 @@ async function seed() {
   }
 }
 
-function services(raw) {
+function services(raw, getServerSession = async () => ({ user: { id: 'reader', email: 'reader@example.test' } })) {
   const prisma = raw.$extends(load('src/lib/issue-visibility.ts').issueVisibilityExtension(Prisma.dmmf.datamodel.models));
   const context = { user: { id: 'reader' }, workspace: { id: 'w', slug: 'w' }, token: { scopes: ['issues:read', 'context:read'] } };
   const deps = { '@/lib/prisma': { prisma }, zod: require('zod') };
@@ -113,7 +113,7 @@ function services(raw) {
       } },
       './embedding': { createEmbeddingService: () => ({ dimensions: 2 }) },
       './qdrant-sync': {}, './agent-search-query': query,
-    }, { process: { env: timeout ? { QDRANT_URL: 'mock', EMBEDDING_API_URL: 'mock' } : {} } });
+    }, { process: { env: timeout ? { QDRANT_URL: 'mock', EMBEDDING_API_URL: 'mock' } : {} }, setTimeout, clearTimeout });
     return load('src/lib/agent-search.ts', {
       ...deps, '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts'),
       '@/lib/html-sanitizer': load('src/lib/html-sanitizer.ts'),
@@ -122,15 +122,17 @@ function services(raw) {
   };
   const normal = build(false), delayed = build(true);
   const web = load('src/actions/search.ts', {
-    ...deps, '@/lib/request-session': { getServerSession: async () => ({ user: { email: 'reader@example.test' } }) },
-    '@/lib/auth-options': {}, '@/lib/workspace-helpers': { getWorkspaceId: async () => 'w' },
+    ...deps, '@/lib/request-session': { getServerSession },
+    '@/lib/agent-search': normal, '@/lib/agent-search-query': query,
+    '@/lib/auth-options': {},
   }, { console });
   const runs = load('src/lib/agent-runs.ts', {
     ...deps, '@/lib/agent-seats': {}, '@/lib/permissions': {}, '@/lib/agent-tokens': {},
   }, { Date });
   return {
     search: (request, provider) => (provider === 'timeout' ? delayed : normal).searchProjectContent(context, query.searchQuerySchema.parse(request)),
-    web: () => web.searchContent(queryCases.phrase, 'all'),
+    web: () => web.searchContent(queryCases.phrase, 'all', 'w'),
+    searchContent: web.searchContent,
     run: () => runs.runContext(context, related.issueId),
   };
 }
@@ -179,7 +181,7 @@ async function checkedSearch(search, request, provider) {
     const fallback = page.metadata.fallback;
     assert.equal(fallback?.from, 'hybrid');
     assert.equal(fallback.to, 'keyword');
-    assert.equal(fallback.reason, provider === 'timeout' ? 'provider_unavailable' : 'not_configured');
+    assert.equal(fallback.reason, provider === 'timeout' ? 'provider_timeout' : 'not_configured');
   } else {
     assert.equal(page.mode, request.mode);
   }

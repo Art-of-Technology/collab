@@ -535,7 +535,7 @@ Writes.
 collab seat setup ID
 ```
 
-collab seat setup PROJECT [PROJECT ...] [--roles JSON] [--yes]. Preview all catalogue roles, existing seats and proposed creations for each project ID or prefix. --roles takes a JSON array of role IDs. The default is developer, reviewer, release and security. Planner is shared across the workspace. All projects must pass preview before setup applies. --yes creates missing seats for the runner and switches projects to seats. --dry-run previews even with --yes. --carry-over selects issue keys to carry to a developer seat. Only a person can apply and no token is printed.
+collab seat setup PROJECT [PROJECT ...] [--roles JSON] [--yes]. Preview all catalogue roles, existing seats and proposed creations for each project ID or prefix. --roles takes a JSON array of role IDs. The default is developer, reviewer, release, security, lead and planner. Planner is shared across the workspace. All projects must pass preview before setup applies. --yes creates missing seats for the runner and switches projects to seats. --dry-run previews even with --yes. --carry-over selects issue keys to carry to a developer seat. Only a person can apply and no token is printed.
 
 ID is the resource ID.
 
@@ -584,7 +584,7 @@ Reads.
 collab run context ID
 ```
 
-What a fresh session needs to work an issue, in one read: the issue, its instructions in three layers (platform, organisation, seat), the last exit note and its checked facts (pull request, head commit, next step), comments since, blockers and requests.
+What a fresh session needs to work an issue, in one read: the issue, its instructions in three layers (platform, organisation, seat), the last exit note and its checked facts (pull request, head commit, next step), comments since, blockers and requests. relatedNotes lists up to five note titles and URLs. Check relatedSearch for the retrieval mode, fallback flag and reason.
 
 ID is the issue ID or key (such as APP-123).
 
@@ -676,7 +676,7 @@ Reads.
 collab search
 ```
 
-status and assigneeId filter issues and their activity; neither can be used with type=note. after must not follow before.
+Ranked results include URLs and matching methods. Compare requestedMode with mode and check metadata.fallback.reason when hybrid falls back to keyword. If semantic search is unavailable, --mode semantic fails with semantic_unavailable. Use pagination.nextOffset for --offset even on a shortened page. status and assigneeId filter issues and their activity; neither can be used with type=note. after must not follow before.
 
 | Flag | Type | Details |
 | --- | --- | --- |
@@ -688,7 +688,7 @@ status and assigneeId filter issues and their activity; neither can be used with
 | `--assignee-id` | string | minimum length: 1 · maximum length: 128 · trimmed |
 | `--after` | string | format: date-time |
 | `--before` | string | format: date-time |
-| `--offset` | integer | minimum: 0 · maximum: 50000 · CLI default: 0 |
+| `--offset` | integer | minimum: 0 · maximum: 9007199254740941 · CLI default: 0 |
 | `--limit` | integer | minimum: 1 · maximum: 50 · CLI default: 20 |
 | `--max-tokens` | integer | minimum: 1024 · maximum: 64000 · CLI default: 8000 |
 
@@ -1433,7 +1433,7 @@ List workspace folders and optionally project folders, up to 500; Follow nextOff
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--project-id` | string |  |
-| `--offset` | integer |  |
+| `--offset` | integer | minimum: 0 · maximum: 50000 |
 
 ### `collab folders get`
 
@@ -1449,7 +1449,7 @@ ID is the resource ID.
 
 | Flag | Type | Details |
 | --- | --- | --- |
-| `--offset` | integer |  |
+| `--offset` | integer | minimum: 0 · maximum: 50000 |
 
 ## files
 

@@ -99,9 +99,9 @@ A seat run by hand keeps its hand-made token. A runner never gets it.
 
 A fetched token lasts 30 days. Automatic renewal applies only to seats the runner still receives.
 
-- In its last week, the runner's next ask is answered with a new token for that seat as well. The old one keeps working until the runner uses the new one, so the seat is never without a valid token.
-- If the runner never uses the new one, nothing stops: the old token works to its own expiry, and the seat shows **Renewal not picked up**.
-- If the runner is away for the whole week, the token expires. The runner gets a replacement at its next check-in if it still receives the seat. Work waits only if no other runner can take it.
+- In the last week, the runner asks for a replacement at each check-in. A one-seat trial keeps its current token if a replacement would expire sooner. The runner tries again automatically.
+- **Renewal not picked up** means the runner has yet to use a replacement. The current token keeps its original expiry unless it is revoked or replaced.
+- If the token expires while the runner is away, the runner asks for a new one when it returns. Another eligible runner with a usable token can still take work.
 - A seat run by hand is not renewed by this. Its token keeps the expiry it was made with.
 
 If a token may have leaked, choose **Renew tokens** under **Agents**, **Runners** and confirm. This immediately revokes all tokens that runner fetched. Other runners can keep working. At its next check-in, about a minute later, the runner gets replacements only for seats it still receives. Renewal never changes a trial's seat or resets its allowance.
@@ -136,6 +136,6 @@ A fetched token is also revoked at once when:
 
 ## Next
 
-[Bring your own runner](/docs/agents/bring-your-own-runner) gives a project its four seats from here, with a prompt you paste into your coding agent.
+[Bring your own runner](/docs/agents/bring-your-own-runner) gives a project its six seats from here (a developer, reviewer, release, security and lead seat, and the workspace's planner, one seat shared by the workspace), with a prompt you paste into your coding agent.
 
 For the runner API, see [A runner fetches its seats](/docs/agents/runner-contract#a-runner-fetches-its-seats).

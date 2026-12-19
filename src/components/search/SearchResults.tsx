@@ -9,7 +9,7 @@ import { UserAvatar } from "@/components/ui/user-avatar";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import PostList from "@/components/posts/PostList";
-import { useWorkspace } from "@/context/WorkspaceContext";
+import type { IndexedPage } from "@/lib/agent-search";
 
 interface UserResult {
   id: string;
@@ -30,86 +30,113 @@ interface TagResult {
   };
 }
 
-interface SearchResultsProps {
-  initialData: {
-    query: string;
-    tab: string;
-    posts?: any[];
-    users?: UserResult[];
-    tags?: TagResult[];
-    totalResults?: number;
-    currentUserId?: string;
-  };
-  searchQuery: string;
-  activeTab: string;
+function WorkResults({ work, searchUrl }: { work: IndexedPage; searchUrl: string }) {
+  const { offset, nextOffset } = work.pagination;
+  const { fallback } = work.metadata;
+  if (!work.results.length && !offset && !fallback) return null;
+
+  return (
+    <section className="space-y-3">
+      <h2 className="text-xl font-semibold">Work</h2>
+      {fallback && (
+        <p className="text-sm text-muted-foreground">
+          Using keyword search. Semantic search is unavailable
+          {fallback.reason && ` (${fallback.reason.replaceAll("_", " ")})`}.
+        </p>
+      )}
+      <ol start={offset + 1} className="list-decimal space-y-3 pl-6">
+        {work.results.map(item => (
+          <li key={`${item.sourceKind}:${item.sourceId}`}>
+            <Link href={item.url} className="break-words font-medium text-primary hover:underline">
+              {item.issueKey && `${item.issueKey} · `}{item.title || item.id}
+            </Link>
+            <div className="flex flex-wrap items-center gap-2 mt-1 text-sm text-muted-foreground">
+              <span className="capitalize">{item.sourceKind === "exitNote" ? "Exit note" : item.sourceKind}</span>
+              {item.methods.map(method => (
+                <Badge key={method} variant="outline" className="capitalize">{method}</Badge>
+              ))}
+            </div>
+          </li>
+        ))}
+      </ol>
+      <div className="flex gap-4 text-sm text-primary">
+        {offset > 0 && <Link href={searchUrl}>First work results</Link>}
+        {nextOffset !== null && (
+          <Link href={`${searchUrl}&offset=${nextOffset}`}>Next work results</Link>
+        )}
+      </div>
+    </section>
+  );
 }
 
-export default function SearchResults({ 
-  initialData, 
-  searchQuery,
-  activeTab 
+interface SearchResultsProps {
+  workspaceId: string;
+  searchQuery: string;
+  activeTab: string;
+  offset: number;
+}
+
+export default function SearchResults({
+  workspaceId, searchQuery, activeTab, offset,
 }: SearchResultsProps) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { currentWorkspace } = useWorkspace();
-  
-  // Use the query hook with initialData for immediate rendering
-  const { data, isLoading } = useSearch(searchQuery, activeTab);
-  
-  // Use the data from query or fall back to initial data
-  const {
-    query,
-    tab,
-    posts = [],
-    users = [],
-    tags = [],
-    totalResults = 0,
-    currentUserId
-  } = data || initialData;
-  
-  // Handle tab change
+  const { data, isLoading } = useSearch(searchQuery, activeTab, workspaceId, offset);
+  const path = `/${encodeURIComponent(workspaceId)}`;
+  const searchUrl = `${path}/search?q=${encodeURIComponent(searchQuery)}`;
+
   const handleTabChange = (value: string) => {
-    // Create a new URLSearchParams object using the current values
     const params = new URLSearchParams(searchParams.toString());
     params.set('tab', value);
-    // Update the URL with the new tab
-    router.push(`/${currentWorkspace?.id}/search?${params.toString()}`);
+    params.delete('offset');
+    router.push(`${path}/search?${params.toString()}`);
   };
-  
-  if (isLoading && !initialData) {
+
+  if (isLoading) {
     return (
-      <div className="flex justify-center items-center py-12">
+      <div className="flex justify-center items-center py-12" role="status">
+        <span className="sr-only">Searching…</span>
         <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>
       </div>
     );
   }
-  
+  if (!data) return <p role="alert" className="p-6">Search results unavailable.</p>;
+  const { query, tab, posts, users, tags, work, totalResults, currentUserId } = data;
+  const postsPreview = posts.slice(0, 3);
+  const usersPreview = users.slice(0, 4);
+  const tagsPreview = tags.slice(0, 12);
+  const visibleCount = tab === "all"
+    ? postsPreview.length + usersPreview.length + tagsPreview.length + (work?.results.length ?? 0)
+    : totalResults;
+
   return (
     <div className="max-w-4xl mx-auto px-4 py-6 overflow-x-hidden">
       <div className="mb-6">
         <h1 className="text-2xl font-bold">Search Results</h1>
         <p className="text-muted-foreground">
-          Found {totalResults} results for &quot;{query}&quot;
+          {visibleCount} results on this page for &quot;{query}&quot;
         </p>
       </div>
       
-      <Tabs defaultValue={tab} onValueChange={handleTabChange} className="mb-8">
+      <Tabs value={tab} onValueChange={handleTabChange} className="mb-8">
         <TabsList className="bg-card/80 border border-border/40 mb-6">
           <TabsTrigger value="all" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">
-            All Results ({totalResults})
+            All Results{tab === "all" && ` (${visibleCount})`}
           </TabsTrigger>
           <TabsTrigger value="posts" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">
-            Posts ({posts.length})
+            Posts{(tab === "all" || tab === "posts") && ` (${posts.length})`}
           </TabsTrigger>
           <TabsTrigger value="people" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">
-            People ({users.length})
+            People{(tab === "all" || tab === "people") && ` (${users.length})`}
           </TabsTrigger>
           <TabsTrigger value="tags" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">
-            Tags ({tags.length})
+            Tags{(tab === "all" || tab === "tags") && ` (${tags.length})`}
           </TabsTrigger>
         </TabsList>
         
         <TabsContent value="all" className="space-y-8">
+          {work && <WorkResults work={work} searchUrl={searchUrl} />}
+
           {/* Posts Section */}
           {posts.length > 0 && (
             <div>
@@ -118,16 +145,16 @@ export default function SearchResults({
                   <MagnifyingGlassIcon className="h-5 w-5" />
                   Posts
                 </h2>
-                {posts.length > 3 && (
+                {posts.length > postsPreview.length && (
                   <Link 
-                    href={`/search?q=${encodeURIComponent(query)}&tab=posts`}
+                    href={`${searchUrl}&tab=posts`}
                     className="text-sm text-primary hover:underline"
                   >
                     See all {posts.length} posts
                   </Link>
                 )}
               </div>
-              <PostList posts={posts.slice(0, 3)} currentUserId={currentUserId || ""} />
+              <PostList posts={postsPreview} currentUserId={currentUserId || ""} />
             </div>
           )}
           
@@ -139,9 +166,9 @@ export default function SearchResults({
                   <UserIcon className="h-5 w-5" />
                   People
                 </h2>
-                {users.length > 3 && (
+                {users.length > usersPreview.length && (
                   <Link 
-                    href={`/search?q=${encodeURIComponent(query)}&tab=people`} 
+                    href={`${searchUrl}&tab=people`}
                     className="text-sm text-primary hover:underline"
                   >
                     See all {users.length} people
@@ -149,9 +176,9 @@ export default function SearchResults({
                 )}
               </div>
               <div className="grid md:grid-cols-2 gap-4">
-                {users.slice(0, 4).map((user: UserResult) => (
+                {usersPreview.map((user: UserResult) => (
                   <Card key={user.id} className="overflow-hidden hover:shadow-md transition-shadow border-border/40 bg-card/95">
-                    <Link href={currentWorkspace ? `/${currentWorkspace.id}/profile/${user.id}` : `#`} className="block p-4">
+                    <Link href={`${path}/profile/${user.id}`} className="block p-4">
                       <div className="flex items-center gap-3">
                         <UserAvatar user={user} size="lg" className="h-10 w-10 border-2 border-primary/10" />
                         <div>
@@ -186,9 +213,9 @@ export default function SearchResults({
                   <TagIcon className="h-5 w-5" />
                   Tags
                 </h2>
-                {tags.length > 8 && (
+                {tags.length > tagsPreview.length && (
                   <Link 
-                    href={`/search?q=${encodeURIComponent(query)}&tab=tags`} 
+                    href={`${searchUrl}&tab=tags`}
                     className="text-sm text-primary hover:underline"
                   >
                     See all {tags.length} tags
@@ -196,10 +223,10 @@ export default function SearchResults({
                 )}
               </div>
               <div className="flex flex-wrap gap-3">
-                {tags.slice(0, 12).map((tag: TagResult) => (
+                {tagsPreview.map((tag: TagResult) => (
                   <Link 
                     key={tag.id} 
-                    href={currentWorkspace ? `/${currentWorkspace.id}/timeline?tag=${encodeURIComponent(tag.name)}` : '#'}
+                    href={`${path}/timeline?tag=${encodeURIComponent(tag.name)}`}
                     className="no-underline"
                   >
                     <Badge variant="outline" className="text-sm px-3 py-1 hover:bg-secondary transition-colors whitespace-nowrap">
@@ -241,7 +268,7 @@ export default function SearchResults({
             <div className="grid md:grid-cols-2 gap-4">
               {users.map((user: UserResult) => (
                 <Card key={user.id} className="overflow-hidden hover:shadow-md transition-shadow border-border/40 bg-card/95">
-                  <Link href={currentWorkspace ? `/${currentWorkspace.id}/profile/${user.id}` : `#`} className="block p-4">
+                  <Link href={`${path}/profile/${user.id}`} className="block p-4">
                     <div className="flex items-center gap-3">
                       <UserAvatar user={user} size="lg" className="h-10 w-10 border-2 border-primary/10" />
                       <div>
@@ -282,7 +309,7 @@ export default function SearchResults({
                   {tags.map((tag: TagResult) => (
                     <Link 
                       key={tag.id} 
-                      href={currentWorkspace ? `/${currentWorkspace.id}/timeline?tag=${encodeURIComponent(tag.name)}` : '#'}
+                      href={`${path}/timeline?tag=${encodeURIComponent(tag.name)}`}
                       className="no-underline"
                     >
                       <Badge variant="outline" className="text-sm px-3 py-1 hover:bg-secondary transition-colors whitespace-nowrap">
@@ -307,4 +334,4 @@ export default function SearchResults({
       </Tabs>
     </div>
   );
-} 
+}

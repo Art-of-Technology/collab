@@ -509,7 +509,7 @@ test('Seats tab: a spent or removed trial cannot supply cached room', async () =
   const personal = { id: 'laptop', ownerId: 'ada', name: 'Ada laptop', kind: 'person', admittedAt: now, lastSeenAt: now, state: 'working' };
   // The last trial token was revoked. The personal runner has no token or report yet.
   const row = { ...personal, seatId: seat.id, cached: 80, cachedProgram: 'TrialProgram', cachedAt: now, legacy: false,
-    eligible: true, shared: true, room: null, roomAt: null, roomProgram: null, tokens: 0, usable: 0 };
+    eligible: true, shared: true, room: null, roomAt: null, roomProgram: null, tokens: 0, active: true, unexpired: 0 };
   const readSeats = seatsReader([seat], [row], [personal]);
   const view = await readSeats('ada', 'team');
   assert.equal(view.seats[0].noRunner, true);
@@ -533,7 +533,7 @@ test('Seats tab: reusing the seat ID between reads never puts the new owner’s 
   const seats = [{ id: 'A', name: 'Planner', userId: 'account-A', ownerId: 'ada', owner: { name: 'Ada' },
     byRunner: true, role: 'planner', projectId: null, project: null, runs: [] }];
   const sources = [{ seatId: 'A', id: 'ada-mac', name: 'Ada laptop', kind: 'person', admittedAt: now, lastSeenAt: now,
-    state: 'working', tokens: 1, usable: 1, room: 35, roomAt: now, roomProgram: 'AdaProgram',
+    state: 'working', tokens: 1, active: true, unexpired: 1, room: 35, roomAt: now, roomProgram: 'AdaProgram',
     eligible: true, onTrialSeat: false, shared: true, legacy: false }];
   const readSeats = seatsReader(seats, sources, [], () => {
     seats[0] = { ...seats[0], ownerId: 'bob', owner: { name: 'Bob' } };
@@ -560,7 +560,7 @@ test('Seats tab: a replacement after the readings cannot change the personal run
   const hand = { ...seat, id: 'H', byRunner: false, userId: 'account-H' };
   const other = { ...hand, id: 'B', userId: 'account-B', ownerId: 'bob', owner: { name: 'Bob' } };
   const first = { seatId: 'A', id: 'first', name: 'Ada laptop', kind: 'person', admittedAt: new Date(now.getTime() - 120_000), lastSeenAt: now,
-    state: 'working', tokens: 1, usable: 1, room: 35, roomAt: now, roomProgram: 'PrivateProgram', eligible: true, onTrialSeat: false, legacy: false, shared: true };
+    state: 'working', tokens: 1, active: true, unexpired: 1, room: 35, roomAt: now, roomProgram: 'PrivateProgram', eligible: true, onTrialSeat: false, legacy: false, shared: true };
   const replacement = { ...first, id: 'second', name: 'Ada desktop', admittedAt: earlier, room: 15, roomAt: earlier };
   const sources = [first];
   const readSeats = seatsReader([seat, hand, other], sources, [
@@ -582,7 +582,7 @@ test('Seats tab: a replacement after the readings cannot change the personal run
   assert.doesNotMatch(JSON.stringify(await readSeats('member', 'team')), /PrivateProgram/);
 
   sources.splice(1, 1);
-  replacement.usable = 0;
+  replacement.unexpired = 0;
   const expired = (await readSeats('ada', 'team')).seats[0];
   assert.equal(expired.tokenExpired, true);
   assert.equal(expired.room.kind, 'no_room');

@@ -108,14 +108,17 @@ test('run allowance: a runner reports the program each run used, and the issue s
     assert.deepEqual([await programOf(others[0]), await programOf(mine)], ['Claude Code', 'Codex']);
     // A seat whose project is archived takes no program, also when it is archived while the call runs.
     const late = await run(archivedSeat);
-    const find = prisma.agentSeat.findMany;
-    prisma.agentSeat.findMany = async (...args) => {
-      const found = await find.apply(prisma.agentSeat, args);
-      if (args[0]?.where?.ownerId === person) await prisma.project.update({ where: { id: A }, data: { isArchived: true } });
-      return found;
+    const transact = prisma.$transaction;
+    prisma.$transaction = async (...args) => {
+      const result = await transact.apply(prisma, args);
+      if (result?.seats?.some(row => row.id === archivedSeat.id)) {
+        prisma.$transaction = transact;
+        await prisma.project.update({ where: { id: A }, data: { isArchived: true } });
+      }
+      return result;
     };
     let racing;
-    try { racing = await ask(mac, { have, ended: [{ run: late, program: 'Codex' }] }); } finally { prisma.agentSeat.findMany = find; }
+    try { racing = await ask(mac, { have, ended: [{ run: late, program: 'Codex' }] }); } finally { prisma.$transaction = transact; }
     assert.deepEqual([racing[0], racing[1].refusedRuns], [200, [late]]);
     assert.equal(await programOf(late), null);
     await prisma.project.update({ where: { id: A }, data: { isArchived: false } });

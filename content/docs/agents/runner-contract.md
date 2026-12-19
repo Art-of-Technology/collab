@@ -547,7 +547,7 @@ A runner can get its seats' tokens from Collab instead of having them entered by
 | Call | Carries | Does |
 | --- | --- | --- |
 | `POST /api/runner/pair` | Nothing | Starts a pairing: answers with the runner's credential and a code to show. |
-| `POST /api/runner/seats` | The runner credential | Lists the runner's seats, with a token for each seat whose token the runner does not hold or whose token is in its last week. Can also [report room](#report-room). |
+| `POST /api/runner/seats` | The runner credential | Lists the runner's seats. It can issue missing tokens, [renew tokens](#renewal) in their last week and [report room](#report-room). |
 | `POST /api/runner/goodbye` | The runner credential | Says the runner is going: its tokens are revoked at once and its credential stops working. |
 
 1. Call `pair` once. Keep the credential in a file only the runner's user can read. Show the code to the person.
@@ -583,13 +583,15 @@ curl -X POST -H "Authorization: Bearer $RUNNER_CREDENTIAL" -H "Content-Type: app
 | Field | Meaning |
 | --- | --- |
 | `project` | The project ID, name and issue prefix for a project seat. A workspace seat has `project: null` and its checkout identifies the issue’s project. |
-| `tokenId`, `expiresAt` | The token to use for the seat: the newest one you said you hold, or the new one. |
+| `tokenId`, `expiresAt` | The ID and expiry of a new token or one you already hold. Both are `null` if Collab could not return a usable token for this seat. |
 | `token` | Present only when the token is new. It is sent once and never again. |
-| `problem` | Present when no token could be made this time, beside whatever token you already hold. Ask again later. `paused` means the seat's agent is switched off or removed: asking never switches it on again, a person does. |
+| `problem` | Explains why Collab could not issue a token. A usable token you already hold can still be listed. If the seat is `paused`, a person needs to switch it back on. |
 | `refused` | Beside `runner` and `seats`, when any reported figures were not stored: the ids of those seats. See [Report room](#report-room). |
 | `refusedRuns` | Beside `runner` and `seats`, when any runs under `ended` were not eligible: the ids of those runs. See [Report the program a run used](#report-the-program-a-run-used). |
 
-For each seat Collab returns, you get a new token if you hold no usable one, unless the seat has a `problem`. With three overlapping asks, the first answer can arrive last with a revoked token. If a retained token is refused or an answer or file is lost, ask again with what you hold.
+If both token fields are `null`, skip that seat and retry on the next poll with the IDs you still hold in `have`. Keep working on other eligible seats. If a valid reply omits the seat entirely, stop running it and delete its token.
+
+Overlapping requests can finish out of order. A late reply can name a token that has already been revoked. If Collab refuses a token or you lose a reply, poll again with the IDs you still hold.
 
 ### Report room
 
@@ -607,20 +609,28 @@ Room is the percent of allowance a seat has left on the program it would run nex
 
 | Field | Type | What it is |
 | --- | --- | --- |
-| `state` | `working`, `paused` or `disk_full` | How the runner itself is. Collab keeps it until you send another, so send it with every call. |
+| `state` | `working`, `paused` or `disk_full` | Send the runner’s current state with every call. |
 | `rooms` | list, up to 1000 entries | One entry per seat you report for. A seat appears at most once. The body as a whole stays within 64 KiB, which long names reach before 1000 entries. |
-| `seat` | text, 1 to 128 characters | The seat's `id`, as the answer of this call lists it. |
+| `seat` | text, 1 to 128 characters | The seat's `id` from `seats`. |
 | `room` | whole number, 0 to 100 | Percent of allowance left, after your own hold-back. `0` means no room: the allowance is used up, or the seat cannot run now for a reason of your own (switched off, paused, or no program signed in). Collab reads it as "its runner reports no room". |
 | `program` | text, 1 to 64 printable ASCII characters after trimming | The name of the program the seat would run next, such as `Claude Code`. Collab stores the trimmed name. |
 
 Both `state` and `rooms` are optional. In an entry of `rooms`, all three fields are required.
 
+Check `refused` for the IDs of seats whose figures Collab skipped. A personal, company or trial runner can see a seat in both `seats` and `refused` if it could not connect to that seat. Collab keeps eligible figures for other seats in the same report.
+
+An accepted state change applies to every eligible seat. For a seat listed in both `seats` and `refused`, Collab keeps its saved figure. Its reassignment waits continue if the state is unchanged or the seat still has no room after the change.
+
+For personal runners, ordinary company runners and unused trials, Collab checks the connection when it selects the seat for the report. Later token expiry or revocation alone does not cancel that reading. Collab refuses figures for seats that could not connect then or have since changed, lost eligibility or had their account deactivated. One qualifying seat is enough to accept `state`. If all listed seats fail these checks, Collab keeps the previous state. Collab rechecks each token before delivery.
+
+For a one-seat trial, report room only for the selected seat before checkout. After checkout, Collab refuses new figures even if it still returns the seat. A change to `state` still requires an active seat account. If the trial reconnects during the same call, Collab can accept the new state then.
+
 - **Room reports carry only the seat ID, percentage and program name.** Keep the optional account label on checkout. Collab refuses extra keys in a room report.
 - Collab stores a figure with the time it arrived, by its own clock. Report each eligible seat on every call. Omit figures for used trials. Figures at least 15 minutes old count as unknown.
 - A seat that is retired and made again, or given another project, role or owner, starts with no figure. Send the figures with your first call after pairing.
-- A call without `state` and `rooms` stores no state and no figure, and is answered exactly as before.
+- If Collab accepts neither a state nor a figure, the call still counts as a check-in and leaves the saved state and figures unchanged. This includes calls that only [report a run’s program](#report-the-program-a-run-used) under `ended`.
 - A value outside the table is `400 invalid_request`, and a body over 64 KiB is `413 body_too_large`. Nothing of that call is stored and no seats are answered.
-- Collab lists rejected figures by seat ID under `refused`. If a retired seat disappears from the response, stop running it as in step 5. A used trial can also refuse a figure while still listing the seat for its current run.
+- If a seat was retired since your last call, stop running it and delete its token as in step 5.
 
 Collab keeps reports separately for each runner. When several runners serve a seat, the largest recent figure from an eligible working runner with a usable token counts.
 
@@ -636,7 +646,7 @@ Collab reads each eligible runner’s report as follows.
 | No room | No runner is connected, or the runner has not called for 10 minutes (offline), or it said `paused` or `disk_full`, or the seat's fresh figure is `0`. |
 | Unknown | The seat is run by hand, or its runner is connected, online and working but no figure was sent or the figure is at least 15 minutes old. |
 
-A runner that never sent a `state` counts as working. What a runner says about itself comes before the figure: a paused runner has no room, however new its figure is.
+A runner with a fresh figure counts as working even before the first `state` report. A paused runner has no room. A silent second runner can leave room unknown, keeping work in place. If the owner’s runner is paused, has a full disk or has a fresh zero, the silent runner’s first zero preserves both deadlines. The owner can repeat a fresh zero before or after it, even during renewal.
 
 Eligible work can move after a seat has had no room: see [When a seat has had no room for 10 minutes](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes). Send `state` even while paused or at your cap. Keep reporting figures for ordinary seats and for an unused trial’s selected seat.
 
@@ -672,10 +682,10 @@ The issue can show whose allowance a finished or lost run used and its program: 
 
 A fetched token lasts 30 days. Renewal applies only to seats Collab still returns. After a trial’s first checkout, the original run must still be `running` or `waiting` with a valid lease.
 
-Once a token has a week or less left, your next ask carries a new token for that seat as well. Both tokens work.
+When a token has a week or less left, Collab tries to renew it on the next poll. A one-seat trial keeps its current deadline if a proposed replacement would expire sooner. The reply can include `problem: "shorter_renewal"`. Collab can also defer another renewal while a longer one is pending.
 
-- Start using the new token. Your first request with it ends the one before, so the seat is never without a valid token.
-- Until you use it, the old token keeps working to its own expiry. A renewal nobody picks up is shown to people as "Renewal not picked up"; it stops nothing.
+- If the reply names the token you hold, keep using it until its expiry or revocation. Poll again as usual.
+- When a replacement arrives, start using it. The first successful switch retires the previous token. Until then, the previous token keeps its own expiry. The seat can show **Renewal not picked up**.
 - A token also ends when a second newer one is made for the same seat: you hold at most two usable tokens for a seat.
 - A runner that is away for the whole week comes back to an expired token. Ask with what you hold to get a replacement for each seat still listed. The seat can still run elsewhere if another runner has a usable token.
 

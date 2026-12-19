@@ -1249,11 +1249,91 @@ test('context selects bounded project pipeline by default and keeps explicit leg
   }
 });
 
+test('search preserves ranked methods, links, fallback and nextOffset on a shortened page', async t => {
+  const response = {
+    query: 'Response', requestedMode: 'hybrid', mode: 'keyword',
+    results: [{ id: 'c1001', type: 'activity', sourceKind: 'reply', sourceId: 'c1001', issueId: 'i1', projectId: 'p1',
+      url: '/w/issues/CLB-500', title: 'Reply', excerpt: 'Response', updatedAt: '2026-01-01T00:00:00.000Z',
+      matchType: 'keyword', methods: ['keyword', 'fuzzy'], score: 0.032787 }],
+    pagination: { offset: 0, nextOffset: 1, hasMore: true },
+    metadata: {
+      fallback: { from: 'hybrid', to: 'keyword', reason: 'not_configured' },
+      vectorCoverage: { status: 'unavailable', reason: 'not_configured' },
+      budget: { maxTokens: 4000, truncated: true },
+    },
+  };
+  const f = await fixture(t, (_req, res) => res.end(JSON.stringify(response)));
+  const result = await f.run(['search', '--query', 'Response', '--mode', 'hybrid', '--limit', '5', '--max-tokens', '4000']);
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.data, response);
+  assert.match((await f.run(['--help'])).data.commands.search.description, /pagination\.nextOffset/);
+});
+
+test('run context preserves related note titles, links and retrieval status', async t => {
+  const response = {
+    issue: { issueKey: 'CLB-500' },
+    relatedNotes: [{ title: 'Orbit decision', url: '/w/notes/n1' }, { title: 'Orbit decision', url: '/w/notes/n4' }],
+    relatedSearch: { mode: 'keyword', fallback: false, reason: null },
+  };
+  const timeout = { ...response, relatedNotes: [], relatedSearch: { mode: 'keyword', fallback: true, reason: 'timeout' } };
+  const contexts = [response, timeout];
+  const f = await fixture(t, (_req, res) => res.end(JSON.stringify(contexts[f.calls.length - 1])));
+  for (const context of contexts) {
+    const result = await f.run(['run', 'context', 'CLB-500']);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(new URL(f.calls.at(-1).url, f.url).pathname, '/api/apps/auth/issues/CLB-500/run-context');
+    assert.deepEqual(result.data, context);
+  }
+  assert.match((await f.run(['--help'])).data.commands['run context'].description, /relatedNotes.*relatedSearch/);
+});
+
+test('semantic search fails explicitly with the semantic_unavailable diagnostic', async t => {
+  const f = await fixture(t, (_req, res) => {
+    res.writeHead(503);
+    res.end(JSON.stringify({ error: 'semantic_unavailable', error_description: 'PRIVATE_SENTINEL' }));
+  });
+  const result = await f.run(['search', '--query', 'Response', '--mode', 'semantic']);
+  assert.equal(result.code, 5);
+  assert.equal(result.stdout, '');
+  assert.equal(result.error.error, 'semantic_unavailable');
+  assert.equal(result.error.status, 503);
+  assert.match(result.error.message, /--mode keyword.*--mode hybrid/);
+  assert.ok(!result.stderr.includes('PRIVATE_SENTINEL'));
+  assert.equal(f.calls.length, 1);
+  assert.equal(new URL(f.calls[0].url, f.url).searchParams.get('mode'), 'semantic');
+  assert.match((await f.run(['--help'])).data.commands.search.description, /semantic_unavailable/);
+});
+
+test('search follows nextOffset beyond 50000', async t => {
+  const f = await fixture(t, (req, res) => {
+    const offset = new URL(req.url, 'http://localhost').searchParams.get('offset');
+    res.end(JSON.stringify({ pagination: { nextOffset: offset === '50000' ? 50001 : null } }));
+  });
+  const args = ['search', '--query', 'release', '--offset'];
+  const first = await f.run([...args, '50000']);
+  assert.equal(first.data.pagination.nextOffset, 50001);
+  const next = await f.run([...args, String(first.data.pagination.nextOffset)]);
+  assert.equal(next.code, 0);
+  assert.equal(new URL(f.calls[1].url, f.url).searchParams.get('offset'), '50001');
+  assert.equal(next.data.pagination.nextOffset, null);
+  assert.equal((await f.run([...args, String(Number.MAX_SAFE_INTEGER - 50)])).code, 0);
+});
+
+test('folder and context offsets remain capped at 50000', async t => {
+  const f = await fixture(t);
+  for (const command of [['folders', 'list'], ['folders', 'get', 'folder1'], ['context', 'get', '--project', 'p']]) {
+    assert.equal((await f.run([...command, '--offset', '50000'])).code, 0);
+    assert.notEqual((await f.run([...command, '--offset', '50001'])).code, 0);
+  }
+  assert.equal(f.calls.length, 3);
+});
+
 test('invalid retrieval bounds and modes fail before HTTP dispatch', async t => {
   const f = await fixture(t);
   for (const args of [
     ['search'], ['search', '--query', ' '], ['search', '--query', 'x'.repeat(501)], ['search', '--query', 'x', '--mode', 'vectorish'],
-    ['search', '--query', 'x', '--type', 'secret'], ['search', '--query', 'x', '--limit', '51'], ['search', '--query', 'x', '--offset', '50001'],
+    ['search', '--query', 'x', '--type', 'secret'], ['search', '--query', 'x', '--limit', '51'], ['search', '--query', 'x', '--offset', String(Number.MAX_SAFE_INTEGER - 49)],
+    ['search', '--query', 'x', '--offset', '-1'], ['search', '--query', 'x', '--offset', '1.5'],
     ['search', '--query', 'x', '--max-tokens', '1000'], ['search', '--query', 'x', '--max-tokens', '64001'],
     ['search', '--query', 'x', '--after', 'yesterday'], ['search', '--query', 'x', '--after', '2026-02-01T00:00:00Z', '--before', '2026-01-01T00:00:00Z'],
     ['search', '--query', 'x', '--all'], ['context', 'get', '--include-pipeline', 'true'], ['context', 'get', '--limit', '5'],
@@ -1322,7 +1402,7 @@ test('retrieval trims text bounds and accepts valid calendar dates and sibling c
 });
 
 test('retrieval errors retain safe machine codes without echoing provider or record details', async t => {
-  for (const [code, status] of [['semantic_unavailable', 503], ['scope_too_large', 422], ['budget_too_small', 422]]) {
+  for (const [code, status] of [['scope_too_large', 422], ['budget_too_small', 422]]) {
     const f = await fixture(t, (_req, res) => { res.writeHead(status); res.end(JSON.stringify({ error: code, error_description: 'PRIVATE_SENTINEL' })); });
     const result = await f.run(['search', '--query', 'x', '--mode', 'semantic']);
     assert.equal(result.code, 5); assert.equal(result.error.error, code); assert.equal(result.error.status, status);
@@ -2360,6 +2440,19 @@ test('seat setup names the unknown role from the selection and sends no apply', 
   assert.match(result.error.message, /missing-role/);
   assert.doesNotMatch(result.stderr, /untrusted text/);
   assert.deepEqual(f.calls.map(call => call.method), ['GET']);
+});
+
+test('seat setup help names the six default seats', async t => {
+  const f = await fixture(t);
+  const result = await f.run(['seat', 'setup', '--help']);
+  assert.equal(result.code, 0, result.stderr);
+  const description = result.data.commands['seat setup'].description;
+  const named = description.match(/The default is ([^.]+)\./);
+  assert.ok(named, description);
+  assert.deepEqual(named[1].replace(/ and /, ', ').split(', '),
+    ['developer', 'reviewer', 'release', 'security', 'lead', 'planner']);
+  assert.match(description, /Planner is shared across the workspace\./);
+  assert.equal(f.calls.length, 0);
 });
 
 test('seat setup reads the preview, creates nothing without --yes, and never prints a token', async t => {

@@ -35,7 +35,7 @@ jobs:
       - run: npx prisma generate
       - name: Install local PostgreSQL test binaries
         run: sudo apt-get update && sudo apt-get install -y postgresql
-      - run: node --test --test-concurrency=1 tests/agents/*.test.cjs tests/integration/issue-activity-scope.test.cjs tests/integration/agent-tokens-concurrency-db.test.cjs tests/integration/workspace-membership-db.test.cjs
+      - run: node --test --test-concurrency=2 tests/agents/*.test.cjs tests/integration/issue-activity-scope.test.cjs tests/integration/agent-tokens-concurrency-db.test.cjs tests/integration/workspace-membership-db.test.cjs
       - name: Apply review guard migration to an isolated database
         env:
           DATABASE_URL: postgresql://collab:collab@localhost:5432/collab_test

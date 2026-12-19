@@ -18,13 +18,24 @@ Every flag is listed under [`collab search`](/docs/reference/cli-commands#collab
 
 | Mode | What it does |
 | --- | --- |
-| `hybrid` (default) | Combines keyword and semantic ranking. Exact ids and issue keys come first. |
+| `hybrid` (default) | Combines keyword, typo-forgiving and semantic ranking. A complete id, issue key, commit hash or path comes first. |
 | `exact` | Finds an id, an issue key or a literal phrase, ignoring case. |
 | `keyword` | Full-text search. Supports quoted phrases, `OR` and excluded terms. Titles weigh more than body text. |
 | `semantic` | Ranks by meaning. Answers `503 semantic_unavailable` when the server has no embedding service set up. |
 | `fuzzy` | Forgives misspellings: at least half of the query's letter groups must match. |
 
-When semantic ranking is not available, `hybrid` answers with keyword results, says `"mode": "keyword"` and gives the reason in `metadata.fallback`. It never presents keyword results as semantic.
+When semantic ranking is not available, `hybrid` answers with keyword results, still forgiving misspellings, says `"mode": "keyword"` and gives the reason in `metadata.fallback`. It never presents keyword results as semantic.
+
+| `metadata.fallback.reason` | Why semantic ranking did not run |
+| --- | --- |
+| `not_configured` | The server has no embedding service or vector index set up. |
+| `vector_scope_too_large` | The search covers more records than can be checked against the index. Narrow it with a date, a project or a type. |
+| `provider_timeout` | The embedding service or vector index did not answer in time. Each search waits at most 600 ms for them. |
+| `provider_unavailable` | The embedding service or vector index failed. |
+
+Other reasons describe the index itself, for example `no_verified_embeddings` when no record has a current vector.
+
+In `hybrid`, misspellings are forgiven in the titles of issues and Notes. To forgive them in descriptions, comments and activity as well, use `fuzzy` mode, which can be slower on a large workspace.
 
 ## Narrow the search
 
@@ -40,7 +51,7 @@ When semantic ranking is not available, `hybrid` answers with keyword results, s
 
 1. Ask for at most 50 results with `--limit` (default 20).
 2. Read `pagination.nextOffset` in the reply and pass it as `--offset`. Do not add the limit yourself: a reply can be shorter than the limit.
-3. Stop when `pagination.hasMore` is `false`.
+3. Stop when `pagination.nextOffset` is `null` and `pagination.hasMore` is `false`.
 
 Each request reads the records as they are now, so results can shift between pages.
 
@@ -48,13 +59,15 @@ Each request reads the records as they are now, so results can shift between pag
 
 - `--max-tokens` caps the whole reply (default 8000, from 1024 to 64000). A budget too small for the first result gets `422 budget_too_small`: raise it.
 - A title is cut at 300 characters and an excerpt at 1200. Fetch the issue or Note for the full text.
-- A search over more than 50,000 records gets `422 scope_too_large`: narrow it by project, type or date.
+- The MCP search tool and CLI 0.17.5 or later accept search offsets above 50,000. For large scopes, hybrid may fall back to keyword search.
 
 ## What a result contains
 
-Each result has `id`, `type`, `projectId`, `url`, `updatedAt`, `title`, `excerpt`, `matchType` and `score`. An issue also has its key, status and assignee. An activity has the id of its issue.
+Each result has `id`, `type`, `projectId`, `url`, `updatedAt`, `title`, `excerpt`, `matchType`, `methods` and `score`. An issue also has its key, status and assignee. An activity has the id of its issue.
 
-A score ranks results within one mode. It is not a confidence value.
+`methods` lists, once each, the rankings that found the result: `exact`, `keyword`, `fuzzy` or `semantic`. `matchType` says why it is there: `exact` for a complete id, issue key, commit hash or path; `hybrid` when semantic ranking and another ranking found it; otherwise `semantic`, `keyword` or `fuzzy`.
+
+A score ranks results within one mode. It is not a confidence value. In `hybrid`, each ranking that found a result adds 1 / (60 + its place in that ranking).
 
 ## What is never returned
 

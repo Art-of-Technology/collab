@@ -3,14 +3,14 @@ const assert = require('node:assert/strict');
 const { load } = require('../security/helpers.cjs');
 const { seatsDatabase } = require('./seats-db.cjs');
 
-// Seats rule 6 (CLB-519): the workspace owner's rule gives every new project its four seats, at most five a UTC day.
+// Seats rule 6 (CLB-519): the workspace owner's rule gives every new project its default seats, at most five a UTC day.
 const owner = 'cowner00001', admin = 'cadmin00001', member = 'cmember0001', other = 'cother00001';
 const scopes = ['issues:read', 'issues:write', 'projects:write', 'user:read'];
 
 let db;
 after(() => db?.stop());
 
-test('seats rule: a workspace rule gives every new project its four seats, with a daily cap', async t => {
+test('seats rule: a workspace rule gives every new project its default seats, with a daily cap', async t => {
   db = await seatsDatabase(async prisma => {
     await prisma.user.createMany({ data: [owner, admin, member, other].map(id => ({ id, name: `Name ${id}`, email: `${id}@example.test` })) });
     await prisma.workspace.create({ data: { id: 'w', name: 'w', slug: 'w', ownerId: owner } });
@@ -35,7 +35,7 @@ test('seats rule: a workspace rule gives every new project its four seats, with 
   const tokens = load('src/lib/agent-tokens.ts', { crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/apps/crypto': crypto }, { Buffer, Date });
   const assignee = load('src/lib/issue-assignee.ts', { './agent-handoffs': handoffs });
   const seats = load('src/lib/agent-seats.ts', { '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens, '@/lib/issue-assignee': assignee }, { Date });
-  const runners = load('src/lib/agent-runners.ts', { crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens }, { Date });
+  const runners = load('src/lib/agent-runners.ts', { crypto: require('node:crypto'), '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens, '@/lib/agent-seats': seats }, { Date });
   const deps = { zod, '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': handoffs, '@/lib/agent-seats': seats, '@/lib/issue-assignee': assignee,
     '@/lib/agent-tokens': tokens, '@/lib/agent-runners': runners, 'next/server': { NextResponse: Response }, '@/lib/apps/auth-middleware': {},
     // The owners and the Admin may manage agents; the member may not.
@@ -107,12 +107,12 @@ test('seats rule: a workspace rule gives every new project its four seats, with 
     assert.equal(await setup.seatRuleState('w', other), null, 'someone outside the workspace reads nothing');
   });
 
-  await t.test("a project created through the token API, with a person's CLI token or an agent token, gets four seats and seats mode, and no token", async () => {
+  await t.test("a project created through the token API, with a person's CLI token or an agent token, gets five project seats and seats mode, and no token", async () => {
     const byPerson = await viaToken('collab-cli', member, 'Alpha');
     const byAgent = await viaToken('collab-agent', admin, 'Bravo');
     for (const [reply, name] of [[byPerson, 'Alpha'], [byAgent, 'Bravo']]) {
       assert.deepEqual((await seatsOf(reply.id)).map(seat => [seat.role, seat.name, seat.byRunner, seat.ownerId]), [
-        ['developer', `${name} Developer`, true, owner], ['release', `${name} Release`, true, owner],
+        ['developer', `${name} Developer`, true, owner], ['lead', `${name} Lead`, true, owner], ['release', `${name} Release`, true, owner],
         ['reviewer', `${name} Reviewer`, true, owner], ['security', `${name} Security`, true, owner]]);
       assert.equal(await modeOf(reply.id), 'seats');
       assert.equal(reply.agentMode, 'seats');
@@ -122,9 +122,14 @@ test('seats rule: a workspace rule gives every new project its four seats, with 
     assert.deepEqual(await prisma.appToken.findMany({ orderBy: { id: 'asc' } }), tokensBefore);
   });
 
-  await t.test('a project created in the web app gets four seats and seats mode', async () => {
+  await t.test('a new project gets its lead and the planner and counts once', async () => {
+    const before = (await setup.seatRuleState('w', owner)).today;
+    const shared = await seatsOf(null);
+    assert.deepEqual(shared, [{ name: 'Workspace Planner', role: 'planner', byRunner: true, ownerId: owner }]);
     const project = await viaWeb(member, 'Charlie');
-    assert.deepEqual((await seatsOf(project.id)).map(seat => seat.role), ['developer', 'release', 'reviewer', 'security']);
+    assert.deepEqual((await seatsOf(project.id)).map(seat => seat.role), ['developer', 'lead', 'release', 'reviewer', 'security']);
+    assert.deepEqual(await seatsOf(null), shared);
+    assert.equal((await setup.seatRuleState('w', owner)).today, before + 1);
     assert.equal(await modeOf(project.id), 'seats');
     assert.ok(!JSON.stringify(project).includes('collab_at_'));
   });
@@ -132,7 +137,7 @@ test('seats rule: a workspace rule gives every new project its four seats, with 
   await t.test("the runner has the seats' tokens after its next ask", async () => {
     const fetched = await runners.fetchSeats(credential, []);
     assert.deepEqual([...fetched.seats.map(seat => seat.name)].sort(), ['Alpha', 'Bravo', 'Charlie'].flatMap(name =>
-      ['Developer', 'Release', 'Reviewer', 'Security'].map(role => `${name} ${role}`)).sort());
+      ['Developer', 'Lead', 'Release', 'Reviewer', 'Security'].map(role => `${name} ${role}`)).concat('Workspace Planner').sort());
     assert.ok(fetched.seats.every(seat => seat.token.startsWith('collab_at_')));
   });
 
@@ -146,7 +151,7 @@ test('seats rule: a workspace rule gives every new project its four seats, with 
     assert.equal(told.length, 1);
     assert.deepEqual([told[0].userId, told[0].senderId], [owner, admin]);
     assert.match(told[0].content, /Foxtrot/);
-    assert.match(told[0].content, /^created the project Foxtrot \(FOXTROT\), which got no seats: the rule has given 5 new projects their seats today \(UTC\), its limit for a day\. To give it the seats still missing \(developer, reviewer, release, security\), run collab seat setup FOXTROT\.$/);
+    assert.match(told[0].content, /^created the project Foxtrot \(FOXTROT\), which got no seats: the rule has given 5 new projects their seats today \(UTC\), its limit for a day\. To give it the seats still missing \(developer, reviewer, release, security, lead\), run collab seat setup FOXTROT\.$/);
   });
 
   await t.test('switching the rule off and on again does not raise the count', async () => {
@@ -161,7 +166,7 @@ test('seats rule: a workspace rule gives every new project its four seats, with 
     await admit('linux', 'w2', other);
     await setup.setSeatRule({ workspaceId: 'w2', actorId: other, on: true });
     const project = await viaToken('collab-cli', other, 'Hotel', 'w2');
-    assert.deepEqual([(await seatsOf(project.id)).length, await modeOf(project.id)], [4, 'seats']);
+    assert.deepEqual([(await seatsOf(project.id)).length, await modeOf(project.id)], [5, 'seats']);
   });
 
   await t.test('with the runner gone since the rule went on, the project is still created, without seats, and the owner is told why', async () => {
@@ -179,7 +184,7 @@ test('seats rule: a workspace rule gives every new project its four seats, with 
   await t.test('a new UTC day counts from zero again', async () => {
     await prisma.workspace.update({ where: { id: 'w' }, data: { autoSeatsDay: new Date(Date.now() - 86_400_000) } });
     const project = await viaToken('collab-cli', member, 'India');
-    assert.deepEqual([(await seatsOf(project.id)).length, await modeOf(project.id)], [4, 'seats']);
+    assert.deepEqual([(await seatsOf(project.id)).length, await modeOf(project.id)], [5, 'seats']);
     assert.equal((await setup.seatRuleState('w', owner)).today, 1);
   });
 
@@ -205,11 +210,21 @@ test('seats rule: a workspace rule gives every new project its four seats, with 
     assert.equal(latest.length, 2, 'the owner is told about each');
     // Lima got nothing: the owner is told so, with the cause and what to do about the name before the setup can work.
     assert.match(latest[0].content, /^created the project Lima \(LIMA\), which got no seats: Lima Developer is already a developer seat; retire it/);
-    assert.match(latest[0].content, /or add its developer seat under another name\. Then, to give it the seats still missing \(developer, reviewer, release, security\), run collab seat setup LIMA\.$/);
+    assert.match(latest[0].content, /or add its developer seat under another name\. Then, to give it the seats still missing \(developer, reviewer, release, security, lead\), run collab seat setup LIMA\.$/);
     // Mike kept the two seats made before the failure: the owner is told which, and that setup makes only the rest.
     assert.doesNotMatch(latest[1].content, /got no seats/);
     assert.match(latest[1].content, /^created the project Mike \(MIKE\), which got only its developer and reviewer seats and stays in handoffs: Mike Release is already a release seat; retire it/);
-    assert.match(latest[1].content, /or add its release seat under another name\. Then, to give it the seats still missing \(release, security\), run collab seat setup MIKE\.$/);
+    assert.match(latest[1].content, /or add its release seat under another name\. Then, to give it the seats still missing \(release, security, lead\), run collab seat setup MIKE\.$/);
+  });
+
+  await t.test("the owner's message names only seats that are really missing", async () => {
+    const offline = await prisma.project.findFirstOrThrow({ where: { name: 'Offline' } });
+    await seats.createSeat({ workspaceId: 'w', actorId: owner, projectId: offline.id, role: 'reviewer', ownerId: owner, name: 'Oscar Reviewer', expiresInDays: 30 });
+    const project = await viaToken('collab-cli', member, 'Oscar');
+    assert.deepEqual((await seatsOf(project.id)).map(seat => seat.role), ['developer']);
+    const notice = (await notices()).find(row => row.userId === owner && row.content.includes('Oscar (OSCAR)'));
+    assert.match(notice.content, /got only its developer seat .*still missing \(reviewer, release, security, lead\)/);
+    assert.doesNotMatch(notice.content, /planner/i);
   });
 
   await t.test('with the rule switched off new projects get no seats, and the seats already made stay', async () => {
