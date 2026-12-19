@@ -319,12 +319,14 @@ export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported
       AND (r."ownerId" = s."ownerId" OR r.kind = 'company') AND r."removedAt" IS NULL
     LEFT JOIN "AgentSeatRoom" f ON f."seatId" = s.id AND f."runnerId" = r.id
     CROSS JOIN LATERAL (
-      SELECT count(*)::int AS tokens, (count(*) FILTER (WHERE a."tokenExpiresAt" > ${now} AND NOT EXISTS (
+      SELECT count(*)::int AS tokens, (count(*) FILTER (WHERE a."tokenExpiresAt" > ${now} AND EXISTS (
+        SELECT 1 FROM "WorkspaceMember" m WHERE m."workspaceId" = a."workspaceId" AND m."userId" = a."userId" AND m.status
+      ) AND NOT EXISTS (
         SELECT 1 FROM "AppToken" n WHERE r."trialSeatId" IS NULL
           AND n."runnerId" = a."runnerId" AND n."userId" = a."userId" AND n."workspaceId" = a."workspaceId"
           AND n."createdAt" > a."createdAt" AND n."createdAt" >= a."tokenExpiresAt"
       )))::int AS usable
-      FROM "AppToken" a WHERE a."userId" = s."userId" AND a."runnerId" = r.id AND NOT a."isRevoked"
+      FROM "AppToken" a WHERE a."userId" = s."userId" AND a."workspaceId" = s."workspaceId" AND a."runnerId" = r.id AND NOT a."isRevoked"
     ) t
     WHERE s.id = ANY(${seatIds}) AND s."byRunner" AND s."retiredAt" IS NULL AND s."ownerId" IS NOT NULL
       AND (r.kind = 'person' OR t.tokens > 0)
@@ -409,16 +411,14 @@ export async function roomLosses(tx: Prisma.TransactionClient, checks: LossCheck
       FROM (VALUES ${Prisma.join(cutoffs)}) cutoff(id, since, waiting, observed)
       JOIN "AgentSeat" s ON s.id = cutoff.id
       JOIN "AppToken" t ON t."userId" = s."userId" AND t."workspaceId" = s."workspaceId"
-      -- A confirmed connection can end before its issuer clock. Bound only that interval at its own revocation.
-      CROSS JOIN LATERAL (SELECT LEAST(t."createdAt", t."revokedAt") AS began) start_time
       JOIN "AgentRunner" r ON r.id = t."runnerId" AND r."workspaceId" = s."workspaceId"
         AND (r.kind = 'company' OR r."ownerId" = s."ownerId")
         AND (r."trialSeatId" IS NULL OR (r."trialUsedAt" IS NULL AND r."trialSeatId" = s.id AND NOT ${retired}))
+      ${history}
       LEFT JOIN "AgentSeatRoom" f ON f."seatId" = s.id AND f."runnerId" = r.id
       WHERE t."tokenExpiresAt" IS NOT NULL AND (NOT t."isRevoked" OR t."revokedAt" IS NOT NULL)
         AND began <= ${now} AND LEAST(t."revokedAt", t."tokenExpiresAt") >= began
         AND (cutoff.since IS NULL OR LEAST(t."revokedAt", t."tokenExpiresAt") >= LEAST(cutoff.since, GREATEST(r."lastSeenAt", r."updatedAt", f.at)))
-        AND ${history}
     ), connections AS (
       SELECT "seatId", id, "createdAt", at, state, "statusAt", room, "roomAt", "lastSeenAt", waiting, since FROM periods
       WHERE (since IS NULL OR at >= since) AND (coverage @> tsrange(LEAST(contact, "createdAt"), "createdAt", '[]')
