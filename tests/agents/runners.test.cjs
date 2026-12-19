@@ -1580,6 +1580,27 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     } finally { await active(true); }
   });
 
+  await t.test('expiry during cleanup survives a clock correction before delivery retries', async t => {
+    const { box, have, held, runnerId, deadline, renew } = await ordinaryRenewal(t, 'company');
+    const pending = await renew();
+    let lost = false, snapshot = false;
+    const client = prisma.$extends({ query: { async $queryRaw({ args, query }) {
+      const rows = await query(args);
+      if (lost) snapshot = args.sql.includes('SELECT id FROM "AgentSeat" WHERE id = ANY');
+      return rows;
+    } } });
+    const timed = loadRunners(class extends Date { constructor(value = snapshot ? deadline : deadline - 1) { super(value); } }, tokens, client);
+    const result = await afterRead(client, '$transaction', async () => {
+      if (lost || !await prisma.agentSeatRoom.count({ where: { runnerId, seatId: ada.id } })) return;
+      lost = true;
+      await prisma.appToken.update({ where: { id: pending.tokenId }, data: { isRevoked: true, revokedAt: new Date(deadline - 1) } });
+    }, () => timed.fetchSeats(box.credential, have, { state: 'working', rooms: [{ seat: ada.id, room: 80, program: 'test' }] }));
+    assert.ok(lost && !snapshot);
+    const row = result.seats.find(s => s.id === ada.id);
+    assert.deepEqual([row.tokenId, row.problem], [null, 'handoff_unavailable']);
+    assert.equal((await prisma.appToken.findUniqueOrThrow({ where: { id: held.tokenId } })).isRevoked, false);
+  });
+
   await t.test('held expiry during batch confirmation', async t => {
     const { box, held, deadline, renew } = await ordinaryRenewal(t, 'company');
     const pending = await renew();

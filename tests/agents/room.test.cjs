@@ -324,6 +324,25 @@ test('room: a runner reports room for its seats, and a read gives a number, no r
     assert.deepEqual(await seats.noRoomDue(prisma, lone), new Date(since.getTime() + seats.NO_ROOM_MOVE_MS));
   });
 
+  await t.test('a paused account cannot outrank an active peer with a stale zero or a cached figure', async () => {
+    const where = { userId: lone.userId, workspaceId: 'w' };
+    for (const room of [0, 80]) {
+      await report(personal, room);
+      if (room) await runners.renewRunnerTokens({ workspaceId: 'w', actorId: owner, runnerId: laptop.id });
+      else await prisma.agentSeat.update({ where: { id: lone.id }, data: { roomAt: new Date(Date.now() - 16 * MINUTE) } });
+      await prisma.workspaceMember.updateMany({ where, data: { status: false } });
+      try {
+        const paused = { ...await listed(), isDefault: true };
+        const peer = { openRuns: paused.openRuns, isDefault: false, room: { kind: 'room', room: 60 } };
+        assert.equal(seats.byRoom([paused, peer])[0], peer);
+        assert.equal(paused.room.kind, 'no_room');
+        const rows = await seats.runnerRooms(prisma, [lone.id], new Date());
+        if (room) assert.equal(seats.seatRoom({ byRunner: true }, rows.get(lone.id)).room, room);
+        assert.equal((await row(lone.id)).room, room);
+      } finally { await prisma.workspaceMember.updateMany({ where, data: { status: true } }); }
+    }
+  });
+
   await t.test("room per runner: renewing the only owner's tokens preserves room and movement deadlines", async () => {
     const renew = () => runners.renewRunnerTokens({ workspaceId: 'w', actorId: owner, runnerId: laptop.id });
     await report(personal, 45);

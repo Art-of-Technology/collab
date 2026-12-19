@@ -4,7 +4,7 @@ import { prisma } from '@/lib/prisma';
 import { HandoffError } from '@/lib/agent-handoffs';
 import { createAgentToken } from '@/lib/agent-tokens';
 import * as capacity from '@/lib/agent-seats';
-import { bestRoom, contributes, IDLE_MS, type LossChecks, markNoRoom, roomLosses, runnerRoom, runnerRooms, saysNoRoom } from '@/lib/agent-seats';
+import { bestRoom, connectionStart, contributes, unconfirmedToken, IDLE_MS, type LossChecks, markNoRoom, roomLosses, runnerRoom, runnerRooms, saysNoRoom } from '@/lib/agent-seats';
 import { accessOnPeople, getWorkspaceAuthority, may } from '@/lib/workspace-authority';
 
 export { HandoffError };
@@ -138,7 +138,7 @@ async function lockSeats(tx: Prisma.TransactionClient, ids: string[], previous?:
       SELECT s.id, s."userId", s."ownerId", s."projectId", s.role, s."customRoleId", s.room, s."roomAt", s."roomProgram",
       s."byRunner" AND s."retiredAt" IS NULL AND s."ownerId" IS NOT NULL AND EXISTS (
         SELECT 1 FROM "AppToken" t WHERE t."runnerId" = ${previous.runnerId}
-          AND t."userId" = s."userId" AND t."workspaceId" = s."workspaceId" AND ${currentSeatToken}
+          AND t."userId" = s."userId" AND t."workspaceId" = s."workspaceId" AND ${currentSeatToken()}
           AND LEAST(t."revokedAt", t."tokenExpiresAt") BETWEEN ${previous.seen} AND
             ${previous.seen}::timestamp + ${IDLE_MS} * interval '1 millisecond'
       ) AND NOT EXISTS (
@@ -150,12 +150,7 @@ async function lockSeats(tx: Prisma.TransactionClient, ids: string[], previous?:
   return rows.filter(row => row.disconnected);
 }
 
-const unconfirmedToken = (id: Prisma.Sql) => Prisma.sql`EXISTS (
-  SELECT 1 FROM "AppAuditLog" a WHERE a."workspaceId" = t."workspaceId" AND a.action = 'agent_token.created'
-    AND a.details->>'tokenId' = ${id} AND (a.details ? 'pending' OR a.details->>'withdrawn' = 'true')
-)`;
-
-const currentSeatToken = Prisma.sql`NOT ${unconfirmedToken(Prisma.sql`t.id`)} AND NOT EXISTS (
+const currentSeatToken = () => Prisma.sql`NOT ${unconfirmedToken(Prisma.sql`t.id`)} AND NOT EXISTS (
   SELECT 1 FROM "AppAuditLog" e WHERE e."workspaceId" = s."workspaceId" AND e.action = 'agent_seat.retired'
     AND e.details->>'seatId' = s.id AND ((e.details->'revokedTokens') ? t.id OR NOT EXISTS (
       SELECT 1 FROM "AppAuditLog" c JOIN "AppAuditLog" a ON a."workspaceId" = c."workspaceId"
@@ -175,20 +170,7 @@ const activeAccount = Prisma.sql`EXISTS (
   SELECT 1 FROM "WorkspaceMember" m WHERE m."workspaceId" = t."workspaceId" AND m."userId" = t."userId" AND m.status
 )`;
 
-const connectionStart = (token: Prisma.Sql) => Prisma.sql`JOIN LATERAL (
-  SELECT LEAST(${token}."createdAt", ${token}."revokedAt", MAX(LEAST(b."revokedAt", b."tokenExpiresAt"))) AS began
-  FROM "AppToken" b JOIN "AppAuditLog" a ON a."workspaceId" = b."workspaceId" AND a.action = 'agent_token.created'
-    AND a.details->>'tokenId' = ${token}.id AND a.details->'renewal'->>'tokenId' = b.id
-  JOIN "AgentRunner" linked ON linked.id = b."runnerId" AND linked."workspaceId" = b."workspaceId"
-  WHERE b."runnerId" = ${token}."runnerId" AND b."userId" = ${token}."userId" AND b."workspaceId" = ${token}."workspaceId"
-    AND LEAST(b."revokedAt", b."tokenExpiresAt") < ${token}."createdAt"
-    AND (linked."trialSeatId" IS NOT NULL OR a.details->'renewal'->>'reported' = 'true')
-    AND ((b."isRevoked" AND b."revokedAt" < b."tokenExpiresAt")
-      OR (linked."trialSeatId" IS NULL AND a.details->'renewal'->>'held' = 'true'))
-    AND NOT ${unconfirmedToken(Prisma.sql`b.id`)}
-) start_time`;
-
-const historicalToken = (now: Date) => Prisma.sql`${connectionStart(Prisma.sql`t`)} ON ${currentSeatToken}
+const historicalToken = (now: Date) => Prisma.sql`${connectionStart(Prisma.sql`t`)} ON ${currentSeatToken()}
   AND (r."trialSeatId" IS NOT NULL OR t."tokenExpiresAt" <= ${now} OR NOT ${replacedAtExpiry})`;
 
 type Peer = { id: string; updatedAt: Date; roomAt: Date | null };
@@ -238,7 +220,7 @@ async function pendingLosses(tx: Prisma.TransactionClient, workspaceId: string, 
       JOIN "AppToken" t ON t."runnerId" = a.details->>'runnerId' AND t."userId" = s."userId" AND t."workspaceId" = s."workspaceId"
       WHERE s.id = ANY(${ids}) AND s."workspaceId" = ${workspaceId} AND t."runnerId" <> ${runnerId}
         AND t."tokenExpiresAt" IS NOT NULL AND LEAST(t."revokedAt", t."tokenExpiresAt") <= ${at}
-        AND ${currentSeatToken} GROUP BY a.id, s.id
+        AND ${currentSeatToken()} GROUP BY a.id, s.id
     )
     SELECT l.*, CASE WHEN moment <= ${at} AND EXISTS (
       SELECT 1 FROM "AppToken" t ${historicalToken(at)}
@@ -256,7 +238,7 @@ async function pendingLosses(tx: Prisma.TransactionClient, workspaceId: string, 
 
 async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string, seats: RoomSeat[],
   at: Date, before: Awaited<ReturnType<typeof runnerRooms>> | undefined,
-  event: { runnerId: string; allowed: Set<string>; observe: () => Date; report: () => Promise<Set<string>> } | { runnerId: string; history: Awaited<ReturnType<typeof roomHistory>>; changes?: RoomChanges }) {
+  event: { runnerId: string; allowed: Set<string>; observe: () => Date; report: () => Promise<Set<string>> } | { runnerId: string; history: Awaited<ReturnType<typeof roomHistory>>; changes?: RoomChanges; observe: () => Date }) {
   const reporting = 'report' in event;
   if (!before || !seats.length) {
     if (reporting) await event.report();
@@ -328,7 +310,7 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string, se
     const previous = known && known.saysNoRoom ? known : snapshot.previous;
     transitions.push({ ...snapshot, previous, current, connected, next, lostCapacity });
   }
-  const finalAt = reporting ? event.observe() : new Date();
+  const finalAt = event.observe();
   const intervening = await roomLosses(tx, interveningChecks, finalAt, historicalToken(finalAt), retiredTrial());
   const spells = [];
   for (const { seat, prior, previous, latest, current, connected, next, lostCapacity, concurrentPause, pending, coveredAt } of transitions) {
@@ -398,7 +380,7 @@ async function matchingSeats(db: DB, workspaceId: string, selected: SeatIdentity
 
 /** Capture the spell before removal or revocation. A paused runner can have no
  * cached figure even while the seat has an open spell. */
-async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: string, runnerId: string, selected?: SeatIdentity[], prior?: Set<string>, handoff?: string | null) {
+async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: string, runnerId: string, selected?: SeatIdentity[], prior?: Set<string>, handoff?: string | null, observe = () => new Date()) {
   const linked = selected ? [] : await tx.$queryRaw<(SeatIdentity & { company: boolean; retired: string[] })[]>`
     SELECT s.id, s."userId", s."ownerId", s."projectId", s.role, s."customRoleId", r.kind = 'company' AS company,
       ARRAY(SELECT e.id FROM "AppAuditLog" e WHERE e."workspaceId" = s."workspaceId"
@@ -412,7 +394,7 @@ async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: s
         OR EXISTS (
           SELECT 1 FROM "AppToken" t
           WHERE t."runnerId" = r.id AND t."workspaceId" = s."workspaceId" AND t."userId" = s."userId"
-            AND (NOT t."isRevoked" OR ((s.room IS NULL OR f.room > 0 OR r.state = 'working') AND t."revokedAt" < t."tokenExpiresAt" AND ${currentSeatToken}
+            AND (NOT t."isRevoked" OR ((s.room IS NULL OR f.room > 0 OR r.state = 'working') AND t."revokedAt" < t."tokenExpiresAt" AND ${currentSeatToken()}
               AND NOT EXISTS (SELECT 1 FROM "AgentSeatRoom" x WHERE x."seatId" = s.id AND x.at > t."revokedAt")
               AND (EXISTS (SELECT 1 FROM "AppToken" p ${connectionStart(Prisma.sql`p`)} ON TRUE
                 WHERE p."workspaceId" = s."workspaceId" AND p."userId" = s."userId" AND p."runnerId" <> r.id
@@ -426,7 +408,7 @@ async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: s
   if (!ids.length) return;
   if (selected) await lockSeats(tx, ids);
   if (!prior && (await retiredTrials(tx, [runnerId])).size) return;
-  const observedAt = new Date();
+  const observedAt = observe();
   const sources = await runnerRooms(tx, ids, observedAt);
   const shared = selected ? ids : linked.filter(({ id, company }) => {
     const rows = sources.get(id)!;
@@ -439,7 +421,7 @@ async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: s
   if (!seats.length) return;
   const history = await roomHistory(tx, workspaceId, seats, observedAt, runnerId, handoff);
   return (at: Date, changes?: RoomChanges) =>
-    refreshRoom(tx, workspaceId, seats, at, sources, { runnerId, history, changes });
+    refreshRoom(tx, workspaceId, seats, at, sources, { runnerId, history, changes, observe });
 }
 
 /** End a runner inside a transaction: its credential is refused from now on and the tokens it fetched are revoked. */
@@ -819,7 +801,7 @@ export async function fetchSeats(credential: string, have: string[],
         reportTransaction = undefined;
       }
       const audits = ids.filter(id => !contributions.has(id)).map(id => issued.get(id)!.auditId);
-      const refresh = await prepareSharedRefresh(tx, workspaceId, runner.id, seats.filter(seat => seatIds.has(seat.id)), priorRetirements, handoff);
+      const refresh = await prepareSharedRefresh(tx, workspaceId, runner.id, seats.filter(seat => seatIds.has(seat.id)), priorRetirements, handoff, observe);
       if (confirmation && await confirmation(tx)) return true;
       const now = observe();
       const deliveries = audits.length ? await tx.$queryRaw<{ id: string }[]>`

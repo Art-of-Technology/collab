@@ -302,13 +302,13 @@ export const saysNoRoom = (seat: { room: number | null; roomAt: Date | null }, s
   (!!state && state !== 'working') || (seat.room !== null && seat.room <= 0 && !!seat.roomAt && seat.roomAt.getTime() > now.getTime() - ROOM_FRESH_MS);
 
 type RoomSource = RunnerIdentity & RunnerStatus & Figure & {
-  seatId: string; admittedAt: Date; tokens: number; unexpired: number; usable: number; legacy: boolean;
+  seatId: string; admittedAt: Date; active: boolean; tokens: number; unexpired: number; usable: number; legacy: boolean;
 };
 
 /** Read all candidates together. Renewals count once, and a revoked token cannot bring back a cached winner.
  * Before a seat's first per-runner report its old figure belongs to the personal runner alone. */
 export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported?: Set<string>) {
-  type SourceRow = Omit<RoomSource, 'usable'> & { active: boolean; shared: boolean; cached: number | null; cachedProgram: string | null; cachedAt: Date | null };
+  type SourceRow = Omit<RoomSource, 'usable'> & { shared: boolean; cached: number | null; cachedProgram: string | null; cachedAt: Date | null };
   const sources = seatIds.length ? await db.$queryRaw<SourceRow[]>`
     SELECT s.id AS "seatId", r.id, r.name, r.kind, r.state, r."lastSeenAt", r."admittedAt",
       s.room AS cached, s."roomProgram" AS "cachedProgram", s."roomAt" AS "cachedAt",
@@ -331,7 +331,7 @@ export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported
       AND (r.kind = 'person' OR t.tokens > 0)
     ORDER BY f.at DESC NULLS LAST, r."admittedAt" DESC, r.id` : [];
   const rows = new Map(seatIds.map(id => [id, [] as RoomSource[]]));
-  for (const { active, shared, cached, cachedAt, cachedProgram, ...row } of sources) {
+  for (const { shared, cached, cachedAt, cachedProgram, ...row } of sources) {
     if (row.kind === 'person' && row.legacy) {
       row.room = cached;
       row.roomAt = cachedAt;
@@ -343,7 +343,7 @@ export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported
       row.roomAt = cachedAt;
     }
     // An inactive account keeps its holder status but cannot supply capacity.
-    rows.get(row.seatId)!.push({ ...row, usable: active ? row.unexpired : 0 });
+    rows.get(row.seatId)!.push({ ...row, usable: row.active ? row.unexpired : 0 });
   }
   return rows;
 }
@@ -384,6 +384,24 @@ export function bestRoom(sources: RoomSource[], now: Date) {
 
 export const contributes = (room: ReturnType<typeof seatRoom>, roomAt?: Date | null) =>
   room.kind === 'room' || (room.kind === 'unknown' && !!(room.live || roomAt));
+
+export const unconfirmedToken = (id: Prisma.Sql) => Prisma.sql`EXISTS (
+  SELECT 1 FROM "AppAuditLog" a WHERE a."workspaceId" = t."workspaceId" AND a.action = 'agent_token.created'
+    AND a.details->>'tokenId' = ${id} AND (a.details ? 'pending' OR a.details->>'withdrawn' = 'true')
+)`;
+
+export const connectionStart = (token: Prisma.Sql) => Prisma.sql`JOIN LATERAL (
+  SELECT LEAST(${token}."createdAt", ${token}."revokedAt", MAX(LEAST(b."revokedAt", b."tokenExpiresAt"))) AS began
+  FROM "AppToken" b JOIN "AppAuditLog" a ON a."workspaceId" = b."workspaceId" AND a.action = 'agent_token.created'
+    AND a.details->>'tokenId' = ${token}.id AND a.details->'renewal'->>'tokenId' = b.id
+  JOIN "AgentRunner" linked ON linked.id = b."runnerId" AND linked."workspaceId" = b."workspaceId"
+  WHERE b."runnerId" = ${token}."runnerId" AND b."userId" = ${token}."userId" AND b."workspaceId" = ${token}."workspaceId"
+    AND LEAST(b."revokedAt", b."tokenExpiresAt") < ${token}."createdAt"
+    AND (linked."trialSeatId" IS NOT NULL OR a.details->'renewal'->>'reported' = 'true')
+    AND ((b."isRevoked" AND b."revokedAt" < b."tokenExpiresAt")
+      OR (linked."trialSeatId" IS NULL AND a.details->'renewal'->>'held' = 'true'))
+    AND NOT ${unconfirmedToken(Prisma.sql`b.id`)}
+) start_time`;
 
 export type LossChecks = Map<string, { latest?: { action: string; createdAt: Date }; observed?: Parameters<typeof bestRoom>[0] }>;
 
@@ -538,7 +556,11 @@ async function seatsIn(db: DB, scope: Prisma.AgentSeatWhereInput, role?: string,
   const open = await db.agentRun.findMany({ where: { workspaceId, endedAt: null, seat: { OR: [{ ownerId: { in: owners } }, { id: { in: seats.map(seat => seat.id) } }] } },
     select: { seatId: true, seat: { select: { ownerId: true } } } });
   return seats.map(({ room, roomProgram, roomAt, ...seat }) => {
-    const reading = seatRoom({ byRunner: seat.byRunner, room, roomProgram, roomAt }, sources.get(seat.id)!, now);
+    const runners = sources.get(seat.id)!;
+    // An inactive account can still display its last reading but cannot take work.
+    const reading: SeatRoom = seat.byRunner && runners[0]?.active === false
+      ? { kind: 'no_room', reason: 'the seat account is paused' }
+      : seatRoom({ byRunner: seat.byRunner, room, roomProgram, roomAt }, runners, now);
     return { ...seat, room: reading,
       openRuns: open.filter(run => seat.ownerId ? run.seat?.ownerId === seat.ownerId : run.seatId === seat.id).length };
   });
