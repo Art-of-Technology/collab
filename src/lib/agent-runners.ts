@@ -1156,7 +1156,7 @@ export async function fetchSeats(credential: string, have: string[],
           && !token.unavailable && token.createdAt > contact && !token.covered);
         const seen = reconnected && !trialSeatId && (!last || at > last) ? at : touch ? now : undefined;
         const version = trialSeatId && held.trialUsedAt && requested ? new Date(Math.max(+at, +held.updatedAt + 1)) : undefined;
-        // A lease extension may still be committing. Decide after releasing the report locks.
+        // Even a repeat must supersede older changes before we release the locks to await lease renewal.
         if (requested && trialSeatId && version && (!state || !connected.size)) {
           await tx.agentRunner.update({ where: { id: runner.id }, data: { updatedAt: version } });
           if (requested === held.state) return measured;
