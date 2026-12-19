@@ -52,7 +52,7 @@ test('a member types the code their runner shows and connects it for themselves;
     assert.equal(button('Connect').disabled, true, 'no code yet');
     await type(document.querySelector('#runner-code'), 'k7qf-m2xd');
     assert.equal(button('Connect').disabled, false);
-    answers = [[201, { runner: { id: 'r1', name: 'mac', ownerId: 'me' }, replaced: ['old-mac'] }], [200, { owner: false, runners: [mac] }]];
+    answers = [[201, { runner: { id: 'r1', name: 'mac', kind: 'person', ownerId: 'me' }, replaced: ['old-mac'] }], [200, { owner: false, runners: [mac] }]];
     await click(button('Connect'));
     assert.deepEqual(calls.slice(1), [['/api/workspaces/w/agent-runners', 'POST', { code: 'k7qf-m2xd' }], ['/api/workspaces/w/agent-runners', 'GET', undefined]]);
     assert.deepEqual([notices.at(-1).title, notices.at(-1).description], ['mac is connected', 'It replaces old-mac, whose tokens were revoked.']);
@@ -91,7 +91,20 @@ const manage = { runners: [], company: [], mayManageCompany: true, trialSeats: [
 const limited = { ...pool, seats: 1, trial: { seatId: chosen.id, usedAt: null } };
 const spent = { ...limited, seats: 0, trial: { seatId: chosen.id, usedAt: '2026-12-12T12:05:00Z' } };
 
-for (const [scope, problem, reply] of [
+const admitted = { id: pool.id, name: pool.name, kind: 'company', ownerId: null };
+const personalAdmission = { id: mac.id, name: mac.name, kind: 'person', ownerId: 'me' };
+const trialAdmission = { ...admitted, trial: limited.trial };
+for (const [scope, problem, reply, refreshed = manage] of [
+  ['personal', 'an owner mismatch', { runner: { ...personalAdmission, ownerId: 'other' }, replaced: [] }, { ...manage, runners: [mac] }],
+  ['personal', 'a removed runner', { runner: personalAdmission, replaced: [] }],
+  ['personal', 'a reassigned runner', { runner: personalAdmission, replaced: [] }, { ...manage, runners: [{ ...mac, ownerId: 'other' }] }],
+  ['all', 'a removed pool', { runner: admitted, replaced: [] }],
+  ['all', 'a trial admission', { runner: trialAdmission, replaced: [] }, { ...manage, company: [pool] }],
+  ['all', 'a refreshed trial', { runner: admitted, replaced: [] }, { ...manage, company: [limited] }],
+  ['all', 'a replaced runner', { runner: admitted, replaced: ['old'] }, { ...manage, company: [pool] }],
+  ['trial', 'a personal admission', { runner: { ...trialAdmission, kind: 'person' }, replaced: [] }, { ...manage, company: [limited] }],
+  ['trial', 'a missing owner field', { runner: { ...trialAdmission, ownerId: undefined }, replaced: [] }, { ...manage, company: [limited] }],
+  ['trial', 'missing admission usage', { runner: { ...admitted, trial: { seatId: chosen.id } }, replaced: [] }, { ...manage, company: [limited] }],
   ['personal', 'an unreadable reply', undefined],
   ['personal', 'a null reply', null],
   ['personal', 'a blank runner ID', { runner: { ...mac, id: '  ' }, replaced: [] }],
@@ -111,7 +124,7 @@ for (const [scope, problem, reply] of [
       if (scope === 'trial') await choose(section.querySelector('#company-trial-seat'), chosen.id);
       const input = section.querySelector(personal ? '#runner-code' : '#company-runner-code');
       await type(input, 'AAAA-BBBB');
-      answers = [[201, reply], [200, manage]];
+      answers = [[201, reply], [200, refreshed]];
       await click(action(section, 'Connect'));
       assert.deepEqual(calls.map(call => call[1]), ['GET', 'POST', 'GET']);
       assert.equal(input.value, 'AAAA-BBBB');
@@ -147,7 +160,7 @@ test('a trial needs one eligible seat before Connect and an invalid code preserv
     assert.equal(select.value, chosen.id);
     assert.equal(input.value, 'AAAA-BBBB');
     assert.equal(notices.at(-1).description, 'Check your code.');
-    answers = [[201, { runner: limited, replaced: [] }], [200, { ...manage, company: [limited] }]];
+    answers = [[201, { runner: trialAdmission, replaced: [] }], [200, { ...manage, company: [limited] }]];
     await click(connect);
     assert.deepEqual(calls.at(-2)[2], sent);
     assert.equal(input.value, '');
@@ -184,7 +197,7 @@ test('trial choices, preview and confirmation use the Seats role name and a rena
     assert.equal(select.value, '');
     assert.equal(connect.disabled, true);
     await choose(select, qa.id);
-    answers = [[201, { runner: limited, replaced: [] }], [200, { ...renamed, company: [limited] }]];
+    answers = [[201, { runner: trialAdmission, replaced: [] }], [200, { ...renamed, company: [limited] }]];
     await click(connect);
     assert.deepEqual(calls.at(-2)[2], { code: 'AAAA-BBBB', kind: 'company', trial: { seatId: qa.id } });
     assert.match(notices.at(-1).description, /QA-1 · QA Lead/);
@@ -202,7 +215,7 @@ test('a renamed seat in the first successful response needs verification using t
     await choose(section.querySelector('#company-trial-seat'), qa.id);
     const input = section.querySelector('#company-runner-code');
     await type(input, 'AAAA-BBBB');
-    answers = [[201, { runner: limited, replaced: [] }],
+    answers = [[201, { runner: trialAdmission, replaced: [] }],
       [200, { ...manage, company: [limited], trialSeats: [{ ...qa, customRole: 'QA Lead' }] }]];
     await click(action(section, 'Connect'));
     assert.deepEqual(calls.map(call => call[1]), ['GET', 'POST', 'GET']);
@@ -217,18 +230,22 @@ test('a renamed seat in the first successful response needs verification using t
 
 test('a successful response without a matching current runner and seat never confirms stale trial details', async () => {
   for (const reply of [[0], [200, manage], [200, { ...manage, company: [limited], trialSeats: [] }],
-    [200, { ...manage, company: [pool] }], [200, { ...manage, company: [limited], mayManageCompany: false }]]) {
+    [200, { ...manage, company: [pool] }], [200, { ...manage, company: [limited], mayManageCompany: false }],
+    ...[{ ...limited, name: 'other' }, { ...limited, seats: 0 }, { ...limited, trial: { seatId: chosen.id } },
+      { ...spent, seats: 1 }, { ...spent, trial: { seatId: chosen.id, usedAt: 'unknown' } },
+    ].map(row => [200, { ...manage, company: [row] }])]) {
     const root = await render([], [200, manage]);
     try {
       const section = companySection();
       await click(section.querySelector('#company-trial'));
       await choose(section.querySelector('#company-trial-seat'), chosen.id);
       await type(section.querySelector('#company-runner-code'), 'AAAA-BBBB');
-      answers = [[201, { runner: limited, replaced: [] }], reply];
+      answers = [[201, { runner: trialAdmission, replaced: [] }], reply];
       await click(action(section, 'Connect'));
       assert.deepEqual(calls.map(call => call[1]), ['GET', 'POST', 'GET']);
       assert.match(notices.at(-1).description, /verify|unconfirmed/i);
       assert.doesNotMatch(JSON.stringify(notices), /One run|is connected|MCN Planner/);
+      assert.doesNotMatch(document.body.textContent, /Invalid Date/);
     } finally { await React.act(async () => root.unmount()); }
   }
 });
@@ -240,7 +257,7 @@ test('checkout during the connection confirms the used trial without offering an
     await click(section.querySelector('#company-trial'));
     await choose(section.querySelector('#company-trial-seat'), chosen.id);
     await type(section.querySelector('#company-runner-code'), 'AAAA-BBBB');
-    answers = [[201, { runner: limited, replaced: [] }], [200, { ...manage, company: [spent] }]];
+    answers = [[201, { runner: trialAdmission, replaced: [] }], [200, { ...manage, company: [spent] }]];
     await click(action(section, 'Connect'));
     assert.match(section.textContent, /Trial used/);
     assert.match(notices.at(-1).description, /already used/);
@@ -285,7 +302,7 @@ test('a personal connection succeeds independently of an unfinished company tria
     await choose(select, chosen.id);
     await type(section.querySelector('#company-runner-code'), 'AAAA-BBBB');
     await type(input, 'k7qf-m2xd');
-    answers = [[201, { runner: mac, replaced: [] }], [200, { ...manage, runners: [mac] }]];
+    answers = [[201, { runner: personalAdmission, replaced: [] }], [200, { ...manage, runners: [mac] }]];
     await click(button('Connect'));
     assert.deepEqual(calls[1][2], { code: 'k7qf-m2xd' });
     assert.equal(input.value, '');
@@ -355,7 +372,7 @@ test('a late initial list cannot reopen company Connect after admission and reco
   const root = await render([], [200, initial.promise]);
   try {
     await type(document.querySelector('#runner-code'), 'k7qf-m2xd');
-    answers = [[201, { runner: mac, replaced: [] }], [200, { ...manage, runners: [mac] }]];
+    answers = [[201, { runner: personalAdmission, replaced: [] }], [200, { ...manage, runners: [mac] }]];
     await click(button('Connect'));
     const section = companySection(), connect = action(section, 'Connect');
     await click(section.querySelector('#company-all'));
@@ -378,7 +395,7 @@ test('a superseded list failure cannot clear a newer trial choice or show a load
   const root = await render([], [200, initial.promise]);
   try {
     await type(document.querySelector('#runner-code'), 'k7qf-m2xd');
-    answers = [[201, { runner: mac, replaced: [] }], [200, { ...manage, runners: [mac] }]];
+    answers = [[201, { runner: personalAdmission, replaced: [] }], [200, { ...manage, runners: [mac] }]];
     await click(button('Connect'));
     const section = companySection();
     await click(section.querySelector('#company-trial'));
@@ -432,7 +449,7 @@ test('Company runners: everyone who opens the tab sees the section; an Admin con
     answers = [[404, { error: 'No runner is waiting with this code.' }]];
     await click(action(section, 'Connect'));
     assert.equal(notices.at(-1).description, 'No runner is waiting with this code.');
-    answers = [[201, { runner: pool, replaced: [] }], [200, connected]];
+    answers = [[201, { runner: admitted, replaced: [] }], [200, connected]];
     await click(action(section, 'Connect'));
     assert.deepEqual(calls.slice(-2), [[url, 'POST', { code: 'AAAA-BBBB', kind: 'company' }], [url, 'GET', undefined]]);
     assert.equal(input.value, '');

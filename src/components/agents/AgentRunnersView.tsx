@@ -21,6 +21,13 @@ const seatLabel = (seat: TrialSeat) => [seat.project?.name ?? 'Whole workspace',
 const sameSeat = (a: TrialSeat, b: TrialSeat) => a.id === b.id && a.name === b.name && a.role === b.role &&
   a.customRole === b.customRole && a.project?.id === b.project?.id && a.project?.name === b.project?.name;
 const hasText = (value: unknown) => typeof value === 'string' && value.trim().length > 0;
+const hasUsageTime = (used: unknown): used is string => typeof used === 'string' && Number.isFinite(Date.parse(used));
+// The runner may use its one start between admission and the first refresh.
+function confirmedUsage(runner: Runner) {
+  const used = runner.trial?.usedAt;
+  return used === null ? runner.seats === 1
+    : hasUsageTime(used) && runner.seats === 0;
+}
 interface RunnerList {
   runners: (Runner & { ownerId: string; ownerName: string | null })[];
   company: (Runner & { state: string | null })[] | null;
@@ -118,8 +125,19 @@ function Runners({ workspaceId, me, people }: Props) {
       body: JSON.stringify(request) }), unconfirmed, company ? 'company' : 'personal');
     if (!result) return;
     const { body, refreshed } = result;
-    if (trial && body.runner.trial?.seatId !== trial.id) {
-      failed('The runner did not confirm the selected trial seat. Remove the connection before using it.');
+    const admitted = body.runner;
+    if (admitted.kind !== (company ? 'company' : 'person') || admitted.ownerId !== (company ? null : ownerId) ||
+      (company && body.replaced.length !== 0) ||
+      (trial ? admitted.trial?.seatId !== trial.id || admitted.trial.usedAt !== null : admitted.trial !== undefined)) {
+      failed(unconfirmed);
+      return;
+    }
+    const runner = company
+      ? refreshed?.mayManageCompany && refreshed.company?.find(row => row.id === admitted.id)
+      : refreshed?.runners.find(row => row.id === admitted.id && row.ownerId === ownerId);
+    if (!runner || runner.name !== admitted.name || !Number.isInteger(runner.seats) || runner.seats < 0 ||
+      (trial ? runner.trial?.seatId !== trial.id || !confirmedUsage(runner) : runner.trial !== undefined)) {
+      failed(unconfirmed);
       return;
     }
     if (company) {
@@ -128,9 +146,8 @@ function Runners({ workspaceId, me, people }: Props) {
       setScope(null);
     } else setCode('');
     if (trial) {
-      const runner = refreshed?.company?.find(row => row.id === body.runner.id);
-      const seat = refreshed?.mayManageCompany && refreshed.trialSeats?.find(row => row.id === trial.id);
-      if (!seat || runner?.trial?.seatId !== trial.id) {
+      const seat = refreshed?.trialSeats?.find(row => row.id === trial.id);
+      if (!seat || !runner.trial) {
         failed('Trial unconfirmed. Verify the runner and its seat before using it.');
         return;
       }
@@ -287,9 +304,9 @@ function Runners({ workspaceId, me, people }: Props) {
                   </span>}
                 </th>
                 <td className="col-span-2 lg:p-3">{runner.trial
-                  ? runner.trial.usedAt ? <><span className="block font-medium">Trial used</span>
+                  ? hasUsageTime(runner.trial.usedAt) ? <><span className="block font-medium">Trial used</span>
                     <span className="text-xs text-muted-foreground dark:text-collab-400">{new Date(runner.trial.usedAt).toLocaleString()}</span></>
-                    : runner.seats === 1 ? '1 run available' : 'Seat unavailable'
+                    : confirmedUsage(runner) ? '1 run available' : 'Seat unavailable'
                   : <>{runner.seats} {runner.seats === 1 ? 'seat' : 'seats'}</>}</td>
                 <td className="lg:p-3"><span aria-hidden className="block text-xs text-muted-foreground dark:text-collab-400 lg:hidden">Last seen</span>
                   {runner.lastSeenAt ? new Date(runner.lastSeenAt).toLocaleString() : 'Never'}</td>

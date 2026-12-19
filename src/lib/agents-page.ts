@@ -46,14 +46,18 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
   if (!workspace) return null;
   // A retired seat ID can be reused. Read its owner and all runner data in the same snapshot.
   // Keep the per-seat inbox queries outside this short transaction.
-  const { rows, now, sources, runnerNames, holders, fetched } = await prisma.$transaction(async tx => {
+  const { rows, now, sources, runnerNames, holders, fetched, legacy } = await prisma.$transaction(async tx => {
     const rows = await tx.agentSeat.findMany({
       // A seat of the whole workspace (no project, CLB-613) is listed to everyone who may see the workspace.
       where: { workspaceId: workspace.id, retiredAt: null, OR: [{ projectId: null }, { project: { workspaceId: workspace.id, ...issueAccessWhere(userId) } }] },
       select: {
-        id: true, userId: true, name: true, role: true, isDefault: true, byRunner: true, projectId: true, project: { select: { name: true } },
+        id: true, userId: true, name: true, role: true, isDefault: true, byRunner: true, projectId: true, project: { select: { name: true, isArchived: true } },
         ownerId: true, room: true, roomProgram: true, roomAt: true, customRole: { select: { name: true } },
-        owner: { select: { id: true, name: true, email: true } },
+        user: { select: { _count: { select: { workspaceMemberships: { where: { workspaceId: workspace.id } } } } } },
+        owner: { select: { id: true, name: true, email: true, _count: { select: {
+          ownedWorkspaces: { where: { id: workspace.id } },
+          workspaceMemberships: { where: { workspaceId: workspace.id, status: true } },
+        } } } },
         // A runner works one issue at a time, but a lost run stays open until someone clears it, so a seat can have several.
         runs: { where: { endedAt: null, issue: issueReadAccessWhere(userId) }, orderBy: { startedAt: 'desc' },
           select: { id: true, state: true, leaseUntil: true, startedAt: true, issue: { select: { id: true, issueKey: true, title: true, project: { select: { name: true } } } } } },
@@ -72,6 +76,15 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
       runnerNames.set(ownerId, personal?.name ?? null);
       sources.set(id, candidates.filter(row => row.kind !== 'person' || row === personal));
     }
+    // Older personal runners stored a figure on the seat before it had a membership or its own tokens.
+    const legacy = new Set(rows.flatMap(seat =>
+      sources?.get(seat.id)?.some(row => row.kind === 'person' && row.legacy && !row.tokens) &&
+      seat.user._count.workspaceMemberships === 0 ? [seat.id] : []));
+    if (legacy.size) {
+      const trials = await tx.agentRunner.findMany({ where: { workspaceId: workspace.id, trialSeatId: { in: [...legacy] } },
+        select: { trialSeatId: true } });
+      for (const { trialSeatId } of trials) if (trialSeatId) legacy.delete(trialSeatId);
+    }
     const holders = sources && seatRunnerHolders(sources, now);
     const manualOwners = rows.flatMap(({ ownerId }) => ownerId && !runnerNames.has(ownerId) ? [ownerId] : []);
     if (manualOwners.length) {
@@ -81,7 +94,7 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
     }
     // Seats without an owner have no per-runner readings. Keep their account-level warnings.
     const fetched = await fetchedBy(tx, rows.filter(seat => seat.byRunner && !seat.ownerId).map(seat => seat.userId));
-    return { rows, now, sources, runnerNames, holders, fetched };
+    return { rows, now, sources, runnerNames, holders, fetched, legacy };
   }, { isolationLevel: 'RepeatableRead' });
   const inboxes: InboxItem[][] = [];
   // shortcut: one small read per seat, one after the other so a page view holds one database connection; fine for
@@ -101,11 +114,17 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
   });
   const canManage = (await checkUserPermission(userId, workspace.id, Permission.MANAGE_AGENTS)).hasPermission;
   const maySeeRoom = (ownerId: string | null) => canManage || ownerId === userId;
+  const eligible = (seat: typeof rows[number]) => {
+    const counts = seat.owner?._count;
+    return !seat.project?.isArchived && counts && (counts.ownedWorkspaces || counts.workspaceMemberships);
+  };
   const roomFor = (seat: typeof rows[number]) => {
     if (!maySeeRoom(seat.ownerId)) return null;
     if (!seat.byRunner || !seat.ownerId) return seatRoom(seat, null, now);
     // The last cached figure can belong to a revoked trial. Use the same sources as the holders, even when none remain.
-    const reading = seatRoom(seat, sources?.get(seat.id) ?? [], now);
+    const available = eligible(seat) ? sources?.get(seat.id)?.filter(row => row.active ||
+      (legacy.has(seat.id) && row.kind === 'person' && row.legacy && !row.tokens)) : null;
+    const reading = seatRoom(seat, available ?? [], now);
     if (reading.kind !== 'room') return reading;
     return { kind: reading.kind, room: reading.room, program: reading.program, at: reading.at };
   };
@@ -113,11 +132,12 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
     if (!seat.byRunner) return { noRunner: false, tokenExpired: false };
     if (!seat.ownerId) return { noRunner: !fetched.has(seat.userId), tokenExpired: fetched.get(seat.userId)?.state === 'expired' };
     const tokens = holders?.get(seat.id) ?? [];
+    const showRoom = maySeeRoom(seat.ownerId) && eligible(seat) && sources?.get(seat.id)?.some(row => row.active);
     return {
       noRunner: tokens.length === 0,
       tokenExpired: tokens.length > 0 && tokens.every(token => token.tokenState === 'expired'),
       runners: tokens.map(({ runnerId, name, tokenState, room }) => ({
-        runnerId, name, tokenState, room: maySeeRoom(seat.ownerId) ? room : null,
+        runnerId, name, tokenState, room: showRoom && tokenState !== 'expired' ? room : null,
       })),
     };
   };
@@ -126,7 +146,7 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
     projects: projects.map(({ agentSeats, agentMode, isArchived, ...project }) => ({ ...project, mine: [...new Set(agentSeats.map(seat => seat.role))],
       // Where seats can be added at all: the switch and the Add button are offered only there.
       addable: agentMode === 'seats' && !isArchived })),
-    seats: rows.map(({ userId: _account, runs, project, projectId, byRunner: runner, owner, room, roomProgram, roomAt, customRole, ...seat }, index) => ({
+    seats: rows.map(({ userId: _account, user: _user, runs, project, projectId, byRunner: runner, owner, room, roomProgram, roomAt, customRole, ...seat }, index) => ({
       // `role` is the role it behaves as; `customRole` the name of the workspace's own role it has (CLB-628), shown in its place.
       // `project` is null for a seat whose scope is the whole workspace.
       ...seat, customRole: customRole?.name ?? null, project: project?.name ?? null, ...tokenStatus(rows[index]),

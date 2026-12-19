@@ -109,7 +109,7 @@ If a token may have leaked, choose **Renew tokens** under **Agents**, **Runners*
 
 After a trial starts its run, Collab sends a replacement token only while that run is running or waiting with a valid lease. Once the run ends or the lease expires, **Renew tokens** still revokes the old tokens, but the runner gets no seat or replacement token.
 
-The trial runner can still [report the program it used](/docs/agents/runner-contract#report-the-program-a-run-used) for its own run if the selected seat remains eligible and the run’s project is still active in the same workspace. Collab checks the run’s project even if you chose **Whole workspace**.
+The trial runner can still [report the program it used](/docs/agents/runner-contract#report-the-program-a-run-used) for its own run while the selected seat is eligible and the issue is outside Trash in an active project in this workspace. A project seat requires the issue to stay in that project. A **Whole workspace** seat can report across active projects in this workspace.
 
 A fetched token is also revoked at once when:
 

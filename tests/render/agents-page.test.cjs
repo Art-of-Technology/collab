@@ -475,7 +475,7 @@ test('a refused save shows which template section is missing', async () => {
 
 function seatsReader(seats, sources, connected, afterSeats = () => {}) {
   const prisma = { workspace: { findFirst: async () => ({ id: 'ws', slug: 'team' }) }, agentSeat: { findMany: async () => {
-      const rows = seats.slice();
+      const rows = seats.map(row => ({ user: { _count: { workspaceMemberships: 1 } }, ...row, owner: row.owner && { _count: { workspaceMemberships: 1, ownedWorkspaces: 0 }, ...row.owner } }));
       afterSeats();
       return rows;
     } },
@@ -486,7 +486,8 @@ function seatsReader(seats, sources, connected, afterSeats = () => {}) {
       const readings = sources.slice();
       const people = connected.slice();
       return read({ ...prisma, $queryRaw: async () => readings,
-        agentRunner: { findMany: async ({ where }) => people.filter(row => where.ownerId.in.includes(row.ownerId)) } });
+        agentRunner: { findMany: async ({ where }) => people.filter(row =>
+          where.trialSeatId ? where.trialSeatId.in.includes(row.trialSeatId) : where.ownerId.in.includes(row.ownerId)) } });
     } };
   const deps = { '@/lib/prisma': { prisma }, '@/lib/agent-handoffs': {}, '@/lib/agent-tokens': {}, '@/lib/issue-assignee': {} };
   const room = load('src/lib/agent-seats.ts', deps, { Date });
@@ -501,6 +502,69 @@ function seatsReader(seats, sources, connected, afterSeats = () => {}) {
   }, { Date });
   return readSeats;
 }
+
+test('Seats tab: positive capacity requires an eligible owner, project, account and live holder', async () => {
+  const now = new Date();
+  const membership = { workspaceMemberships: 0, ownedWorkspaces: 0 };
+  const seat = { id: 'A', name: 'Seat A', role: 'developer', userId: 'account-A', byRunner: true, ownerId: 'ada',
+    owner: { name: 'Ada', _count: membership }, runs: [], project: null, projectId: null };
+  const source = { seatId: 'A', id: 'pool', name: 'Pool', kind: 'company', admittedAt: now, lastSeenAt: now,
+    state: 'working', room: 80, roomAt: now, roomProgram: 'TrialProgram', tokens: 1, active: true, unexpired: 1,
+    eligible: true, trial: true, onTrialSeat: true, legacy: false, shared: false };
+  const read = seatsReader([seat], [source], []);
+  const verify = async (eligible, state = 'held') => {
+    const view = await read('manager', 'team');
+    const row = view.seats[0];
+    assert.equal(row.runners[0].tokenState, state);
+    assert.equal(row.room?.room, eligible ? 80 : undefined);
+    assert.equal(row.runners[0].room?.room, eligible ? 80 : undefined);
+    assert.equal((await page({ view }).open()).includes('80%'), eligible);
+    assert.equal(JSON.stringify(view).includes('TrialProgram'), eligible);
+  };
+  await verify(false);
+  membership.ownedWorkspaces = 1;
+  await verify(true);
+  membership.ownedWorkspaces = 0;
+  membership.workspaceMemberships = 1;
+  await verify(true);
+  seat.project = { name: 'Old', isArchived: true };
+  await verify(false);
+  seat.project = null;
+  source.active = false;
+  await verify(false);
+  source.active = true;
+  source.unexpired = 0;
+  await verify(false, 'expired');
+});
+
+test('Seats tab: an older personal runner without a seat membership keeps only its own legacy figure', async () => {
+  const now = new Date();
+  const seat = { id: 'A', name: 'Seat A', role: 'developer', userId: 'account-A', byRunner: true, ownerId: 'ada',
+    owner: { name: 'Ada' }, runs: [], project: null, projectId: null, user: { _count: { workspaceMemberships: 0 } } };
+  const personal = { id: 'laptop', ownerId: 'ada', name: 'Ada laptop', kind: 'person', admittedAt: now, lastSeenAt: now, state: 'working' };
+  const source = { ...personal, seatId: 'A', cached: 61, cachedProgram: 'EarlyProgram', cachedAt: now,
+    active: false, eligible: true, legacy: true, room: null, roomAt: null, roomProgram: null, tokens: 0, unexpired: 0 };
+  const connected = [personal];
+  const read = seatsReader([seat], [source], connected);
+  const current = async (id = 'ada') => (await read(id, 'team')).seats[0];
+  const initial = await current();
+  assert.equal(initial.room.room, 61);
+  assert.equal('user' in initial, false);
+  assert.equal((await current('member')).room, null);
+  connected.push({ trialSeatId: 'A', removedAt: now });
+  assert.equal((await current()).room.kind, 'no_room');
+  connected.pop();
+  source.legacy = false;
+  assert.equal((await current()).room.kind, 'no_room');
+  source.legacy = true;
+  seat.user._count.workspaceMemberships = 1;
+  assert.equal((await current()).room.kind, 'no_room');
+  seat.user._count.workspaceMemberships = 0;
+  source.tokens = source.unexpired = 1;
+  const inactive = await current();
+  assert.equal(inactive.room.kind, 'no_room');
+  assert.equal(inactive.runners[0].room, null);
+});
 
 test('Seats tab: a spent or removed trial cannot supply cached room', async () => {
   const now = new Date();
@@ -586,6 +650,7 @@ test('Seats tab: a replacement after the readings cannot change the personal run
   const expired = (await readSeats('ada', 'team')).seats[0];
   assert.equal(expired.tokenExpired, true);
   assert.equal(expired.room.kind, 'no_room');
+  assert.equal(expired.runners[0].room, null);
   replacement.tokens = 0;
   const renewing = (await readSeats('ada', 'team')).seats[0];
   assert.equal(renewing.noRunner, true);
@@ -595,7 +660,8 @@ test('Seats tab: a replacement after the readings cannot change the personal run
 
 test("Seats tab: each seat lists every runner that holds its token, with that runner's token state and room, and room stays private where it was withheld", async () => {
   const rows = ['A', 'B', 'C', 'D'].map(id => ({ id, name: 'Seat ' + id, role: 'developer', userId: 'account-' + id,
-    byRunner: true, ownerId: 'ada', owner: { name: 'Ada' }, runs: [], project: null, projectId: null }));
+    byRunner: true, ownerId: 'ada', user: { _count: { workspaceMemberships: 1 } },
+    owner: { name: 'Ada', _count: { ownedWorkspaces: 1, workspaceMemberships: 0 } }, runs: [], project: null, projectId: null }));
   const holder = (name, room, tokenState = 'held') => ({ runnerId: name, name, tokenState, kind: name === 'Ada laptop' ? 'person' : 'company',
     room: { kind: 'room', room, program: 'PrivateProgram', at: new Date() } });
   const holders = new Map([['A', [holder('Ada laptop', 40), holder('stech-pool-1', 90)]],
@@ -610,7 +676,7 @@ test("Seats tab: each seat lists every runner that holds its token, with that ru
     '@/lib/agent-runners': { fetchedBy: async () => new Map(rows.map(row => [row.userId, { state: row.id === 'A' ? 'expired' : 'held' }])),
       seatRunnerHolders: () => holders },
     '@/lib/agent-seats': { MEMBER_ROLES: [], seatRoom: () => ({ kind: 'no_room', reason: 'no runner is connected' }),
-      runnerRooms: async (db, ids) => { assert.equal(db, prisma); assert.deepEqual([...ids], ['A', 'B', 'C', 'D']); return new Map(); } },
+      runnerRooms: async (db, ids) => { assert.equal(db, prisma); assert.deepEqual([...ids], ['A', 'B', 'C', 'D']); return new Map(ids.map(id => [id, [{ kind: 'company', active: true }]])); } },
     '@/lib/permissions': { Permission: {}, checkUserPermission: async id => ({ hasPermission: id === 'manager' }) },
     '@/lib/workspace-authority': {},
   });
@@ -622,6 +688,7 @@ test("Seats tab: each seat lists every runner that holds its token, with that ru
     assert.match(b, /Seat B .*pool-2: renewing/);
     assert.doesNotMatch(a + b, /Token expired|No runner yet/);
     assert.match(c, /Seat C .*pool-3: expired.*Token expired/);
+    assert.doesNotMatch(c, /15%/);
     assert.match(d, /Seat D .*No runner yet/);
     if (reader === 'member') {
       assert.ok(view.seats.every(seat => seat.room === null && seat.runners.every(runner => runner.room === null)));
