@@ -46,7 +46,7 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
   if (!workspace) return null;
   // A retired seat ID can be reused. Read its owner and all runner data in the same snapshot.
   // Keep the per-seat inbox queries outside this short transaction.
-  const { rows, now, sources, runnerNames, holders, fetched, legacy } = await prisma.$transaction(async tx => {
+  const { rows, now, sources, runnerNames, holders, fetched, legacy, spent } = await prisma.$transaction(async tx => {
     const rows = await tx.agentSeat.findMany({
       // A seat of the whole workspace (no project, CLB-613) is listed to everyone who may see the workspace.
       where: { workspaceId: workspace.id, retiredAt: null, OR: [{ projectId: null }, { project: { workspaceId: workspace.id, ...issueAccessWhere(userId) } }] },
@@ -80,10 +80,16 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
     const legacy = new Set(rows.flatMap(seat =>
       sources?.get(seat.id)?.some(row => row.kind === 'person' && row.legacy && !row.tokens) &&
       seat.user._count.workspaceMemberships === 0 ? [seat.id] : []));
-    if (legacy.size) {
-      const trials = await tx.agentRunner.findMany({ where: { workspaceId: workspace.id, trialSeatId: { in: [...legacy] } },
-        select: { trialSeatId: true } });
-      for (const { trialSeatId } of trials) if (trialSeatId) legacy.delete(trialSeatId);
+    const trialSeatIds = owned.flatMap(({ id }) =>
+      legacy.has(id) || sources?.get(id)?.some(row => row.kind === 'company') ? [id] : []);
+    const spent = new Set<string>();
+    if (trialSeatIds.length) {
+      const trials = await tx.agentRunner.findMany({ where: { workspaceId: workspace.id, trialSeatId: { in: trialSeatIds } },
+        select: { id: true, trialSeatId: true, trialUsedAt: true } });
+      for (const { id, trialSeatId, trialUsedAt } of trials) {
+        if (trialSeatId) legacy.delete(trialSeatId);
+        if (trialUsedAt) spent.add(id);
+      }
     }
     const holders = sources && seatRunnerHolders(sources, now);
     const manualOwners = rows.flatMap(({ ownerId }) => ownerId && !runnerNames.has(ownerId) ? [ownerId] : []);
@@ -94,7 +100,7 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
     }
     // Seats without an owner have no per-runner readings. Keep their account-level warnings.
     const fetched = await fetchedBy(tx, rows.filter(seat => seat.byRunner && !seat.ownerId).map(seat => seat.userId));
-    return { rows, now, sources, runnerNames, holders, fetched, legacy };
+    return { rows, now, sources, runnerNames, holders, fetched, legacy, spent };
   }, { isolationLevel: 'RepeatableRead' });
   const inboxes: InboxItem[][] = [];
   // shortcut: one small read per seat, one after the other so a page view holds one database connection; fine for
@@ -122,7 +128,7 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
     if (!maySeeRoom(seat.ownerId)) return null;
     if (!seat.byRunner || !seat.ownerId) return seatRoom(seat, null, now);
     // The last cached figure can belong to a revoked trial. Use the same sources as the holders, even when none remain.
-    const available = eligible(seat) ? sources?.get(seat.id)?.filter(row => row.active ||
+    const available = eligible(seat) ? sources?.get(seat.id)?.filter(row => (row.active && !spent.has(row.id)) ||
       (legacy.has(seat.id) && row.kind === 'person' && row.legacy && !row.tokens)) : null;
     const reading = seatRoom(seat, available ?? [], now);
     if (reading.kind !== 'room') return reading;
@@ -137,7 +143,7 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
       noRunner: tokens.length === 0,
       tokenExpired: tokens.length > 0 && tokens.every(token => token.tokenState === 'expired'),
       runners: tokens.map(({ runnerId, name, tokenState, room }) => ({
-        runnerId, name, tokenState, room: showRoom && tokenState !== 'expired' ? room : null,
+        runnerId, name, tokenState, room: showRoom && tokenState !== 'expired' && !spent.has(runnerId) ? room : null,
       })),
     };
   };

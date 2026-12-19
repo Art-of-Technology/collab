@@ -94,7 +94,9 @@ const spent = { ...limited, seats: 0, trial: { seatId: chosen.id, usedAt: '2026-
 const admitted = { id: pool.id, name: pool.name, kind: 'company', ownerId: null };
 const personalAdmission = { id: mac.id, name: mac.name, kind: 'person', ownerId: 'me' };
 const trialAdmission = { ...admitted, trial: limited.trial };
-for (const [scope, problem, reply, refreshed = manage] of [
+const otherTrial = { seatId: 'seat-2', usedAt: null };
+const removeWarning = /did not confirm the selected trial seat\. Remove the connection before using it/i;
+for (const [scope, problem, reply, refreshed = manage, warning = /Connection unconfirmed|did not confirm/i] of [
   ['personal', 'an owner mismatch', { runner: { ...personalAdmission, ownerId: 'other' }, replaced: [] }, { ...manage, runners: [mac] }],
   ['personal', 'a removed runner', { runner: personalAdmission, replaced: [] }],
   ['personal', 'a reassigned runner', { runner: personalAdmission, replaced: [] }, { ...manage, runners: [{ ...mac, ownerId: 'other' }] }],
@@ -105,6 +107,9 @@ for (const [scope, problem, reply, refreshed = manage] of [
   ['trial', 'a personal admission', { runner: { ...trialAdmission, kind: 'person' }, replaced: [] }, { ...manage, company: [limited] }],
   ['trial', 'a missing owner field', { runner: { ...trialAdmission, ownerId: undefined }, replaced: [] }, { ...manage, company: [limited] }],
   ['trial', 'missing admission usage', { runner: { ...admitted, trial: { seatId: chosen.id } }, replaced: [] }, { ...manage, company: [limited] }],
+  ['trial', 'an ordinary company admission', { runner: admitted, replaced: [] }, { ...manage, company: [limited] }, removeWarning],
+  ['trial', 'a different seat at admission', { runner: { ...admitted, trial: otherTrial }, replaced: [] }, { ...manage, company: [limited] }, removeWarning],
+  ['trial', 'a different seat on refresh', { runner: trialAdmission, replaced: [] }, { ...manage, company: [{ ...limited, trial: otherTrial }] }, removeWarning],
   ['personal', 'an unreadable reply', undefined],
   ['personal', 'a null reply', null],
   ['personal', 'a blank runner ID', { runner: { ...mac, id: '  ' }, replaced: [] }],
@@ -129,7 +134,7 @@ for (const [scope, problem, reply, refreshed = manage] of [
       assert.deepEqual(calls.map(call => call[1]), ['GET', 'POST', 'GET']);
       assert.equal(input.value, 'AAAA-BBBB');
       assert.deepEqual(notices.map(notice => notice.variant), ['destructive']);
-      assert.match(notices[0].description, /Connection unconfirmed|did not confirm/i);
+      assert.match(notices[0].description, warning);
       assert.doesNotMatch(JSON.stringify(notices), /is connected|One run for/);
       if (!personal) assert.equal(section.querySelector(`#company-${scope}`).checked, true);
       if (scope === 'trial') assert.equal(section.querySelector('#company-trial-seat').value, chosen.id);
@@ -229,23 +234,33 @@ test('a renamed seat in the first successful response needs verification using t
 });
 
 test('a successful response without a matching current runner and seat never confirms stale trial details', async () => {
-  for (const reply of [[0], [200, manage], [200, { ...manage, company: [limited], trialSeats: [] }],
-    [200, { ...manage, company: [pool] }], [200, { ...manage, company: [limited], mayManageCompany: false }],
-    ...[{ ...limited, name: 'other' }, { ...limited, seats: 0 }, { ...limited, trial: { seatId: chosen.id } },
-      { ...spent, seats: 1 }, { ...spent, trial: { seatId: chosen.id, usedAt: 'unknown' } },
-    ].map(row => [200, { ...manage, company: [row] }])]) {
+  const invalidUsage = [
+    { ...limited, seats: 0 }, { ...limited, trial: { seatId: chosen.id } }, { ...spent, seats: 1 },
+    ...['unknown', '2026-12-12', '2026-12-12T12:05:00', '2026-02-30T12:05:00Z'].map(usedAt => ({ ...spent, trial: { seatId: chosen.id, usedAt } })),
+  ];
+  for (const [status, list, access, warning = /verify|unconfirmed/i] of [
+    [0], [200, manage], [200, { ...manage, company: [limited], mayManageCompany: false }],
+    [200, { ...manage, company: [pool] }, '6 seats', removeWarning],
+    [200, { ...manage, company: [{ ...limited, name: 'other' }] }],
+    [200, { ...manage, company: [limited], trialSeats: [] }, 'Seat unavailable'],
+    [200, { ...manage, company: [limited], trialSeats: [manage.trialSeats[1]] }, 'Seat unavailable'],
+    [200, { ...manage, company: [limited], trialSeats: undefined }, 'Seat unavailable'],
+    [200, { ...manage, company: [{ ...limited, trial: { usedAt: null } }] }, 'Seat unavailable', removeWarning],
+    ...invalidUsage.map(row => [200, { ...manage, company: [row] }, 'Seat unavailable']),
+  ]) {
     const root = await render([], [200, manage]);
     try {
       const section = companySection();
       await click(section.querySelector('#company-trial'));
       await choose(section.querySelector('#company-trial-seat'), chosen.id);
       await type(section.querySelector('#company-runner-code'), 'AAAA-BBBB');
-      answers = [[201, { runner: trialAdmission, replaced: [] }], reply];
+      answers = [[201, { runner: trialAdmission, replaced: [] }], [status, list]];
       await click(action(section, 'Connect'));
       assert.deepEqual(calls.map(call => call[1]), ['GET', 'POST', 'GET']);
-      assert.match(notices.at(-1).description, /verify|unconfirmed/i);
+      assert.match(notices.at(-1).description, warning);
       assert.doesNotMatch(JSON.stringify(notices), /One run|is connected|MCN Planner/);
       assert.doesNotMatch(document.body.textContent, /Invalid Date/);
+      if (access) assert.equal(section.querySelector('tbody td').textContent, access);
     } finally { await React.act(async () => root.unmount()); }
   }
 });
@@ -338,6 +353,7 @@ test('a lost response refreshes the runner list without resubmitting or widening
     await click(action(section, 'Connect'));
     assert.deepEqual(calls.map(call => call[1]), ['GET', 'POST', 'GET']);
     assert.match(notices.at(-1).description, /unconfirmed/);
+    assert.doesNotMatch(notices.at(-1).description, /Remove the connection/);
     assert.match(section.textContent, /Trial used/);
     assert.equal(action(section, 'Connect').disabled, true);
     assert.equal(section.querySelector('#company-trial').checked, true);
@@ -406,6 +422,19 @@ test('a superseded list failure cannot clear a newer trial choice or show a load
     assert.equal(select.value, chosen.id);
     assert.equal(action(section, 'Connect').disabled, false);
     assert.equal(notices.at(-1).title, 'mac is connected');
+  } finally { await React.act(async () => root.unmount()); }
+});
+
+test('members see the allowance without receiving seat details', async () => {
+  const root = await render([], [200, { runners: [], mayManageCompany: false, company: [
+    { ...limited, trial: { usedAt: null } },
+    { ...spent, id: 'r3', trial: { usedAt: '2026-12-12T12:05:00.123Z' } },
+  ] }]);
+  try {
+    const section = companySection();
+    assert.match(section.textContent, /1 run available.*Trial used/);
+    assert.doesNotMatch(section.textContent, /MCN Planner|seat-1|Maestro Connect/);
+    assert.equal(section.querySelector('button, input, select, form'), null);
   } finally { await React.act(async () => root.unmount()); }
 });
 

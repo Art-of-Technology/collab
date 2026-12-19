@@ -566,6 +566,37 @@ test('Seats tab: an older personal runner without a seat membership keeps only i
   assert.equal(inactive.runners[0].room, null);
 });
 
+test('Seats tab: checkout drops trial room even while its token is held', async () => {
+  const now = new Date();
+  const seat = { id: 'A', name: 'Seat A', role: 'developer', userId: 'account-A', byRunner: true, ownerId: 'ada',
+    owner: { name: 'Ada' }, runs: [], project: null, projectId: null, room: 80, roomAt: now, roomProgram: 'TrialProgram' };
+  const trial = { id: 'pool', trialSeatId: seat.id, trialUsedAt: null };
+  const source = { seatId: seat.id, id: trial.id, name: 'Pool', kind: 'company', admittedAt: now, lastSeenAt: now,
+    state: 'working', room: 80, roomAt: now, roomProgram: 'TrialProgram', tokens: 1, active: true, unexpired: 1,
+    eligible: true, trial: true, onTrialSeat: true, legacy: false, shared: false };
+  const sources = [source];
+  const read = seatsReader([seat], sources, [trial]);
+  const before = (await read('ada', 'team')).seats[0];
+  assert.equal(before.room.room, 80);
+  assert.equal(before.runners[0].room.room, 80);
+
+  trial.trialUsedAt = now;
+  const spent = (await read('ada', 'team')).seats[0];
+  assert.equal(spent.room.kind, 'no_room');
+  assert.equal(spent.noRunner, false);
+  assert.equal(spent.runners[0].tokenState, 'held');
+  assert.equal(spent.runners[0].room, null);
+
+  sources.push({ ...source, id: 'laptop', name: 'Ada laptop', kind: 'person', trial: false, onTrialSeat: false,
+    shared: true, room: 35, roomProgram: 'PersonalProgram' });
+  const view = await read('manager', 'team');
+  assert.equal(view.seats[0].room.room, 35);
+  const html = await page({ view }).open();
+  assert.match(text(html), /Pool: held.*Ada laptop: held.*35%/);
+  assert.doesNotMatch(html, /80%|TrialProgram/);
+  assert.doesNotMatch(JSON.stringify(view), /TrialProgram/);
+});
+
 test('Seats tab: a spent or removed trial cannot supply cached room', async () => {
   const now = new Date();
   const seat = { id: 'A', name: 'Seat A', role: 'developer', userId: 'account-A', byRunner: true, ownerId: 'ada',
