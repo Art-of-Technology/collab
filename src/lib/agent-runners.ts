@@ -4,7 +4,7 @@ import { prisma } from '@/lib/prisma';
 import { HandoffError } from '@/lib/agent-handoffs';
 import { createAgentToken } from '@/lib/agent-tokens';
 import * as capacity from '@/lib/agent-seats';
-import { bestRoom, connectionStart, contributes, unconfirmedToken, IDLE_MS, type LossChecks, markNoRoom, roomLosses, runnerRoom, runnerRooms, saysNoRoom } from '@/lib/agent-seats';
+import { bestRoom, connectionStart, contributes, replacedAtExpiry, unconfirmedToken, IDLE_MS, type LossChecks, markNoRoom, roomLosses, runnerRoom, runnerRooms, saysNoRoom } from '@/lib/agent-seats';
 import { accessOnPeople, getWorkspaceAuthority, may } from '@/lib/workspace-authority';
 
 export { HandoffError };
@@ -161,11 +161,6 @@ const currentSeatToken = () => Prisma.sql`NOT ${unconfirmedToken(Prisma.sql`t.id
     ))
 )`;
 
-const replacedAtExpiry = Prisma.sql`EXISTS (
-  SELECT 1 FROM "AppToken" n WHERE n."runnerId" = t."runnerId" AND n."userId" = t."userId"
-    AND n."workspaceId" = t."workspaceId" AND n."createdAt" > t."createdAt" AND n."createdAt" >= t."tokenExpiresAt"
-)`;
-
 const activeAccount = Prisma.sql`EXISTS (
   SELECT 1 FROM "WorkspaceMember" m WHERE m."workspaceId" = t."workspaceId" AND m."userId" = t."userId" AND m.status
 )`;
@@ -194,7 +189,7 @@ async function roomHistory(tx: Prisma.TransactionClient, workspaceId: string, se
             AND ${activeAccount} AND NOT ${replacedAtExpiry} AND NOT ${unconfirmedToken(Prisma.sql`t.id`)}
         ) AS "pendingOnly"
       FROM "AppAuditLog" e
-      CROSS JOIN LATERAL (SELECT COALESCE(e.details->'pending', ${handoff}::jsonb->e.id) AS evidence) saved
+      CROSS JOIN LATERAL (SELECT COALESCE(e.details->'pending', (${handoff}::jsonb->e.id) || COALESCE(e.details->'peerRecovery', '{}')) AS evidence) saved
       WHERE e."workspaceId" = s."workspaceId" AND e.action = 'agent_token.created' AND evidence IS NOT NULL AND NOT (e.details ? 'withdrawn')
         AND e.details->>'runnerId' = ${departing ?? null} AND e.details->>'serviceUserId' = s."userId"
     ) pending ON TRUE LEFT JOIN LATERAL (
@@ -216,10 +211,17 @@ async function pendingLosses(tx: Prisma.TransactionClient, workspaceId: string, 
     WITH losses AS (
       SELECT a.id, s.id AS seat, MAX(LEAST(t."revokedAt", t."tokenExpiresAt")) AS loss
       FROM "AgentSeat" s JOIN "AppAuditLog" a ON a."workspaceId" = s."workspaceId" AND a.action = 'agent_token.created'
-        AND a.details->>'serviceUserId' = s."userId" AND a.details ? 'pending'
+        AND a.details->>'serviceUserId' = s."userId"
       JOIN "AppToken" t ON t."runnerId" = a.details->>'runnerId' AND t."userId" = s."userId" AND t."workspaceId" = s."workspaceId"
       WHERE s.id = ANY(${ids}) AND s."workspaceId" = ${workspaceId} AND t."runnerId" <> ${runnerId}
         AND t."tokenExpiresAt" IS NOT NULL AND LEAST(t."revokedAt", t."tokenExpiresAt") <= ${at}
+        AND (a.details ? 'pending' OR (a.details->'renewal'->>'tokenId' = t.id
+          AND NOT (a.details->'renewal' ? 'reported') AND EXISTS (
+            SELECT 1 FROM "AppToken" n JOIN "AgentRunner" r ON r.id = n."runnerId" AND r."trialSeatId" IS NULL
+            WHERE n.id = a.details->>'tokenId' AND n."runnerId" = t."runnerId" AND n."tokenExpiresAt" > ${at}
+              AND n."userId" = t."userId" AND n."workspaceId" = t."workspaceId" AND NOT n."isRevoked"
+              AND n."updatedAt" = n."createdAt" AND n."createdAt" <= LEAST(t."revokedAt", t."tokenExpiresAt")
+          )))
         AND ${currentSeatToken()} GROUP BY a.id, s.id
     )
     SELECT l.*, CASE WHEN moment <= ${at} AND EXISTS (
@@ -757,8 +759,7 @@ export async function fetchSeats(credential: string, have: string[],
   };
   // The clock may move back between selection, reporting and delivery. Keep the latest observation for delivery only.
   let checkedThrough = now;
-  const observe = () => {
-    const at = new Date();
+  const observe = (at = new Date()) => {
     if (at > checkedThrough) checkedThrough = at;
     return at;
   };
@@ -806,7 +807,7 @@ export async function fetchSeats(credential: string, have: string[],
       const now = observe();
       const deliveries = audits.length ? await tx.$queryRaw<{ id: string }[]>`
         WITH delivery AS (
-          SELECT a.id, t."userId", COALESCE(a.details->'pending', ${handoff}::jsonb->a.id) AS pending, t."isRevoked" OR t."updatedAt" = t."createdAt" AS unused
+          SELECT a.id, t."userId", COALESCE(a.details->'pending', (${handoff}::jsonb->a.id) || COALESCE(a.details->'peerRecovery', '{}')) AS pending, t."isRevoked" OR t."updatedAt" = t."createdAt" AS unused
           FROM "AppAuditLog" a JOIN "AppToken" t ON t.id = a.details->>'tokenId' AND t."runnerId" = ${runner.id}
           WHERE a.id = ANY(${audits}) AND a."workspaceId" = ${workspaceId} AND a.action = 'agent_token.created'
             AND NOT (a.details ? 'withdrawn') FOR UPDATE OF a
@@ -985,6 +986,7 @@ export async function fetchSeats(credential: string, have: string[],
               pruned: pruned.filter(row => !live.some(token => token.id === row.id && token.unavailable)) };
           },
           checkRenewal: async (result, issuedAt, written) => {
+            if (!trialSeatId) observe(issuedAt);
             if (written) {
               // First use changes updatedAt, so link the predecessor before checking expiry.
               const renewal = result?.predecessorId ? { tokenId: result.predecessorId, held: !!kept } : null;
@@ -1101,7 +1103,10 @@ export async function fetchSeats(credential: string, have: string[],
       const denied = !connected.size && (trialSeatId
         ? !held.trialUsedAt || answer.length > 0
         : seats.length > 0 || notStored.length > 0);
-      const state = denied ? undefined : report.state;
+      // A workspace seat can still be eligible after its checked-out run's project was archived.
+      const live = !trialSeatId || !held.trialUsedAt || !report.state || !connected.size
+        || (await trialDelivery(tx, runner.id, trialSeatId, seats[0])).deliver;
+      const state = denied || !live ? undefined : report.state;
       const stateChanged = state && state !== held.state;
       capacityAccepted = (!!state || rooms.length > 0) && (!trialSeatId || (!held.trialUsedAt && connected.has(trialSeatId)));
       const measured = new Set(rooms.map(room => room.seat));
@@ -1176,9 +1181,11 @@ export async function fetchSeats(credential: string, have: string[],
           AND details->>'runnerId' <> ${runner.id} AND details->>'serviceUserId' = ANY(${changed.map(seat => seat.userId)})`;
       const evidence = losses.flatMap(({ id, seat, loss, covered }) => covered || resumed.has(seat)
         ? [Prisma.sql`(${id}, ${loss}::timestamp)`] : []);
+      // After confirmation only withdrawal of this same reply can use the recovery.
       if (evidence.length) await tx.$executeRaw`
-        UPDATE "AppAuditLog" a SET details = jsonb_set(details, '{pending,loss}', to_jsonb(c.loss))
-        FROM (VALUES ${Prisma.join(evidence)}) c(id, loss) WHERE a.id = c.id AND a.details ? 'pending'`;
+        UPDATE "AppAuditLog" a SET details = CASE WHEN details ? 'pending' THEN jsonb_set(details, '{pending,loss}', to_jsonb(c.loss))
+          ELSE jsonb_set(details, '{peerRecovery}', jsonb_build_object('loss', c.loss)) END
+        FROM (VALUES ${Prisma.join(evidence)}) c(id, loss) WHERE a.id = c.id AND NOT (a.details ? 'withdrawn')`;
       const deliveries = [...accepted.keys()];
       await clear(tx, audits(deliveries), audits(deliveries.filter(id => reportedSeats.has(accepted.get(id)!))));
       contributions = accepted;

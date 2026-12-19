@@ -305,6 +305,12 @@ type RoomSource = RunnerIdentity & RunnerStatus & Figure & {
   seatId: string; admittedAt: Date; active: boolean; tokens: number; unexpired: number; usable: number; legacy: boolean;
 };
 
+// The caller supplies token alias t and decides whether a trial is exempt.
+export const replacedAtExpiry = Prisma.sql`EXISTS (
+  SELECT 1 FROM "AppToken" n WHERE n."runnerId" = t."runnerId" AND n."userId" = t."userId"
+    AND n."workspaceId" = t."workspaceId" AND n."createdAt" > t."createdAt" AND n."createdAt" >= t."tokenExpiresAt"
+)`;
+
 /** Read all candidates together. Renewals count once, and a revoked token cannot bring back a cached winner.
  * Before a seat's first per-runner report its old figure belongs to the personal runner alone. */
 export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported?: Set<string>) {
@@ -320,12 +326,9 @@ export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported
       AND (r."ownerId" = s."ownerId" OR r.kind = 'company') AND r."removedAt" IS NULL
     LEFT JOIN "AgentSeatRoom" f ON f."seatId" = s.id AND f."runnerId" = r.id
     CROSS JOIN LATERAL (
-      SELECT count(*)::int AS tokens, (count(*) FILTER (WHERE a."tokenExpiresAt" > ${now} AND NOT EXISTS (
-        SELECT 1 FROM "AppToken" n WHERE r."trialSeatId" IS NULL
-          AND n."runnerId" = a."runnerId" AND n."userId" = a."userId" AND n."workspaceId" = a."workspaceId"
-          AND n."createdAt" > a."createdAt" AND n."createdAt" >= a."tokenExpiresAt"
-      )))::int AS unexpired
-      FROM "AppToken" a WHERE a."userId" = s."userId" AND a."workspaceId" = s."workspaceId" AND a."runnerId" = r.id AND NOT a."isRevoked"
+      SELECT count(*)::int AS tokens, (count(*) FILTER (WHERE t."tokenExpiresAt" > ${now}
+        AND (r."trialSeatId" IS NOT NULL OR NOT ${replacedAtExpiry})))::int AS unexpired
+      FROM "AppToken" t WHERE t."userId" = s."userId" AND t."workspaceId" = s."workspaceId" AND t."runnerId" = r.id AND NOT t."isRevoked"
     ) t
     WHERE s.id = ANY(${seatIds}) AND s."byRunner" AND s."retiredAt" IS NULL AND s."ownerId" IS NOT NULL
       AND (r.kind = 'person' OR t.tokens > 0)

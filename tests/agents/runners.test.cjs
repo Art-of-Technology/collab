@@ -1243,6 +1243,25 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     assert.equal(attempts, 0);
   });
 
+  for (const keep of [true, false]) await t.test(`an archived run blocks a pause in the ${keep ? 'held' : 'new'} trial reply`, async t => {
+    await prisma.agentSeat.update({ where: { id: ada.id }, data: { projectId: null } });
+    t.after(() => prisma.agentSeat.update({ where: { id: ada.id }, data: { projectId: project } }));
+    const { credential, runnerId, tokenId, start } = await trialAtCheckout(t);
+    await start();
+    await prisma.agentRunner.update({ where: { id: runnerId }, data: { state: 'working' } });
+    const archive = isArchived => prisma.project.update({ where: { id: project }, data: { isArchived } });
+    const client = prisma.$extends({ query: { async $queryRaw({ args, query }) {
+      const result = await query(args);
+      if (args.sql.includes('pg_current_xact_id()')) await archive(true);
+      return result;
+    } } });
+    try {
+      const reply = await loadRunners(Date, tokens, client).fetchSeats(credential, keep ? [tokenId] : [], { state: 'paused' });
+      assert.equal(reply.seats.length, 0);
+      assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } })).state, 'working');
+    } finally { await archive(false); }
+  });
+
   await t.test("archiving the run's project suspends a workspace-wide trial until the project is restored", async t => {
     const scope = projectId => prisma.agentSeat.update({ where: { id: ada.id }, data: { projectId } });
     await scope(null);
@@ -1599,6 +1618,17 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     const row = result.seats.find(s => s.id === ada.id);
     assert.deepEqual([row.tokenId, row.problem], [null, 'handoff_unavailable']);
     assert.equal((await prisma.appToken.findUniqueOrThrow({ where: { id: held.tokenId } })).isRevoked, false);
+  });
+
+  await t.test('issuing a second seat keeps the first expired after a clock correction', async t => {
+    const { box, held, deadline, renew } = await ordinaryRenewal(t, 'company');
+    const pending = await renew();
+    const timed = loadRunners(renewalClock(deadline - 1), loadTokens(renewalClock(deadline)));
+    const reply = await timed.fetchSeats(box.credential, [held.tokenId], {});
+    const row = reply.seats.find(s => s.id === ada.id);
+    assert.deepEqual([row.tokenId, row.problem], [null, 'handoff_unavailable']);
+    assert.ok(reply.seats.find(s => s.id === ben.id).token);
+    assert.equal(await me(pending.token), 200);
   });
 
   await t.test('held expiry during batch confirmation', async t => {
