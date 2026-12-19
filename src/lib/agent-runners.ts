@@ -171,37 +171,37 @@ const historicalToken = (now: Date) => Prisma.sql`${connectionStart(Prisma.sql`t
 type Peer = { id: string; updatedAt: Date; roomAt: Date | null };
 type RoomChanges = Map<string, 'lost' | 'recovered' | Peer[]>;
 
-async function roomHistory(tx: Prisma.TransactionClient, workspaceId: string, seats: RoomSeat[], at: Date, departing?: string, handoff: string | null = null) {
+async function roomHistory(tx: Prisma.TransactionClient, workspaceId: string, seats: RoomSeat[], at: Date, departing: string | null = null, handoff: string | null = null) {
+  const live = Prisma.sql`t."workspaceId" = s."workspaceId" AND t."userId" = s."userId" AND NOT t."isRevoked"
+    AND t."tokenExpiresAt" > ${at} AND ${activeAccount} AND NOT ${replacedAtExpiry}`;
   const rows = await tx.$queryRaw<{ actorId: string; action: string | null; createdAt: Date | null; unconfirmed: string[]; coveredAt: Date | null; endedAt: Date | null; repeated: boolean | null; pendingOnly: boolean }[]>`
     SELECT s."userId" AS "actorId", a.action, a."createdAt", ARRAY(
       SELECT r.id FROM "AppToken" t JOIN "AgentRunner" r ON r.id = t."runnerId"
-      WHERE a.action = 'agent_seat.no_room' AND t."workspaceId" = a."workspaceId" AND t."userId" = a."actorId"
-        AND r."trialSeatId" IS NULL AND NOT t."isRevoked" AND t."tokenExpiresAt" > ${at} AND ${activeAccount} AND NOT ${replacedAtExpiry}
+      WHERE a.action = 'agent_seat.no_room' AND r."trialSeatId" IS NULL AND ${live}
       GROUP BY r.id HAVING bool_and(${unconfirmedToken(Prisma.sql`t.id`)}
         OR (t."updatedAt" = t."createdAt" AND t."createdAt" >= GREATEST(a."createdAt", r."lastSeenAt")))
     ) AS unconfirmed, pending.*
     FROM "AgentSeat" s LEFT JOIN LATERAL (
       SELECT MAX((evidence->>'loss')::timestamp) AS "coveredAt",
-        MAX(LEAST(n."revokedAt", n."tokenExpiresAt")) FILTER (WHERE LEAST(n."revokedAt", n."tokenExpiresAt") <= ${at}) AS "endedAt",
+        CASE WHEN MAX(ended) <= ${at} AND MAX(ended) < COALESCE(MIN(t."createdAt"), 'infinity') THEN MAX(ended) END AS "endedAt",
         bool_or(evidence ? 'repeated') AS repeated,
-        count(*) > 0 AND NOT EXISTS (
-          SELECT 1 FROM "AppToken" t WHERE t."runnerId" = ${departing ?? null} AND t."userId" = s."userId"
-            AND t."workspaceId" = s."workspaceId" AND NOT t."isRevoked" AND t."tokenExpiresAt" > ${at}
-            AND ${activeAccount} AND NOT ${replacedAtExpiry} AND NOT ${unconfirmedToken(Prisma.sql`t.id`)}
-        ) AS "pendingOnly"
+        bool_and(t.id IS NULL OR ${unconfirmedToken(Prisma.sql`t.id`)}) IS TRUE AS "pendingOnly"
       FROM "AppAuditLog" e
       CROSS JOIN LATERAL (SELECT COALESCE(e.details->'pending', (${handoff}::jsonb->e.id) || COALESCE(e.details->'peerRecovery', '{}')) AS evidence) saved
-      LEFT JOIN "AppToken" n ON e.details ? 'peerRecovery' AND ${handoff}::jsonb ? e.id
-        AND n.id = e.details->>'tokenId' AND n."runnerId" = ${departing ?? null} AND n."userId" = s."userId" AND n."workspaceId" = s."workspaceId"
+      LEFT JOIN LATERAL (
+        SELECT LEAST(n."revokedAt", n."tokenExpiresAt") AS ended FROM "AppToken" n WHERE n.id = e.details->>'tokenId'
+          AND n."runnerId" = ${departing} AND n."userId" = s."userId" AND n."workspaceId" = s."workspaceId"
+      ) lifetime ON evidence ? 'loss'
+      LEFT JOIN "AppToken" t ON t."runnerId" = ${departing} AND ${live}
       WHERE e."workspaceId" = s."workspaceId" AND e.action = 'agent_token.created' AND evidence IS NOT NULL AND NOT (e.details ? 'withdrawn')
-        AND e.details->>'runnerId' = ${departing ?? null} AND e.details->>'serviceUserId' = s."userId"
+        AND e.details->>'runnerId' = ${departing} AND e.details->>'serviceUserId' = s."userId"
     ) pending ON TRUE LEFT JOIN LATERAL (
-      SELECT "workspaceId", "actorId", action, "createdAt" FROM "AppAuditLog" WHERE "workspaceId" = s."workspaceId" AND "actorId" = s."userId"
+      SELECT action, "createdAt" FROM "AppAuditLog" WHERE "workspaceId" = s."workspaceId" AND "actorId" = s."userId"
         AND action IN ('agent_seat.no_room', 'agent_seat.room_back')
       ORDER BY "createdAt" DESC, id DESC LIMIT 1
     ) a ON TRUE WHERE s."workspaceId" = ${workspaceId} AND s.id = ANY(${seats.map(seat => seat.id)})`;
-  return new Map(rows.map(({ actorId, action, createdAt, unconfirmed, coveredAt, endedAt, repeated, pendingOnly }) =>
-    [actorId, { latest: action && createdAt ? { action, createdAt, unconfirmed } : undefined, coveredAt, endedAt, repeated, pendingOnly }] as const));
+  return new Map(rows.map(({ actorId, action, createdAt, unconfirmed, ...pending }) =>
+    [actorId, { latest: action && createdAt ? { action, createdAt, unconfirmed } : undefined, ...pending }] as const));
 }
 
 // A repeated report can replace the only reading from the instant a peer lost its last connection.
@@ -210,37 +210,24 @@ async function pendingLosses(tx: Prisma.TransactionClient, workspaceId: string, 
   const ids = seats.filter(seat => positive.has(seat.id)
     || before.get(seat.id)?.some(row => row.id === runnerId && (row.room ?? 0) > 0)).map(seat => seat.id);
   if (!ids.length) return [];
+  const prior = Prisma.sql`SELECT p.id, p."workspaceId", LEAST(p."revokedAt", p."tokenExpiresAt") AS loss FROM "AppToken" p
+    WHERE p."runnerId" = a.details->>'runnerId' AND p."userId" = s."userId" AND p."workspaceId" = s."workspaceId" AND p."tokenExpiresAt" IS NOT NULL`;
   const losses = await tx.$queryRaw<{ id: string; seat: string; loss: Date; moment: Date | null }[]>`
-    WITH deliveries AS (
-      SELECT a.id AS audit, s.id AS seat, s."userId", s."workspaceId", a.details->>'runnerId' AS runner,
-        a.details ? 'pending' AS pending, a.details->>'tokenId' AS token, a.details->'renewal' AS renewal
+    WITH losses AS (
+      SELECT a.id, s.id AS seat, MAX(t.loss) AS loss
       FROM "AgentSeat" s JOIN "AppAuditLog" a ON a."workspaceId" = s."workspaceId" AND a.action = 'agent_token.created'
         AND a.details->>'serviceUserId' = s."userId"
+      JOIN LATERAL (
+        ${prior} AND a.details ? 'pending'
+        UNION ALL
+        ${prior} AND NOT (a.details ? 'pending') AND p.id = a.details->'renewal'->>'tokenId' AND NOT (a.details->'renewal' ? 'reported')
+          AND EXISTS (SELECT 1 FROM "AppToken" n JOIN "AgentRunner" r ON r.id = n."runnerId" AND r."trialSeatId" IS NULL
+            WHERE n.id = a.details->>'tokenId' AND n."runnerId" = p."runnerId" AND n."userId" = p."userId" AND n."workspaceId" = p."workspaceId"
+              AND n."tokenExpiresAt" > ${at} AND NOT n."isRevoked" AND n."updatedAt" = n."createdAt"
+              AND n."createdAt" <= LEAST(p."revokedAt", p."tokenExpiresAt"))
+      ) t ON t.loss <= ${at} AND ${currentSeatToken()}
       WHERE s.id = ANY(${ids}) AND s."workspaceId" = ${workspaceId} AND a.details->>'runnerId' <> ${runnerId}
-        AND NOT (a.details ? 'withdrawn')
-    ), unused AS MATERIALIZED (
-      SELECT n.id, n."runnerId", n."userId", n."workspaceId", n."createdAt"
-      FROM "AppToken" n JOIN "AgentRunner" r ON r.id = n."runnerId" AND r."trialSeatId" IS NULL
-      WHERE n."tokenExpiresAt" > ${at} AND NOT n."isRevoked" AND n."updatedAt" = n."createdAt"
-        AND n."workspaceId" = ${workspaceId} AND (n."runnerId", n."userId") IN (
-          SELECT runner, "userId" FROM deliveries WHERE NOT pending AND renewal ? 'tokenId'
-        )
-    ), candidates AS (
-      SELECT d.audit, d.seat, p.id, p."workspaceId", p."revokedAt", p."tokenExpiresAt"
-      FROM deliveries d JOIN "AppToken" p ON p."runnerId" = d.runner AND p."userId" = d."userId" AND p."workspaceId" = d."workspaceId"
-      WHERE d.pending
-      UNION ALL
-      SELECT d.audit, d.seat, p.id, p."workspaceId", p."revokedAt", p."tokenExpiresAt"
-      FROM deliveries d JOIN unused n ON n.id = d.token AND n."runnerId" = d.runner
-        AND n."userId" = d."userId" AND n."workspaceId" = d."workspaceId"
-      JOIN "AppToken" p ON p.id = d.renewal->>'tokenId' AND p."runnerId" = n."runnerId"
-        AND p."userId" = n."userId" AND p."workspaceId" = n."workspaceId"
-      WHERE NOT d.pending AND NOT (d.renewal ? 'reported') AND n."createdAt" <= LEAST(p."revokedAt", p."tokenExpiresAt")
-    ), losses AS (
-      SELECT t.audit AS id, s.id AS seat, MAX(LEAST(t."revokedAt", t."tokenExpiresAt")) AS loss
-      FROM candidates t JOIN "AgentSeat" s ON s.id = t.seat
-      WHERE t."tokenExpiresAt" IS NOT NULL AND LEAST(t."revokedAt", t."tokenExpiresAt") <= ${at}
-        AND ${currentSeatToken()} GROUP BY t.audit, s.id
+        AND NOT (a.details ? 'withdrawn') GROUP BY a.id, s.id
     )
     SELECT l.*, CASE WHEN moment <= ${at} AND EXISTS (
       SELECT 1 FROM "AppToken" t ${historicalToken(at)}
@@ -258,7 +245,8 @@ async function pendingLosses(tx: Prisma.TransactionClient, workspaceId: string, 
 
 async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string, seats: RoomSeat[],
   at: Date, before: Awaited<ReturnType<typeof runnerRooms>> | undefined,
-  event: { runnerId: string; allowed: Set<string>; observe: () => Date; report: () => Promise<Set<string>> } | { runnerId: string; history: Awaited<ReturnType<typeof roomHistory>>; changes?: RoomChanges; observe: () => Date }) {
+  event: { runnerId: string; observe: () => Date } & (
+    { allowed: Set<string>; report: () => Promise<Set<string>> } | { history: Awaited<ReturnType<typeof roomHistory>>; changes?: RoomChanges })) {
   const reporting = 'report' in event;
   if (!before || !seats.length) {
     if (reporting) await event.report();
@@ -284,8 +272,8 @@ async function refreshRoom(tx: Prisma.TransactionClient, workspaceId: string, se
     const pending = Array.isArray(change) ? change : undefined;
     const { latest, coveredAt, endedAt, repeated, pendingOnly } = history.get(seat.userId)!;
     const unproven = !reporting && !changes && pendingOnly;
-    // A later pending connection cannot cover the gap left by the withdrawn reply.
-    const confirmed = (row: typeof sources[number]) => !(endedAt && pendingOnly && row.id === event.runnerId)
+    const confirmed = (row: typeof sources[number]) => !(endedAt && row.id === event.runnerId
+      && (!row.roomAt || row.roomAt <= endedAt) && (statuses.get(row.id)?.updatedAt ?? endedAt) <= endedAt)
       && (!latest?.unconfirmed.includes(row.id) || (row.roomAt && row.roomAt > latest.createdAt) || !contributes(runnerRoom(row, at)));
     const prior = ((pending || unproven) && settled ? settled : before).get(seat.id)!.filter(row => !silentTrials.has(row.id) && confirmed(row));
     const concurrentPause = (pending || (unproven && repeated)) && !statuses.get(event.runnerId)?.trialSeatId
@@ -820,22 +808,24 @@ export async function fetchSeats(credential: string, have: string[],
         else if (report.status !== 'committed') throw new HandoffError('handoff_unavailable', 'Report outcome unknown', 503);
         reportTransaction = undefined;
       }
-      const audits = ids.filter(id => !contributions.has(id)).map(id => issued.get(id)!.auditId);
+      const pending = audits(ids.filter(id => !contributions.has(id)));
       const refresh = await prepareSharedRefresh(tx, workspaceId, runner.id, seats.filter(seat => seatIds.has(seat.id)), priorRetirements, handoff, observe);
       if (confirmation && await confirmation(tx)) return true;
       const now = observe();
-      const deliveries = audits.length ? await tx.$queryRaw<{ id: string }[]>`
+      const deliveries = pending.length ? await tx.$queryRaw<{ id: string }[]>`
         WITH delivery AS (
-          SELECT a.id, t."userId", COALESCE(a.details->'pending', ${handoff}::jsonb->a.id) AS pending, t."isRevoked" OR t."updatedAt" = t."createdAt" AS unused
+          SELECT a.id, t."userId", COALESCE(a.details->'pending', ${handoff}::jsonb->a.id) AS pending, t."isRevoked" OR t."updatedAt" = t."createdAt" AS unused,
+            t."createdAt", LEAST(t."revokedAt", t."tokenExpiresAt") AS ended
           FROM "AppAuditLog" a JOIN "AppToken" t ON t.id = a.details->>'tokenId' AND t."runnerId" = ${runner.id}
-          WHERE a.id = ANY(${audits}) AND a."workspaceId" = ${workspaceId} AND a.action = 'agent_token.created'
+          WHERE a.id = ANY(${pending}) AND a."workspaceId" = ${workspaceId} AND a.action = 'agent_token.created'
             AND NOT (a.details ? 'withdrawn') FOR UPDATE OF a
         ), withdrawn AS (
           UPDATE "AppAuditLog" a SET details = CASE WHEN a.id = d.id THEN (a.details - 'pending') || '{"withdrawn":true}'::jsonb
             ELSE jsonb_set(a.details, '{pending}', (d.pending - 'ready') || (a.details->'pending')) END
-          FROM delivery d WHERE a."workspaceId" = ${workspaceId} AND a.action = 'agent_token.created'
-            AND d.unused AND (a.id = d.id OR (d.pending <> '{}'::jsonb
-            AND a.details->>'runnerId' = ${runner.id} AND a.details->>'serviceUserId' = d."userId" AND a.details ? 'pending'))
+          FROM delivery d, "AppToken" n WHERE n.id = a.details->>'tokenId' AND a."workspaceId" = ${workspaceId} AND a.action = 'agent_token.created'
+            AND d.unused AND (a.id = d.id OR (d.pending <> '{}'::jsonb AND a.details ? 'pending'
+              AND a.details->>'runnerId' = ${runner.id} AND a.details->>'serviceUserId' = d."userId"
+              AND n."createdAt" <= d.ended AND d."createdAt" <= LEAST(n."revokedAt", n."tokenExpiresAt")))
         )
         SELECT id FROM delivery` : [];
       const count = ids.length && (await tx.appToken.updateMany({

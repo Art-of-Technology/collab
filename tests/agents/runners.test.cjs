@@ -1636,17 +1636,18 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     assert.equal(await me(pending.token), 200);
   });
 
-  for (const pause of [false, true]) await t.test('issuer validity survives a clock correction before ' + (pause ? 'refusal' : 'issuance'), async t => {
+  for (const step of [0, 1, 2]) for (const pause of [false, true]) await t.test(
+    'issuer ' + ['validity', 'generation', 'scheduling'][step] + ' survives a clock correction before ' + (pause ? 'refusal' : 'issuance'), async t => {
     const { box, held, deadline, renew } = await ordinaryRenewal(t, 'company');
     const pending = await renew();
     const active = status => prisma.workspaceMember.update({ where: { userId_workspaceId: { userId: ben.userId, workspaceId: 'lv' } }, data: { status } });
-    let checked = false;
+    let checked = false, tick = 0;
     const issuer = loadTokens(class extends Date {
       constructor(value) {
-        super(value ?? (checked ? deadline - 1 : deadline));
+        super(value ?? (step || checked ? deadline - 1 : deadline));
         if (value === undefined) checked = true;
       }
-      static now() { return deadline - 1; }
+      static now() { return ++tick === step ? deadline : deadline - 1; }
     });
     const timed = loadRunners(renewalClock(deadline - 1), { ...issuer, async createAgentToken(input) {
       if (input.name !== ben.name) return tokens.createAgentToken(input);

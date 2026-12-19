@@ -175,10 +175,15 @@ export async function createAgentToken<S = undefined>(input: {
 
   const ceiling = app.scopes.map(row => row.scope);
   const scopes = input.access === 'write' ? ceiling : ceiling.filter(scope => scope.endsWith(':read'));
-  const token = `collab_at_${Date.now().toString(36)}_${randomBytes(32).toString('base64url')}`;
+  const now = () => {
+    const at = Date.now();
+    input.observeValidity?.(new Date(at));
+    return at;
+  };
+  const token = `collab_at_${now().toString(36)}_${randomBytes(32).toString('base64url')}`;
   // Encrypting derives a key, so an account made without a token does not pay for one.
   const accessToken = input.mint === false ? '' : Buffer.from(await encryptToken(token)).toString('base64');
-  const expiresAt = new Date(Date.now() + input.expiresInDays * 86_400_000);
+  const expiresAt = new Date(now() + input.expiresInDays * 86_400_000);
   const wanted = input.name.trim();
   // Someone else's seat needs the rank rule (CLB-1185): the person of the account's live seat, and of a seat made here,
   // are decided on before the transaction. For a runner, the `seat` callback checks the seat owner and any trial binding under lock.

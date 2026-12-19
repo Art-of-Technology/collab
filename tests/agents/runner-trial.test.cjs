@@ -568,15 +568,16 @@ test('one seat for a company trial', async t => {
   });
 
   const completion = { ended: [{ run: 'previous', program: 'test' }] };
-  const pendingDelivery = async (t, holder, poll, afterConfirmation) => {
+  const pendingDelivery = async (t, holder, poll, afterConfirmation, last) => {
     const issued = Promise.withResolvers(), resume = Promise.withResolvers();
     t.after(() => resume.resolve());
-    const reply = interruptDelivery(holder, poll, async commit => {
+    const pause = async commit => {
       issued.resolve();
       const next = await resume.promise;
       if (next) await commit();
       if (typeof next === 'function') await next();
-    }, afterConfirmation);
+    };
+    const reply = interruptDelivery(holder, poll, last ? undefined : pause, afterConfirmation, last && pause, last);
     await Promise.race([issued.promise, reply.then(() => assert.fail('expected delivery'))]);
     return async commit => { resume.resolve(commit); await reply; };
   };
@@ -659,8 +660,9 @@ test('one seat for a company trial', async t => {
     await checkDeadlines(seat, repeat ? withdrawn : null, withdrawn);
   });
 
-  await t.test('withdrawal keeps post-confirmation recovery out of a later poll', async t => {
-    const { seat, personal, pool, input } = await sharedSeat(t, 'separate silent polls');
+  for (const stage of ['', 'pending', 'overlap', 'confirmed']) await t.test(
+    stage ? 'withdrawal with ' + stage + ' recovery' : 'withdrawal keeps post-confirmation recovery out of a later poll', async t => {
+    const { seat, personal, pool, input } = await sharedSeat(t, 'silent polls' + stage);
     cleanupRunner(t, pool);
     const { service, issuer, at, setMinute } = timedRunners();
     const measure = (have, value) => fetchFor(service, personal, have, { rooms: [{ ...room(seat), room: value }] });
@@ -668,32 +670,38 @@ test('one seat for a company trial', async t => {
     setMinute(1);
     const [first] = (await fetchFor(service, pool, [], { state: 'working', rooms: [room(seat)] })).seats;
     const silent = () => fetchFor(service, pool, [], completion);
+    const overlap = stage === 'overlap', confirmed = stage === 'confirmed';
+    const recover = async () => {
+      setMinute(3.5);
+      await measure([peer.tokenId], 60);
+      setMinute(4);
+      await measure([peer.tokenId], 0);
+    };
     let withdraw;
     setMinute(2);
     await interruptDelivery(pool, silent, async () => {
       setMinute(3);
       assert.equal(await issuer.revokeAgentToken({ ...input, tokenId: first.tokenId }), true);
+      if (stage === 'pending') await recover();
     }, true, async () => {
-      setMinute(3.5);
-      await measure([peer.tokenId], 60);
-      setMinute(4);
-      await measure([peer.tokenId], 0);
-      setMinute(4.5);
       const next = await prisma.appToken.findFirstOrThrow({ where: { runnerId: pool.id, isRevoked: false }, select: { id: true } });
+      setMinute(3.25);
+      if (overlap) withdraw = await pendingDelivery(t, pool, silent);
+      if (stage !== 'pending') await recover();
+      setMinute(4.5);
       assert.equal(await issuer.revokeAgentToken({ ...input, tokenId: next.id }), true);
       setMinute(5);
-      withdraw = await pendingDelivery(t, pool, silent);
+      withdraw ??= await pendingDelivery(t, pool, silent, confirmed, confirmed);
       setMinute(6);
     }, true);
-    assert.deepEqual((await history(seat)).at(-1), lostRoom(at(4.5)));
-    const records = await prisma.appAuditLog.findMany({ where: { workspaceId: seat.workspaceId, action: 'agent_token.created',
-      details: { path: ['runnerId'], equals: pool.id } }, select: { details: true } });
+    assert.deepEqual((await history(seat)).at(-1), overlap ? roomBack(at(1)) : lostRoom(at(4.5)));
+    const records = await prisma.appAuditLog.findMany({ where: { actorId: seat.userId, action: 'agent_token.created' }, select: { details: true } });
     setMinute(7);
     await withdraw();
     const pending = records.filter(({ details }) => details.pending);
-    assert.equal(pending.length, 1);
-    assert.equal(pending[0].details.pending.loss, undefined);
-    await checkDeadlines(seat, at(4.5), at(7));
+    assert.equal(pending.length, confirmed ? 0 : 1);
+    if (!overlap && !confirmed) assert.equal(pending[0].details.pending.loss, undefined);
+    await checkDeadlines(seat, at(overlap ? 7 : 4.5), at(7));
   });
 
   for (const company of [false, true]) for (const [change, loss, commitLast] of [['renewal', 2], ['overlap', 3], ['repeat', 2], ['zero', 3], ['room', 5],
