@@ -2,17 +2,19 @@
 
 import { useState, type ReactNode } from 'react';
 import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import { IssueDetailModal } from '@/components/issue/IssueDetailModal';
 import { useIssueModalUrlState } from '@/hooks/useIssueModalUrlState';
 import type { ProjectSummary } from '@/hooks/queries/useProjects';
 import { cn } from '@/lib/utils';
 import { NO_STATUS, NO_STATUS_FINISHED } from '@/constants/project-statuses';
+import { ProjectProgress } from './ProjectProgress';
 
 type WorkIssue = ProjectSummary['overview']['work'][number];
 type Milestone = ProjectSummary['overview']['milestones'][number];
 
 const segment = 'inline-flex overflow-hidden rounded-[9px] border border-white/[.09]';
-const segmentItem = 'px-3 py-1.5 text-[13px] text-collab-400 hover:text-collab-50 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-300';
+const segmentItem = 'px-3 py-1.5 text-[13px] text-collab-400 hover:text-collab-50 focus-visible:![outline:2px_solid_#93c5fd] focus-visible:!-outline-offset-2';
 const activeSegment = 'bg-blue-500 text-white hover:text-white';
 const chip = 'w-fit rounded-full border border-white/[.09] px-2 py-px text-[11px] leading-normal text-collab-400';
 const dueDateLabel = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
@@ -128,7 +130,23 @@ export function ProjectWork({ base, summary, hasForge, forgeBoard, milestoneId, 
   noMilestone: boolean;
   waitingIssueIds?: string[];
 }) {
-  const [view, setView] = useState<'milestone' | 'board'>('milestone');
+  const search = useSearchParams();
+  const [grouping, setGrouping] = useState<'milestone' | 'board'>('milestone');
+  const view = search.get('view') === 'progress' ? 'progress' : grouping;
+  function setView(next: 'milestone' | 'board' | 'progress', epic?: string) {
+    if (view === next && !epic) return;
+    if (next !== 'progress') {
+      setGrouping(next);
+      if (view !== 'progress') return;
+    }
+    const params = new URLSearchParams(search.toString());
+    params.set('tab', 'work');
+    if (next === 'progress') params.set('view', next);
+    else params.delete('view');
+    if (epic) params.set('epic', epic);
+    else params.delete('epic');
+    window.history.replaceState(null, '', '?' + params);
+  }
   const { selectedIssueId, setSelectedIssueId, closeModal } = useIssueModalUrlState();
   const workUrl = `${base}?tab=work`;
   const work = summary?.overview.work ?? [];
@@ -164,10 +182,12 @@ export function ProjectWork({ base, summary, hasForge, forgeBoard, milestoneId, 
                 onClick={() => setView('milestone')}>By milestone</button>
               <button type="button" aria-pressed={view === 'board'} className={cn(segmentItem, view === 'board' && activeSegment)}
                 onClick={() => setView('board')}>Board</button>
+              <button type="button" aria-pressed={view === 'progress'} className={cn(segmentItem, view === 'progress' && activeSegment)}
+                onClick={() => setView('progress')}>Progress</button>
             </div>
           )}
         </div>
-        {!forgeBoard && (
+        {!forgeBoard && view !== 'progress' && (
           <div className="flex flex-wrap items-center gap-2 text-[13px] text-collab-400">
             {(waiting || filter !== undefined) && <Link href={workUrl} scroll={false} className="text-blue-400 hover:underline">Show all issues</Link>}
             <span>{visible.length} of {work.length} issues shown</span>
@@ -176,7 +196,11 @@ export function ProjectWork({ base, summary, hasForge, forgeBoard, milestoneId, 
       </div>
       {forgeBoard || (
         <>
-          {view === 'board' ? (
+          {view === 'progress' && summary ? (
+            <ProjectProgress key={summary.project.id} projectId={summary.project.id} base={base}
+              epics={work.filter(issue => issue.type === 'EPIC').reverse()}
+              selected={search.get('epic')} select={epic => setView('progress', epic)} />
+          ) : view === 'board' ? (
             <WorkBoard issues={visible} statuses={summary?.statusDistribution ?? []} milestones={milestones} openIssue={setSelectedIssueId} />
           ) : (
             <div className="mt-2 space-y-2">
@@ -187,7 +211,7 @@ export function ProjectWork({ base, summary, hasForge, forgeBoard, milestoneId, 
               {showUnplanned && <IssueGroup milestone={null} issues={grouped.get(null) ?? []} openIssue={setSelectedIssueId} />}
             </div>
           )}
-          {groups.length === 0 && !showUnplanned && (
+          {view !== 'progress' && groups.length === 0 && !showUnplanned && (
             <p className="py-2 text-collab-400">{waiting ? 'No issues match this waiting filter.' : 'No project issues yet.'}</p>
           )}
           {selectedIssueId && work.some(issue => issue.id === selectedIssueId) && <IssueDetailModal issueId={selectedIssueId} onClose={closeModal} />}
