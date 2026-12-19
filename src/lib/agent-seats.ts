@@ -302,37 +302,36 @@ export const saysNoRoom = (seat: { room: number | null; roomAt: Date | null }, s
   (!!state && state !== 'working') || (seat.room !== null && seat.room <= 0 && !!seat.roomAt && seat.roomAt.getTime() > now.getTime() - ROOM_FRESH_MS);
 
 type RoomSource = RunnerIdentity & RunnerStatus & Figure & {
-  seatId: string; admittedAt: Date; tokens: number; usable: number; legacy: boolean;
+  seatId: string; admittedAt: Date; tokens: number; unexpired: number; usable: number; legacy: boolean;
 };
 
 /** Read all candidates together. Renewals count once, and a revoked token cannot bring back a cached winner.
  * Before a seat's first per-runner report its old figure belongs to the personal runner alone. */
 export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported?: Set<string>) {
-  type SourceRow = RoomSource & { shared: boolean; cached: number | null; cachedProgram: string | null; cachedAt: Date | null };
+  type SourceRow = Omit<RoomSource, 'usable'> & { active: boolean; shared: boolean; cached: number | null; cachedProgram: string | null; cachedAt: Date | null };
   const sources = seatIds.length ? await db.$queryRaw<SourceRow[]>`
     SELECT s.id AS "seatId", r.id, r.name, r.kind, r.state, r."lastSeenAt", r."admittedAt",
       s.room AS cached, s."roomProgram" AS "cachedProgram", s."roomAt" AS "cachedAt",
-      t.tokens, t.usable, f.room, f.program AS "roomProgram", f.at AS "roomAt",
+      EXISTS (SELECT 1 FROM "WorkspaceMember" m WHERE m."workspaceId" = s."workspaceId" AND m."userId" = s."userId" AND m.status) AS active,
+      t.tokens, t.unexpired, f.room, f.program AS "roomProgram", f.at AS "roomAt",
       NOT EXISTS (SELECT 1 FROM "AgentSeatRoom" x WHERE x."seatId" = s.id) AS legacy,
       EXISTS (SELECT 1 FROM "AgentSeatRoom" x WHERE x."seatId" = s.id AND x."runnerId" <> r.id) AS shared
     FROM "AgentSeat" s JOIN "AgentRunner" r ON r."workspaceId" = s."workspaceId"
       AND (r."ownerId" = s."ownerId" OR r.kind = 'company') AND r."removedAt" IS NULL
     LEFT JOIN "AgentSeatRoom" f ON f."seatId" = s.id AND f."runnerId" = r.id
     CROSS JOIN LATERAL (
-      SELECT count(*)::int AS tokens, (count(*) FILTER (WHERE a."tokenExpiresAt" > ${now} AND EXISTS (
-        SELECT 1 FROM "WorkspaceMember" m WHERE m."workspaceId" = a."workspaceId" AND m."userId" = a."userId" AND m.status
-      ) AND NOT EXISTS (
+      SELECT count(*)::int AS tokens, (count(*) FILTER (WHERE a."tokenExpiresAt" > ${now} AND NOT EXISTS (
         SELECT 1 FROM "AppToken" n WHERE r."trialSeatId" IS NULL
           AND n."runnerId" = a."runnerId" AND n."userId" = a."userId" AND n."workspaceId" = a."workspaceId"
           AND n."createdAt" > a."createdAt" AND n."createdAt" >= a."tokenExpiresAt"
-      )))::int AS usable
+      )))::int AS unexpired
       FROM "AppToken" a WHERE a."userId" = s."userId" AND a."workspaceId" = s."workspaceId" AND a."runnerId" = r.id AND NOT a."isRevoked"
     ) t
     WHERE s.id = ANY(${seatIds}) AND s."byRunner" AND s."retiredAt" IS NULL AND s."ownerId" IS NOT NULL
       AND (r.kind = 'person' OR t.tokens > 0)
     ORDER BY f.at DESC NULLS LAST, r."admittedAt" DESC, r.id` : [];
   const rows = new Map(seatIds.map(id => [id, [] as RoomSource[]]));
-  for (const { shared, cached, cachedAt, cachedProgram, ...row } of sources) {
+  for (const { active, shared, cached, cachedAt, cachedProgram, ...row } of sources) {
     if (row.kind === 'person' && row.legacy) {
       row.room = cached;
       row.roomAt = cachedAt;
@@ -343,7 +342,8 @@ export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported
       // deadline. A newly submitted figure always has its own clock.
       row.roomAt = cachedAt;
     }
-    rows.get(row.seatId)!.push(row);
+    // An inactive account keeps its holder status but cannot supply capacity.
+    rows.get(row.seatId)!.push({ ...row, usable: active ? row.unexpired : 0 });
   }
   return rows;
 }
@@ -352,7 +352,7 @@ export async function runnerRooms(db: DB, seatIds: string[], now: Date, reported
  * remain visible in seatRunners but cannot make a seat shared. */
 function personalRoom(rows: RoomSource[]) {
   const [row, other] = rows.filter(source => source.kind === 'person' || source.usable);
-  return !other && row?.kind === 'person' && (row.usable || !row.tokens) ? row : null;
+  return !other && row?.kind === 'person' && (row.usable || !row.tokens || (row.unexpired && row.room === 0)) ? row : null;
 }
 
 export function runnerRoom(source: RoomSource, now: Date): SeatRoom {
