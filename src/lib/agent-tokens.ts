@@ -85,8 +85,9 @@ const ordinaryExpired = (now: Date) => Prisma.sql`EXISTS (
     ))
 )`;
 
-async function hasLiveToken(tx: Prisma.TransactionClient, appId: string, workspaceId: string, userId: string, issuingForRunner = false) {
+async function hasLiveToken(tx: Prisma.TransactionClient, appId: string, workspaceId: string, userId: string, issuingForRunner = false, observe?: (at: Date) => void) {
   const now = new Date();
+  observe?.(now);
   // Manual tokens need only the deadline check. Runner issuance goes straight to the account-wide renewal check.
   if (!issuingForRunner) {
     const candidate = await tx.appToken.findFirst({
@@ -162,6 +163,7 @@ export async function createAgentToken<S = undefined>(input: {
   mint?: boolean;
   /** The runner this token is fetched by (src/lib/agent-runners.ts). */
   runnerId?: string;
+  observeValidity?: (at: Date) => void;
   checkRenewal?: (seat: S | undefined, issuedAt: Date, written?: { tx: Prisma.TransactionClient; tokenId: string; auditId: string }) => Promise<Date | undefined>;
   /** With `seat`: the person a seat made here belongs to, decided on with the account's live seat's. */
   seatOwnerId?: string | null;
@@ -202,7 +204,7 @@ export async function createAgentToken<S = undefined>(input: {
     const membership = await tx.workspaceMember.findUnique({
       where: { userId_workspaceId: { userId: account.id, workspaceId: input.workspaceId } }, select: { status: true },
     });
-    const live = await hasLiveToken(tx, app.id, input.workspaceId, account.id, !!input.runnerId);
+    const live = await hasLiveToken(tx, app.id, input.workspaceId, account.id, !!input.runnerId, input.observeValidity);
     if (!membership?.status) {
       // Switched off or removed while tokens were still usable: minting must not make those work again.
       // A runner's ask never switches an agent back on, with or without tokens: that takes a person who manages them.
