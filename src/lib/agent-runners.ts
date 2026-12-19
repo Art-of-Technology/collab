@@ -652,7 +652,7 @@ const usableAt = (token: { tokenExpiresAt: Date | null; unavailable?: boolean; a
   token.active !== false && !token.unavailable && token.tokenExpiresAt !== null && token.tokenExpiresAt > now;
 
 /**
- * Report the runner with the newest usable token for each seat account. Its renewal may still be in transit.
+ * Report the runner with the newest unexpired token for each seat account. Its renewal may still be in transit.
  * Omit accounts with no unrevoked runner tokens.
  */
 export async function fetchedBy(db: DB, userIds: string[]): Promise<Map<string, SeatTokenState>> {
