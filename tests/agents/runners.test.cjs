@@ -1559,7 +1559,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     let writes = 0, interrupt = lost;
     const client = prisma.$extends({ query: { async $executeRaw({ args, query }) {
       const count = await query(args);
-      if (args.sql.includes("details - 'pending'")) {
+      if (args.sql.includes("'{pending,ready}'")) {
         writes++;
         await active(false);
         await prisma.appToken.update({ where: { id: held.tokenId }, data: { isRevoked: true, revokedAt: new Date() } });
@@ -1586,7 +1586,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     let now = deadline - 1;
     const client = prisma.$extends({ query: { async $executeRaw({ args, query }) {
       const count = await query(args);
-      if (args.sql.includes("details - 'pending'")) now = deadline;
+      if (args.sql.includes("'{pending,ready}'")) now = deadline;
       return count;
     } } });
     const timed = loadRunners(class extends Date { constructor(value = now) { super(value); } }, tokens, client);
@@ -1645,6 +1645,28 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     }
     assert.equal(reported, later);
     assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } })).state, later ? 'working' : 'paused');
+  });
+
+  await t.test('renewal before the state check consumes a recovered pause only once', async t => {
+    const { credential, runnerId, tokenId, start } = await trialAtCheckout(t);
+    t.after(() => setTrialOwnerActive(true));
+    await start();
+    await runners.fetchSeats(credential, [tokenId], { state: 'working' });
+    await setTrialOwnerActive(false);
+    let renewed;
+    const client = loadRunners(Date, { createAgentToken: async input => {
+      const replacement = await tokens.createAgentToken(input);
+      if (!renewed) {
+        renewed = replacement.id;
+        assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } })).state, 'working');
+        await runners.renewRunnerTokens({ workspaceId: 'lv', actorId: lvAdmin, runnerId });
+      }
+      return replacement;
+    } });
+    const reply = await afterRead(prisma.agentSeat, 'findMany', () => setTrialOwnerActive(true),
+      () => client.fetchSeats(credential, [], { state: 'paused' }));
+    assert.ok(renewed && reply.seats[0].tokenId && reply.seats[0].tokenId !== renewed);
+    assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } })).state, 'working');
   });
 
   await t.test('an empty selection followed by a failed trial recovery keeps the state', async t => {

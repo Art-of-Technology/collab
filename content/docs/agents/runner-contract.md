@@ -604,7 +604,7 @@ Check `refused` for the IDs of seats whose figures Collab skipped. A personal, c
 
 An accepted state change applies to every eligible seat. For a seat listed in both `seats` and `refused`, Collab keeps its saved figure. Its reassignment waits continue if the state is unchanged or the seat still has no room after the change.
 
-Collab checks the connection before saving the report. If the token expires or is revoked, or if the seat account becomes inactive, the final reply may omit the token or seat. Collab keeps the state and figures it already accepted.
+For personal, company and unused trial runners, Collab checks the connection when it selects the seat for the report. Later token expiry or revocation alone does not cancel that reading. Collab refuses figures for seats that could not connect then or have since changed, lost eligibility or had their account deactivated. One qualifying seat is enough to accept the runner state. If none qualify, the previous state stays. Collab checks delivery separately and never returns a lost token.
 
 For a one-seat trial, report room only for the selected seat before checkout. After checkout, Collab refuses new figures even if it still returns the seat. If the trial needs to reconnect, Collab can accept a new `state` when the connection recovers during the same call.
 
