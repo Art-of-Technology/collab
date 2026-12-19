@@ -383,11 +383,11 @@ export function bestRoom(sources: RoomSource[], now: Date) {
 export const contributes = (room: ReturnType<typeof seatRoom>, roomAt?: Date | null) =>
   room.kind === 'room' || (room.kind === 'unknown' && !!(room.live || roomAt));
 
-export type LossChecks = Map<string, { latest?: { action: string; createdAt: Date }; observed?: Parameters<typeof bestRoom>[0]; withdrawn?: Set<string> }>;
+export type LossChecks = Map<string, { latest?: { action: string; createdAt: Date }; observed?: Parameters<typeof bestRoom>[0] }>;
 
 export async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now: Date, history: Prisma.Sql, retired: Prisma.Sql) {
-  const cutoffs = Array.from(checks, ([id, { latest, observed, withdrawn }]) =>
-    Prisma.sql`(${id}, ${latest?.createdAt ?? null}::timestamp, ${latest?.action === 'agent_seat.no_room'}::boolean, ${!!observed}::boolean, ${withdrawn ? [...withdrawn] : []}::text[])`);
+  const cutoffs = Array.from(checks, ([id, { latest, observed }]) =>
+    Prisma.sql`(${id}, ${latest?.createdAt ?? null}::timestamp, ${latest?.action === 'agent_seat.no_room'}::boolean, ${!!observed}::boolean)`);
   const losses = cutoffs.length ? await tx.$queryRaw<{
     seatId: string; id: string; at: Date; state: string | null; statusAt: Date; peerRoom: number | null;
     lastSeenAt: Date | null; room: number | null; roomAt: Date | null;
@@ -406,11 +406,11 @@ export async function roomLosses(tx: Prisma.TransactionClient, checks: LossCheck
               AND r."lastSeenAt" <= LEAST(t."revokedAt", t."tokenExpiresAt") THEN r."lastSeenAt" END) END AS contact,
         range_agg(tsrange(began, LEAST(t."revokedAt", t."tokenExpiresAt"), '[]'))
           OVER (PARTITION BY s.id, r.id) AS coverage
-      FROM (VALUES ${Prisma.join(cutoffs)}) cutoff(id, since, waiting, observed, withdrawn)
+      FROM (VALUES ${Prisma.join(cutoffs)}) cutoff(id, since, waiting, observed)
       JOIN "AgentSeat" s ON s.id = cutoff.id
       JOIN "AppToken" t ON t."userId" = s."userId" AND t."workspaceId" = s."workspaceId"
-      CROSS JOIN LATERAL (SELECT CASE WHEN t.id = ANY(cutoff.withdrawn)
-        THEN LEAST(t."createdAt", t."revokedAt") ELSE t."createdAt" END AS began) start_time
+      -- A confirmed connection can end before its issuer clock. Bound only that interval at its own revocation.
+      CROSS JOIN LATERAL (SELECT LEAST(t."createdAt", t."revokedAt") AS began) start_time
       JOIN "AgentRunner" r ON r.id = t."runnerId" AND r."workspaceId" = s."workspaceId"
         AND (r.kind = 'company' OR r."ownerId" = s."ownerId")
         AND (r."trialSeatId" IS NULL OR (r."trialUsedAt" IS NULL AND r."trialSeatId" = s.id AND NOT ${retired}))
