@@ -179,10 +179,12 @@ const connectionStart = (token: Prisma.Sql) => Prisma.sql`JOIN LATERAL (
   SELECT LEAST(${token}."createdAt", ${token}."revokedAt", MAX(LEAST(b."revokedAt", b."tokenExpiresAt"))) AS began
   FROM "AppToken" b JOIN "AppAuditLog" a ON a."workspaceId" = b."workspaceId" AND a.action = 'agent_token.created'
     AND a.details->>'tokenId' = ${token}.id AND a.details->'renewal'->>'tokenId' = b.id
+  JOIN "AgentRunner" linked ON linked.id = b."runnerId" AND linked."workspaceId" = b."workspaceId"
   WHERE b."runnerId" = ${token}."runnerId" AND b."userId" = ${token}."userId" AND b."workspaceId" = ${token}."workspaceId"
     AND LEAST(b."revokedAt", b."tokenExpiresAt") < ${token}."createdAt"
-    AND a.details->'renewal'->>'reported' = 'true'
-    AND ((b."isRevoked" AND b."revokedAt" < b."tokenExpiresAt") OR a.details->'renewal'->>'held' = 'true')
+    AND (linked."trialSeatId" IS NOT NULL OR a.details->'renewal'->>'reported' = 'true')
+    AND ((b."isRevoked" AND b."revokedAt" < b."tokenExpiresAt")
+      OR (linked."trialSeatId" IS NULL AND a.details->'renewal'->>'held' = 'true'))
     AND NOT ${unconfirmedToken(Prisma.sql`b.id`)}
 ) start_time`;
 

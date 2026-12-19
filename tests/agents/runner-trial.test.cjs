@@ -1400,6 +1400,27 @@ test('one seat for a company trial', async t => {
     await checkDeadlines(seat, at(12), at(14));
   });
 
+  await t.test('a trial keeps room when its predecessor retires before the renewal timestamp', async t => {
+    const { seat, personal, pool, input } = await sharedSeat(t, 'trial clock skew', true);
+    cleanupRunner(t, pool);
+    const { service, issuer, at, setMinute } = timedRunners();
+    const zero = { rooms: [{ ...room(seat), room: 0 }] }, report = { rooms: [room(seat)] };
+    const [owner] = (await fetchFor(service, personal, [], zero)).seats;
+    setMinute(0.5);
+    const [first] = (await fetchFor(service, pool, [], report)).seats;
+    setMinute(1);
+    await fetchFor(service, pool, [first.tokenId], report);
+    setMinute(60.5 / 60);
+    const [renewal] = (await fetchFor(service, pool)).seats;
+    setMinute(60.4 / 60);
+    assert.equal(await issuer.revokeAgentToken({ ...input, tokenId: first.tokenId }), true);
+    setMinute(3);
+    assert.equal(await issuer.revokeAgentToken({ ...input, tokenId: renewal.tokenId }), true);
+    setMinute(4);
+    await fetchFor(service, personal, [owner.tokenId], zero);
+    await checkDeadlines(seat, at(3), at(4));
+  });
+
   for (const trial of [true, false]) for (const gap of [false, true]) for (const denied of trial && gap ? [false, true] : [false]) await t.test(
     `a ${trial ? 'trial' : 'company runner'} counts successive renewals only while connected (gap ${gap})${denied ? ' after a refused report' : ''}`, async t => {
     const { seat, personal, pool, input } = await sharedSeat(t, `overlapping renewals ${trial} ${gap} ${denied}`, trial);
