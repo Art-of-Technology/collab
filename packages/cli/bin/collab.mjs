@@ -94,6 +94,7 @@ function schemaFor(names) {
 }
 const raw = text => ({ [RAW_OUTPUT]: text });
 const terminalHelp = options => Boolean(process.stdout.isTTY) && !options.json;
+const waitDescription = spec => spec.wait === 'optional' ? 'without it the command reads once' : 'default 30';
 const constraintText = rule => [
   rule?.enum && `values: ${rule.enum.join(', ')}`,
   rule?.minimum !== undefined && `minimum ${rule.minimum}`,
@@ -113,7 +114,7 @@ function humanFlagLines(name, spec) {
     yes: ['', 'Confirm the action (a --dry-run preview does not need it where supported)'],
     'dry-run': ['', 'Print what would be sent without sending it'],
     all: ['', 'Fetch every page (at most 100 pages / 10,000 items)'],
-    'wait-seconds': ['INTEGER', `Wait 1 to ${spec.waitMax ?? 60} seconds (default 30)`],
+    'wait-seconds': ['INTEGER', `Wait 1 to ${spec.waitMax ?? 60} seconds (${waitDescription(spec)})`],
   };
   const globalDetails = {
     url: ['URL', 'Server origin (global)'],
@@ -169,17 +170,21 @@ function humanRequiredLines(spec) {
   return lines;
 }
 function humanLimitLines(name, spec) {
+  const accepted = new Set(commandOptions(name, spec));
   const lines = [];
   for (const [key, rule] of Object.entries(spec.constraints || {})) {
     const text = constraintText(rule);
     if (text) lines.push(`  --${flagName(key)}: ${text}`);
   }
-  if (spec.wait) lines.push(`  --wait-seconds: 1 to ${spec.waitMax ?? 60} seconds (default 30)`);
+  if (spec.wait) lines.push(`  --wait-seconds: 1 to ${spec.waitMax ?? 60} seconds (${waitDescription(spec)})`);
   lines.push('  --timeout: 1 to 120 seconds (default 30)');
-  lines.push('  --input and text files: at most 1 MiB, read within 30 seconds');
+  if (accepted.has('input')) lines.push('  --input: at most 1 MiB, read within 30 seconds');
+  if ([...accepted].some(option => option.endsWith('-file') && Object.hasOwn(spec.fields, option.slice(0, -5)))) lines.push('  Text files: at most 1 MiB, read within 30 seconds');
   if (name === 'issues attach') lines.push('  --file: at most 5 MiB');
-  if (['limit', 'page', 'offset'].some(key => Object.hasOwn(spec.query, key))) lines.push('  --limit: 1 to 100; --page: at least 1; --offset: at least 0');
-  if (spec.pagination) lines.push('  --all: at most 100 pages / 10,000 items');
+  for (const [key, limit] of Object.entries({ limit: '1 to 100', page: 'at least 1', offset: 'at least 0' })) {
+    if (accepted.has(key) && !spec.constraints?.[key]) lines.push(`  --${key}: ${limit}`);
+  }
+  if (accepted.has('all')) lines.push('  --all: at most 100 pages / 10,000 items');
   return lines;
 }
 function humanCommandHelp(name, spec) {
@@ -193,7 +198,7 @@ function humanCommandHelp(name, spec) {
 }
 function humanRootHelp() {
   const groups = new Map();
-  for (const name of Object.keys(commands)) {
+  for (const name of [...Object.keys(commands), ...Object.keys(workerCommands), ...Object.keys(coordinatorCommands)]) {
     const [first, ...rest] = name.split(' ');
     if (!groups.has(first)) groups.set(first, []);
     groups.get(first).push(rest.length ? rest.join(' ') : first);
@@ -223,8 +228,8 @@ function humanSimpleHelp(name, description, options) {
 function resolveHelpTarget(tokens) {
   if (!tokens.length) return null;
   const two = tokens.slice(0, 2).join(' ');
-  if (tokens.length === 2 && commands[two]) return { kind: 'api', name: two, spec: commands[two] };
-  if (tokens.length === 1 && commands[tokens[0]]) return { kind: 'api', name: tokens[0], spec: commands[tokens[0]] };
+  if (tokens.length === 2 && Object.hasOwn(commands, two)) return { kind: 'api', name: two, spec: commands[two] };
+  if (tokens.length === 1 && Object.hasOwn(commands, tokens[0])) return { kind: 'api', name: tokens[0], spec: commands[tokens[0]] };
   const joined = tokens.join(' ');
   if (Object.hasOwn(workerCommands, joined)) return { kind: 'service', name: joined };
   if (Object.hasOwn(coordinatorCommands, joined)) return { kind: 'service', name: joined };
@@ -283,9 +288,12 @@ async function update() {
 }
 async function main() {
   const { words, options, rest } = parse(process.argv.slice(2));
-  const name = commands[words[0]] ? words[0] : words.slice(0, 2).join(' ');
+  const name = Object.hasOwn(commands, words[0]) ? words[0] : words.slice(0, 2).join(' ');
   if (rest && name !== 'seat run') throw new CliError('unexpected_arguments', 'Only collab seat run takes arguments after --.');
-  if (options.version && (!words.length || !knownCommandWords.has(words[0]))) return raw(`${cliPackage.version}\n`);
+  if (options.version) {
+    if (!words.length || !knownCommandWords.has(words[0])) return raw(`${cliPackage.version}\n`);
+    throw new CliError('unknown_flag', 'Unsupported option: --version');
+  }
   if (words[0] === 'schema') return schemaFor();
   if (words[0] === 'help') return helpForTokens(words.slice(1), options);
   if (options.help) return words.length ? helpForTokens(words, options) : rootHelp(options);
@@ -364,7 +372,7 @@ async function main() {
     }
     return runWorker(name, options, selected, state.userId);
   }
-  const spec = commands[name];
+  const spec = Object.hasOwn(commands, name) ? commands[name] : undefined;
   if (!spec) throw new CliError('unknown_command', 'Unknown command. Run collab --help.');
   const args = words.slice(name.split(' ').length);
   const parameters = [...spec.path.matchAll(/:(\w+)/g)].map(m => m[1]);

@@ -1163,10 +1163,25 @@ async function fixture(t, handler) {
   // Runs the CLI with stdout attached to a pseudo-terminal, so process.stdout.isTTY is true as it is for a person.
   function runTerminal(args, { env = {} } = {}) {
     if (windows) throw new Error('runTerminal needs a POSIX pseudo-terminal');
-    const command = [executable || process.execPath, ...(executable ? [] : [bin]), ...args]
-      .map(value => `'${String(value).replace(/'/g, "'\\''")}'`).join(' ');
-    const scriptArgs = process.platform === 'linux' ? ['-q', '-e', '-c', command, '/dev/null'] : ['-q', '/dev/null', 'sh', '-c', command];
-    const result = spawnSync('script', scriptArgs, { cwd: dir, env: environment(env), input: '', encoding: 'utf8', timeout: 30000 });
+    const script = `import os, pty, subprocess, sys
+master, slave = pty.openpty()
+proc = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=slave, stderr=slave, close_fds=True)
+os.close(slave)
+data = bytearray()
+while True:
+    try:
+        chunk = os.read(master, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    data.extend(chunk)
+os.close(master)
+code = proc.wait()
+sys.stdout.buffer.write(data)
+sys.exit(code)`;
+    const result = spawnSync('python3', ['-c', script, executable || process.execPath, ...(executable ? [] : [bin]), ...args],
+      { cwd: dir, env: environment(env), stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 30000 });
     return { code: result.status, output: (result.stdout || '').replace(/\r/g, ''), stderr: result.stderr || '' };
   }
   return { run, runTerminal, dir, calls, url };
@@ -1201,17 +1216,21 @@ test('help and version work offline and respect command boundaries', async t => 
     assert.equal(result.stdout, `${version}\n`);
   }
   // --version belongs to the top level only: a command still rejects it, and existing argument errors keep their codes.
-  for (const args of [['issues', 'create', '--version'], ['seat', 'show', '--version'], ['whoami', '--version']]) {
+  for (const args of [['issues', 'create', '--version'], ['seat', 'show', '--version'], ['whoami', '--version'],
+    ['schema', '--version'], ['help', 'issues', 'create', '--version'], ['issues', 'create', '--help', '--version']]) {
     const result = await f.run(args);
     assert.equal(result.code, 2, args.join(' '));
     assert.equal(result.error.error, 'unknown_flag', args.join(' '));
+    assert.equal(result.stdout, '', args.join(' '));
   }
   assert.equal((await f.run(['--help=true'])).error.error, 'invalid_option');
   assert.equal((await f.run(['issues', 'create', '--help', '--', 'extra'])).error.error, 'unexpected_arguments');
   assert.equal((await f.run(['issues', 'create', 'help'])).error.error, 'invalid_identifier');
 
   // Unknown command help is unknown_command with exit 2, nothing on stdout and no request sent.
-  for (const args of [['nope', '--help'], ['help', 'nope'], ['help', 'issues', 'missing'], ['issues', '--help']]) {
+  const unknownHelp = [['nope', '--help'], ['help', 'nope'], ['help', 'issues', 'missing'], ['issues', '--help']];
+  for (const name of ['constructor', 'toString', '__proto__']) unknownHelp.push([name, '--help'], ['help', name]);
+  for (const args of unknownHelp) {
     const result = await f.run(args);
     assert.equal(result.code, 2, args.join(' '));
     assert.equal(result.error.error, 'unknown_command', args.join(' '));
@@ -1243,8 +1262,12 @@ test('help and version work offline and respect command boundaries', async t => 
     assert.match(root.output, /collab <command> --help/);
     assert.match(root.output, /collab schema/);
     assert.match(root.output, /^  issues\s+list/m);
+    assert.match(root.output, /^  worker\s+.*setup/m);
+    assert.match(root.output, /^  coordinator\s+.*setup/m);
     assert.ok(root.output.length < 12000, `terminal help was ${root.output.length} chars`);
     assert.doesNotMatch(root.output, /"commands":/);
+    assert.equal(f.runTerminal(['worker', 'setup', '--help']).code, 0);
+    assert.equal(f.runTerminal(['coordinator', 'setup', '--help']).code, 0);
 
     const focused = f.runTerminal(['issues', 'create', '--help']);
     const viaHelp = f.runTerminal(['help', 'issues', 'create']);
@@ -1261,6 +1284,22 @@ test('help and version work offline and respect command boundaries', async t => 
     assert.match(focused.output, /--input/);
     assert.match(focused.output, /--dry-run/);
     assert.doesNotMatch(focused.output, /projects list|reports timeline|"commands":/);
+
+    const search = f.runTerminal(['search', '--help']);
+    assert.equal(search.code, 0, search.stderr);
+    assert.match(search.output, /maximum 50/);
+    assert.doesNotMatch(search.output, /--limit: 1 to 100|--page\b|--input\b/);
+    const attach = f.runTerminal(['issues', 'attach', '--help']);
+    assert.equal(attach.code, 0, attach.stderr);
+    assert.doesNotMatch(attach.output, /--input\b/);
+    assert.match(attach.output, /5 MiB/);
+    for (const args of [['live', '--help'], ['seat', 'inbox', '--help']]) {
+      const optionalWait = f.runTerminal(args);
+      assert.equal(optionalWait.code, 0, optionalWait.stderr);
+      assert.match(optionalWait.output, /without it the command reads once/);
+      assert.doesNotMatch(optionalWait.output, /--wait-seconds[^\n]*default 30/);
+    }
+    assert.match(f.runTerminal(['inbox', 'wait', '--help']).output, /--wait-seconds[^\n]*default 30/);
 
     const jsonInTerminal = f.runTerminal(['--help', '--json']);
     assert.equal(jsonInTerminal.code, 0, jsonInTerminal.stderr);
