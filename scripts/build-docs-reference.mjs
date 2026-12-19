@@ -7,7 +7,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { commands, flagName } from '../packages/cli/src/commands.mjs';
+import { commands, commandOptions, flagName } from '../packages/cli/src/commands.mjs';
 import { loadTs } from './load-ts.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -50,6 +50,28 @@ export function cliCommandsPage(table_ = commands) {
         spec.defaultDescriptions?.[field] && `default: ${spec.defaultDescriptions[field]}`,
       ])]);
       if (spec.wait) rows.push(['`--wait-seconds`', 'integer', `1 to ${spec.waitMax ?? 60} seconds, ${spec.wait === 'optional' ? 'without it the command reads once' : 'default 30'}. A wait only reads; an empty wait returns \`timedOut: true\``]);
+      const shown = new Set([...Object.keys(options).map(flagName), ...(spec.wait ? ['wait-seconds'] : [])]);
+      const globalRows = {
+        url: ['URL', 'global: server origin'],
+        profile: ['NAME', 'global: saved login profile (default `default`)'],
+        workspace: ['ID', 'global: workspace override'],
+        project: ['ID', 'global: project override where the command takes one'],
+        timeout: ['SECONDS', 'global: per-request timeout, 1 to 120 (default 30)'],
+        json: ['boolean', 'global: JSON output (accepted for compatibility)'],
+      };
+      for (const option of commandOptions(name, spec)) {
+        if (shown.has(option)) continue;
+        shown.add(option);
+        let type, detailsText;
+        if (option === 'input') { type = 'FILE|-'; detailsText = 'JSON body; at most 1 MiB (stdin with `-`)'; }
+        else if (option === 'yes') { type = 'boolean'; detailsText = spec.method === 'DELETE' ? 'confirm the deletion' : 'apply the setup'; }
+        else if (option === 'dry-run') { type = 'boolean'; detailsText = 'preview the request without sending it'; }
+        else if (option === 'all') { type = 'boolean'; detailsText = 'fetch every page; at most 100 pages / 10,000 items'; }
+        else if (option.endsWith('-file') && Object.hasOwn(spec.fields, option.slice(0, -5))) { type = 'FILE|-'; detailsText = `text for \`--${option.slice(0, -5)}\` (stdin with \`-\`)`; }
+        else if (globalRows[option]) [type, detailsText] = globalRows[option];
+        else { type = 'string'; detailsText = 'accepted option'; }
+        rows.push([`\`--${option}\``, type, detailsText]);
+      }
       lines.push(
         '', `### \`collab ${name}\``,
         '', spec.seatRun ? 'Writes: it checks issues out and closes runs.' : spec.method === 'GET' ? 'Reads.' : remove ? 'Deletes. Needs `--yes`.' : 'Writes.',
