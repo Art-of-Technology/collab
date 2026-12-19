@@ -1160,9 +1160,11 @@ test('one seat for a company trial', async t => {
     await checkDeadlines(seat, at(3), at(4));
   });
 
-  for (const trial of [true, false]) for (const gap of [false, true]) for (const denied of trial && gap ? [false, true] : [false]) await t.test(
-    `a ${trial ? 'trial' : 'company runner'} counts successive renewals only while connected (gap ${gap})${denied ? ' after a refused report' : ''}`, async t => {
-    const { seat, personal, pool, input } = await sharedSeat(t, `overlapping renewals ${trial} ${gap} ${denied}`, trial);
+  for (const [trial, gap, report] of [
+    [true, false], [true, true], [true, true, 'refused'], [false, false], [false, true], [false, false, 'held'],
+  ]) await t.test(
+    `a ${trial ? 'trial' : 'company runner'} counts successive renewals only while connected (gap ${gap})${report ? ` after a ${report} report` : ''}`, async t => {
+    const { seat, personal, pool, input } = await sharedSeat(t, t.name, trial);
     const { service, issuer, at, setMinute } = timedRunners();
     const { seats: [owner] } = await fetchFor(service, personal, [], { rooms: [{ ...room(seat), room: 0 }] });
     setMinute(1);
@@ -1176,12 +1178,13 @@ test('one seat for a company trial', async t => {
       const [next] = (await fetchFor(service, pool)).seats;
       assert.ok(next.token && next.tokenId !== held.tokenId);
       setMinute(minute + 0.1);
+      if (report === 'held') await fetchFor(service, pool, [next.tokenId], { rooms: [room(seat)] });
       if (!gap || minute === 1.6) assert.equal(await issuer.revokeAgentToken({ ...input, tokenId: held.tokenId }), true);
       held = next;
     }
     setMinute(5);
     assert.equal(await issuer.revokeAgentToken({ ...input, tokenId: held.tokenId }), true);
-    if (denied) {
+    if (report === 'refused') {
       setMinute(5.5);
       assert.equal(await issuer.revokeAgentToken({ ...input, tokenId: owner.tokenId }), true);
       setMinute(6);
@@ -1189,7 +1192,10 @@ test('one seat for a company trial', async t => {
       assert.equal(reply.seats[0].problem, 'paused');
     }
     setMinute(7);
-    await service.runnerGoodbye(pool.credential);
+    if (report === 'held') {
+      cleanupRunner(t, pool);
+      await interruptDelivery(pool, () => fetchFor(service, pool));
+    } else await service.runnerGoodbye(pool.credential);
     await checkDeadlines(seat, at(gap ? 1.1 : 5), at(7));
   });
 

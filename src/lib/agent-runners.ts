@@ -1129,7 +1129,7 @@ export async function fetchSeats(credential: string, have: string[],
         ? !held.trialUsedAt || answer.length > 0
         : seats.length > 0 || notStored.length > 0);
       // A workspace seat can still be eligible after its checked-out run's project was archived.
-      const trial = trialSeatId && held.trialUsedAt && report.state && connected.size
+      const trial = trialSeatId && held.trialUsedAt && report.state && !denied && seats.length
         ? await trialDelivery(tx, runner.id, trialSeatId, seats[0]) : undefined;
       const requested = denied || (trial && !trial.deliver && !trial.expired) ? undefined : report.state;
       const state = trial?.expired ? undefined : requested;

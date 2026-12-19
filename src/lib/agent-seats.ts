@@ -445,7 +445,8 @@ export async function roomLosses(tx: Prisma.TransactionClient, checks: LossCheck
             AND a.action = 'agent_token.created' AND a.details->>'tokenId' = t.id AND p."runnerId" = t."runnerId"
             AND p."workspaceId" = t."workspaceId" AND p."userId" = t."userId" AND NOT (a.details ? 'peerRecovery')
             AND NOT (a.details->'renewal' ? 'reported') AND LEAST(p."revokedAt", p."tokenExpiresAt") BETWEEN t."createdAt" AND ${now}
-            AND GREATEST(r."updatedAt", f.at) <= LEAST(p."revokedAt", p."tokenExpiresAt")
+            AND (t."isRevoked" OR t."updatedAt" = t."createdAt")
+            AND GREATEST(r."updatedAt", f.at) <= t."createdAt"
         ))
         AND began <= ${now} AND LEAST(t."revokedAt", t."tokenExpiresAt") >= began
         AND (cutoff.since IS NULL OR LEAST(t."revokedAt", t."tokenExpiresAt") >= LEAST(cutoff.since, GREATEST(r."lastSeenAt", r."updatedAt", f.at)))

@@ -1255,14 +1255,20 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
     assert.equal(attempts, 0);
   });
 
+  const archive = isArchived => prisma.project.update({ where: { id: project }, data: { isArchived } });
+  const workspaceTrial = async t => {
+    const scope = projectId => prisma.agentSeat.update({ where: { id: ada.id }, data: { projectId } });
+    await scope(null);
+    t.after(() => scope(project));
+    const trial = await trialAtCheckout(t);
+    const { run } = await trial.start();
+    const { updatedAt, trialUsedAt } = await prisma.agentRunner.update({ where: { id: trial.runnerId }, data: { state: 'working' } });
+    return { ...trial, run, updatedAt, trialUsedAt };
+  };
+
   for (const keep of [true, false]) for (const restore of [false, true]) await t.test(
     `an archived run blocks a pause in the ${keep ? 'held' : 'new'} trial reply${restore ? ' after restoration' : ''}`, async t => {
-    await prisma.agentSeat.update({ where: { id: ada.id }, data: { projectId: null } });
-    t.after(() => prisma.agentSeat.update({ where: { id: ada.id }, data: { projectId: project } }));
-    const { credential, runnerId, tokenId, start } = await trialAtCheckout(t);
-    await start();
-    await prisma.agentRunner.update({ where: { id: runnerId }, data: { state: 'working' } });
-    const archive = isArchived => prisma.project.update({ where: { id: project }, data: { isArchived } });
+    const { credential, runnerId, tokenId } = await workspaceTrial(t);
     const client = prisma.$extends({ query: { async $queryRaw({ args, query }) {
       const result = await query(args);
       if (args.sql.includes('pg_current_xact_id()')) await archive(true);
@@ -1277,13 +1283,7 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
   });
 
   await t.test("archiving the run's project suspends a workspace-wide trial until the project is restored", async t => {
-    const scope = projectId => prisma.agentSeat.update({ where: { id: ada.id }, data: { projectId } });
-    await scope(null);
-    t.after(() => scope(project));
-    const { runnerId, tokenId, start, refresh, replace } = await trialAtCheckout(t);
-    const { run } = await start();
-    const { trialUsedAt } = await prisma.agentRunner.findUniqueOrThrow({ where: { id: runnerId } });
-    const archive = isArchived => prisma.project.update({ where: { id: project }, data: { isArchived } });
+    const { credential, runnerId, tokenId, run, refresh, replace, updatedAt, trialUsedAt } = await workspaceTrial(t);
     for (const state of ['running', 'waiting']) {
       await prisma.agentRun.update({ where: { id: run.id }, data: { state } });
       await archive(true);
@@ -1294,6 +1294,10 @@ test('runners: a runner is admitted by its code and fetches the tokens of its pe
           assert.deepEqual(answer.seats, [], state);
         }
         assert.equal(await prisma.appToken.count({ where: { runnerId } }), 1);
+        const reply = await afterRead(prisma, '$transaction', () => archive(false),
+          () => runners.fetchSeats(credential, [tokenId], { state: state === 'running' ? 'paused' : 'working' }));
+        assert.equal(reply.seats[0].tokenId, tokenId);
+        assert.equal(await prisma.agentRunner.count({ where: { id: runnerId, state: 'working', updatedAt } }), 1);
       } finally { await archive(false); }
       const [, restored] = await refresh();
       assert.deepEqual(restored.seats.map(s => [s.id, s.ownerId, s.tokenId]), [[ada.id, lvMember, tokenId]]);
