@@ -1173,6 +1173,15 @@ test('one seat for a company trial', async t => {
             details: { path: ['runnerId'], equals: pool.id } }, select: { details: true } });
           assert.equal(records.length, 3);
           assert.ok(records.every(row => !('pending' in row.details)));
+          const delivered = reply.seats.find(row => row.id === pending.id);
+          assert.ok(delivered?.token && delivered.tokenId);
+          assert.ok(!reply.seats.some(row => row.id === reported.id && (row.token || row.tokenId)));
+          assert.ok(records.some(({ details }) => details.tokenId === delivered.tokenId && !details.withdrawn));
+          assert.equal(await prisma.appToken.count({ where: { id: delivered.tokenId, userId: pending.userId,
+            runnerId: pool.id, isRevoked: false, tokenExpiresAt: { gt: at(3.5) } } }), 1);
+          const peer = await prisma.agentRunner.findUniqueOrThrow({ where: { id: owner.id } });
+          assert.equal(peer.state, state);
+          assert.deepEqual(peer.lastSeenAt, at(2.5));
           return;
         }
         assert.ok(!reply.seats.some(row => row.tokenId));

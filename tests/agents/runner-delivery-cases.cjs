@@ -5,7 +5,7 @@ module.exports = async function runnerDeliveryCases(t, {
   ask, post, me, fetchAda, refuses, seatResponse, authenticateToken, goodbyeRoute,
   loadMiddleware, loadRunners, loadTokens, timedMiddleware, matchingDeadlineIssuer, renewalClock,
   afterRead, delayedError, setPendingDeadline, startTimeout, waitsFor,
-  tokens, setTrialOwnerActive, another, lvOwner, project,
+  tokens, setTrialOwnerActive, another, lvOwner, project, pauseAda,
 }, status) {
   await t.test('a renewal that outlasts the held reply still saves the trial report once', async t => {
     const { credential, tokenId, runnerId, refresh } = await trialAtCheckout(t);
@@ -454,7 +454,8 @@ module.exports = async function runnerDeliveryCases(t, {
         constructor(value = now) { super(value); }
         static now() { return now; }
       }
-      const service = loadRunners(Clock, change === 'paused' ? { createAgentToken: async () => ({ error: 'paused' }) } : loadTokens(Clock));
+      const issuer = loadTokens(Clock);
+      const service = loadRunners(Clock, change === 'paused' ? { createAgentToken: input => pauseAda(issuer, input) } : issuer);
       const transact = prisma.$transaction;
       prisma.$transaction = async (operation, ...options) => {
         let report = false;
