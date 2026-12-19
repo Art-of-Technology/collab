@@ -39,7 +39,6 @@ async function retiredTrials(db: DB, runnerIds: string[]) {
   return new Set(rows.map(row => row.id));
 }
 
-// Read retirement, seat ownership and the current lease together. The clock can advance during the read.
 async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: SeatIdentity,
   reply?: { tokenId: string | null; expiresAt: Date | null }) {
   const read = () => db.$queryRaw<{ usedAt: Date | null; leaseUntil: Date | null; userId: string | null; ownerId: string | null; projectId: string | null; role: string | null; customRoleId: string | null; tokenExpiresAt: Date | null }[]>`
@@ -63,7 +62,8 @@ async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: Se
   let [current] = await read();
   let now = new Date();
   if (current?.leaseUntil && current.leaseUntil < now) {
-    if (db === prisma || reply) await db.$executeRaw`
+    // Object.is avoids expanding both Prisma client types.
+    if (Object.is(db, prisma) || reply) await db.$executeRaw`
       SELECT 1 FROM "AgentRun" WHERE "runnerId" = ${runnerId} AND "seatId" = ${seatId}
         AND "endedAt" IS NULL AND state IN ('running', 'waiting') FOR SHARE`;
     [current] = await read();
@@ -770,24 +770,7 @@ export async function revokeProjectRunnerTokens(tx: Prisma.TransactionClient, wo
   return revoked.length;
 }
 
-/**
- * A personal runner can fetch its owner's eligible seats. An ordinary company runner can serve several owners.
- * A trial must pass `trialDelivery` even when it skips minting. `have` lists the IDs of the tokens the runner
- * holds. Never decrypt a stored token to send it again. See docs/design/company-runner/README.md for retry rules.
- *
- * Revoking the agent's last usable token on the Agent tokens page switches it off. An inactive seat account
- * can return `paused` without a token even when the runner lists one in `have`. Only a person who manages
- * agent tokens can make the seat again. A refresh never switches the agent back on.
- *
- * A delayed or lost renewal must leave the held token usable until adoption or expiry. Keep at most two usable
- * tokens per runner and seat. See `adoptRunnerToken` in src/lib/apps/auth-middleware.ts for first use.
- *
- * The ask may carry a `report` (CLB-774): the runner's own state, and per seat the room it has left and the program it
- * would run next. Recheck eligibility under lock before storing a figure with its arrival time. Checkout can
- * commit during the ask, ending room reports while the trial run still needs its token. `refused` lists the seat IDs.
- * Keep `ended` (CLB-779) independent of `markNoRoom` (CLB-780) because a trial can report its program after
- * delivery stops. The first program stored for a run stays. Unknown or ineligible run IDs go under `refusedRuns`.
- */
+/** Delivery retries must not replay the report. See docs/design/company-runner/README.md. */
 export async function fetchSeats(credential: string, have: string[],
   report: { state?: typeof RUNNER_STATES[number]; rooms?: { seat: string; room: number; program: string }[]; ended?: { run: string; program: string }[] } = {}) {
   const refused = () => new HandoffError('runner_refused', 'This runner credential is not accepted', 401);
@@ -809,8 +792,8 @@ export async function fetchSeats(credential: string, have: string[],
   const cutoff = new Date(now.getTime() - 60_000);
   // CLB-1555 records a proven loss before a silent or refused poll replaces the last contact.
   const heartbeat = (db: DB) => {
-    if (company && !trialSeatId && runner.lastSeenAt && 'touchCompanyRunner' in capacity &&
-      typeof capacity.touchCompanyRunner === 'function') return capacity.touchCompanyRunner(db, workspaceId, runner.id, now, cutoff);
+    const touchCompany = company && !trialSeatId && runner.lastSeenAt && Reflect.get(capacity, 'touchCompanyRunner');
+    if (typeof touchCompany === 'function') return touchCompany(db, workspaceId, runner.id, now, cutoff);
     return db.$executeRaw`UPDATE "AgentRunner" SET "lastSeenAt" = ${now} WHERE id = ${runner.id}
       AND "removedAt" IS NULL AND ("lastSeenAt" IS NULL OR "lastSeenAt" < ${cutoff})`;
   };
@@ -846,7 +829,7 @@ export async function fetchSeats(credential: string, have: string[],
     try {
       await db.$executeRaw`UPDATE "AppAuditLog" SET details = details - 'pending' WHERE ${scope} AND details ? 'pending'`;
     } catch (error) {
-      if (db !== prisma) throw error;
+      if (!Object.is(db, prisma)) throw error;
       // Wait out the write before deciding whether only its acknowledgement was lost.
       confirmation = async tx => {
         const rows = await tx.$queryRaw<{ confirmed: boolean }[]>`
@@ -965,7 +948,6 @@ export async function fetchSeats(credential: string, have: string[],
     for (const selected of seats) {
       const { userId, ownerId: seatOwner, projectId, customRoleId, ...details } = selected;
       if (!seatOwner) continue;
-      // Company seats can have different owners.
       const seat = company ? { ...details, ownerId: seatOwner } : details;
       // Even stale ordinary claims affect retries.
       const claimed = held.filter(token => token.userId === userId && have.includes(token.id));
@@ -980,7 +962,6 @@ export async function fetchSeats(credential: string, have: string[],
         continue;
       }
       try {
-        // Attribute company issuance to the seat and runner.
         let peers: Peer[] = [];
         const minted = await createAgentToken({ workspaceId, actorId: ownerId ?? userId, name: seat.name, access: 'write', expiresInDays: RUNNER_TOKEN_DAYS, runnerId: runner.id,
           seat: async (tx, account) => {
@@ -1135,11 +1116,8 @@ export async function fetchSeats(credential: string, have: string[],
   };
   let trial;
   try {
-    // Finished trials still report their program.
     let answer = deliver ? await prepareSeats() : [];
-    // Recheck the runner and owner under lock before saving reports.
     if (capacityReport || report.ended?.length) await prisma.$transaction(async tx => {
-      // Serialize reports for each runner.
       const [held] = await tx.$queryRaw<(Pick<typeof runner, 'trialUsedAt' | 'lastSeenAt' | 'state' | 'updatedAt'> & { xid: string })[]>`
         SELECT "trialUsedAt", "lastSeenAt", state, "updatedAt", pg_current_xact_id()::text AS xid
         FROM "AgentRunner" WHERE "id" = ${runner.id} AND "removedAt" IS NULL FOR UPDATE`;
@@ -1269,7 +1247,7 @@ export async function fetchSeats(credential: string, have: string[],
       if (accepted.size) reportTransaction = held.xid;
     });
     reportTransaction = undefined;
-    // Held tokens skipped mint checks. Recheck each owner and seat, including the trial run below.
+    // Held tokens skipped the mint checks.
     if (!trialSeatId && answer.length) {
       const original = new Map(seats.map(seat => [seat.id, seat]));
       let pending = [...issued.keys()].filter(id => !contributions.has(id));
