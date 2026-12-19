@@ -1243,7 +1243,7 @@ export async function fetchSeats(credential: string, have: string[],
           continue;
         }
         if (pending.length) {
-          // Keep overlapping replies visible until the full eligibility result has arrived.
+          // Cleanup needs this poll's snapshot if the final check fails after confirmation.
           try {
             await prisma.$transaction(async tx => {
               const [row] = await tx.$queryRaw<{ pending: string | null }[]>`
