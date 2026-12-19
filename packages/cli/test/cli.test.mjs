@@ -11,7 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { aclFailureKind, windowsAcl } from '../src/windows-acl.mjs';
-import { commands } from '../src/commands.mjs';
+import { commands, flagName } from '../src/commands.mjs';
 import { watchInbox } from '../src/inbox-watch.mjs';
 import { CliError, request as apiRequest } from '../src/client.mjs';
 import { seatRun } from '../src/seat-run.mjs';
@@ -1138,12 +1138,15 @@ async function fixture(t, handler) {
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const url = `http://127.0.0.1:${server.address().port}`;
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); rmSync(temporary, { recursive: true, force: true }); });
-  function run(args, { input, env = {}, stderrCallback, childCallback } = {}) {
+  function environment(env = {}) {
     const childEnv = { ...process.env };
     for (const key of Object.keys(childEnv)) if (key.toUpperCase().startsWith('COLLAB_')) delete childEnv[key];
     Object.assign(childEnv, { COLLAB_CONFIG_DIR: dir, COLLAB_URL: url, COLLAB_TOKEN: 'synthetic-token', ...env });
     for (const key of Object.keys(childEnv)) if (childEnv[key] === undefined) delete childEnv[key];
-    const child = spawn(executable || process.execPath, [...(executable ? [] : [bin]), ...args], { cwd: dir, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+    return childEnv;
+  }
+  function run(args, { input, env = {}, stderrCallback, childCallback } = {}) {
+    const child = spawn(executable || process.execPath, [...(executable ? [] : [bin]), ...args], { cwd: dir, env: environment(env), stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
     child.stdout.on('data', data => { stdout += data; });
     child.stderr.on('data', data => { stderr += data; stderrCallback?.(stderr); });
@@ -1153,10 +1156,20 @@ async function fixture(t, handler) {
     return once(child, 'close').then(([code, signal]) => {
       clearTimeout(timer);
       const diagnostics = stderr.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line));
-      return { code, signal, stdout, stderr, diagnostics, data: stdout ? JSON.parse(stdout) : undefined, error: diagnostics.find(record => record.error) };
+      let data; try { data = stdout ? JSON.parse(stdout) : undefined; } catch { data = undefined; }
+      return { code, signal, stdout, stderr, diagnostics, data, error: diagnostics.find(record => record.error) };
     });
   }
-  return { run, dir, calls, url };
+  // Runs the CLI with stdout attached to a pseudo-terminal, so process.stdout.isTTY is true as it is for a person.
+  function runTerminal(args, { env = {} } = {}) {
+    if (windows) throw new Error('runTerminal needs a POSIX pseudo-terminal');
+    const command = [executable || process.execPath, ...(executable ? [] : [bin]), ...args]
+      .map(value => `'${String(value).replace(/'/g, "'\\''")}'`).join(' ');
+    const scriptArgs = process.platform === 'linux' ? ['-q', '-e', '-c', command, '/dev/null'] : ['-q', '/dev/null', 'sh', '-c', command];
+    const result = spawnSync('script', scriptArgs, { cwd: dir, env: environment(env), input: '', encoding: 'utf8', timeout: 30000 });
+    return { code: result.status, output: (result.stdout || '').replace(/\r/g, ''), stderr: result.stderr || '' };
+  }
+  return { run, runTerminal, dir, calls, url };
 }
 
 test('update is listed, takes no arguments, and refuses to run the installer outside the installed native executable', { skip: Boolean(executable) }, async t => {
@@ -1175,6 +1188,222 @@ test('schema is offline, machine-readable and includes projects, issues and Note
   assert.equal(result.data.version, JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version);
   assert.equal(result.code, 0); assert.ok(result.data.commands['notes update']); assert.ok(result.data.commands['projects create']); assert.ok(result.data.commands['issues create']);
   assert.equal(f.calls.length, 0); assert.equal(Object.keys(result.data.commands).length, Object.keys(commands).length);
+});
+
+test('help and version work offline and respect command boundaries', async t => {
+  const f = await fixture(t);
+  const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version;
+
+  // --version prints the bare package version and a newline, even with a following positional word.
+  for (const args of [['--version'], ['--version', 'extra']]) {
+    const result = await f.run(args);
+    assert.equal(result.code, 0, `${args.join(' ')}: ${result.stderr}`);
+    assert.equal(result.stdout, `${version}\n`);
+  }
+  // --version belongs to the top level only: a command still rejects it, and existing argument errors keep their codes.
+  for (const args of [['issues', 'create', '--version'], ['seat', 'show', '--version'], ['whoami', '--version']]) {
+    const result = await f.run(args);
+    assert.equal(result.code, 2, args.join(' '));
+    assert.equal(result.error.error, 'unknown_flag', args.join(' '));
+  }
+  assert.equal((await f.run(['--help=true'])).error.error, 'invalid_option');
+  assert.equal((await f.run(['issues', 'create', '--help', '--', 'extra'])).error.error, 'unexpected_arguments');
+  assert.equal((await f.run(['issues', 'create', 'help'])).error.error, 'invalid_identifier');
+
+  // Unknown command help is unknown_command with exit 2, nothing on stdout and no request sent.
+  for (const args of [['nope', '--help'], ['help', 'nope'], ['help', 'issues', 'missing'], ['issues', '--help']]) {
+    const result = await f.run(args);
+    assert.equal(result.code, 2, args.join(' '));
+    assert.equal(result.error.error, 'unknown_command', args.join(' '));
+    assert.equal(result.stdout, '', args.join(' '));
+  }
+
+  // Piped output keeps the existing machine-readable JSON contract; --json selects it explicitly.
+  const schema = (await f.run(['schema'])).data;
+  for (const args of [['--help'], ['--help', '--json'], ['help']]) {
+    const result = await f.run(args);
+    assert.equal(result.code, 0, args.join(' '));
+    assert.deepEqual(result.data, schema, args.join(' '));
+  }
+  const scoped = await f.run(['issues', 'create', '--help']);
+  const scopedByHelp = await f.run(['help', 'issues', 'create']);
+  assert.equal(scoped.code, 0, scoped.stderr);
+  assert.deepEqual(Object.keys(scoped.data.commands), ['issues create']);
+  assert.deepEqual(scopedByHelp.data, scoped.data);
+  assert.ok(scoped.data.commands['issues create'].options.includes('description-file'));
+  assert.ok(scoped.data.commands['issues create'].options.includes('input'));
+  assert.equal(f.calls.length, 0, 'help and version never send a request');
+
+  await t.test('terminal help is concise and scoped to the requested command', { skip: windows }, async () => {
+    const root = f.runTerminal(['--help']);
+    assert.equal(root.code, 0, root.stderr);
+    assert.match(root.output, /^collab \d+\.\d+\.\d+/);
+    assert.match(root.output, /Usage:/);
+    assert.match(root.output, /Commands:/);
+    assert.match(root.output, /collab <command> --help/);
+    assert.match(root.output, /collab schema/);
+    assert.match(root.output, /^  issues\s+list/m);
+    assert.ok(root.output.length < 12000, `terminal help was ${root.output.length} chars`);
+    assert.doesNotMatch(root.output, /"commands":/);
+
+    const focused = f.runTerminal(['issues', 'create', '--help']);
+    const viaHelp = f.runTerminal(['help', 'issues', 'create']);
+    assert.equal(focused.code, 0, focused.stderr);
+    assert.equal(viaHelp.output, focused.output);
+    assert.match(focused.output, /collab issues create/);
+    assert.match(focused.output, /Usage:/);
+    assert.match(focused.output, /Required fields:/);
+    assert.match(focused.output, /--title/);
+    assert.match(focused.output, /--project-id/);
+    assert.match(focused.output, /Known limits:/);
+    assert.match(focused.output, /Supported flags:/);
+    assert.match(focused.output, /--description-file/);
+    assert.match(focused.output, /--input/);
+    assert.match(focused.output, /--dry-run/);
+    assert.doesNotMatch(focused.output, /projects list|reports timeline|"commands":/);
+
+    const jsonInTerminal = f.runTerminal(['--help', '--json']);
+    assert.equal(jsonInTerminal.code, 0, jsonInTerminal.stderr);
+    assert.deepEqual(JSON.parse(jsonInTerminal.output), schema);
+    assert.equal(f.calls.length, 0);
+  });
+});
+
+test('machine-readable discovery covers accepted flags across the registry', async t => {
+  const f = await fixture(t);
+  const schema = (await f.run(['schema'])).data;
+  const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version;
+  assert.equal(schema.name, 'collab');
+  assert.equal(schema.version, version);
+  assert.equal(schema.output, 'JSON on stdout; errors and deletion previews on stderr');
+  assert.deepEqual(schema.globals, ['url', 'profile', 'workspace', 'project', 'timeout', 'json']);
+  assert.equal(schema.input, '--input FILE|- for a JSON body, or named field flags; --content-file/--description-file FILE|- for text');
+  assert.equal(schema.pagination, '--all on issues list, notes list, worklogs list; at most 100 pages');
+  assert.ok(Array.isArray(schema.localCommands));
+  assert.deepEqual(schema.commands.search.requiredQuery, ['query']);
+  assert.equal(schema.commands.search.defaults.mode, 'hybrid');
+  assert.deepEqual(schema.commands.search.defaults, { mode: 'hybrid', limit: 20, offset: 0, maxTokens: 8000 });
+  assert.deepEqual(schema.commands.search.constraints.mode.enum, ['exact', 'keyword', 'semantic', 'hybrid', 'fuzzy']);
+  assert.equal(schema.commands.search.constraints.limit.maximum, 50);
+  assert.deepEqual(schema.commands['context get'].defaults, { maxTokens: 8000 });
+  assert.deepEqual(schema.commands['seat request'].required, ['role', 'title', 'body', 'fromIssue']);
+  assert.equal(Object.keys(schema.commands).length, Object.keys(commands).length);
+
+  const textKeys = ['content', 'description', 'body', 'note', 'ask'];
+  const expectedOptions = (name, spec) => [...new Set([
+    ...schema.globals.filter(key => key !== 'project' || spec.query.projectId || spec.defaultProject),
+    ...Object.keys(spec.fields).map(flagName),
+    ...Object.keys(spec.query).map(flagName),
+    ...(spec.wait ? ['wait-seconds'] : []),
+    ...Object.keys(spec.localOptions || {}).map(flagName),
+    ...(Object.keys(spec.fields).length && name !== 'issues attach' ? ['input'] : []),
+    ...textKeys.filter(key => Object.hasOwn(spec.fields, key)).map(key => `${key}-file`),
+    ...(spec.method === 'DELETE' || spec.setupPreview ? ['yes'] : []),
+    ...(spec.seatRun ? [] : ['dry-run']),
+    ...(spec.pagination ? ['all'] : []),
+  ])];
+  let inputs = 0, dryRuns = 0, confirmations = 0, allPages = 0, fileCommands = 0;
+  for (const [name, spec] of Object.entries(commands)) {
+    const options = schema.commands[name].options;
+    assert.ok(Array.isArray(options), name);
+    assert.equal(new Set(options).size, options.length, `${name} lists an option twice`);
+    assert.deepEqual([...options].sort(), expectedOptions(name, spec).sort(), `${name} options`);
+    if (options.includes('input')) inputs++;
+    if (options.includes('dry-run')) dryRuns++;
+    if (options.includes('yes')) confirmations++;
+    if (options.includes('all')) allPages++;
+    if (options.some(option => option.endsWith('-file'))) fileCommands++;
+  }
+  assert.equal(inputs, 37);
+  assert.equal(dryRuns, 97);
+  assert.equal(confirmations, 6);
+  assert.equal(allPages, 3);
+  assert.equal(fileCommands, 23);
+
+  for (const [name, expected] of [
+    ['issues create', ['description-file', 'input', 'dry-run', 'project', 'workspace', 'json']],
+    ['issues update', ['description-file', 'input', 'dry-run']],
+    ['projects create', ['description-file', 'input', 'dry-run']],
+    ['worklogs add', ['description-file', 'input', 'dry-run']],
+    ['seat request', ['body-file', 'input', 'dry-run', 'project']],
+    ['run ask', ['ask-file', 'input', 'dry-run']],
+    ['run finish', ['ask-file', 'note-file', 'input', 'dry-run']],
+    ['handoffs send', ['content-file', 'input', 'dry-run']],
+    ['notes create', ['content-file', 'input', 'dry-run']],
+    ['issues delete', ['yes', 'dry-run']],
+    ['seat setup', ['yes', 'dry-run']],
+    ['issues list', ['all', 'dry-run', 'project']],
+    ['inbox wait', ['wait-seconds', 'dry-run']],
+  ]) for (const option of expected) assert.ok(schema.commands[name].options.includes(option), `${name} --${option}`);
+  assert.equal(schema.commands['issues attach'].options.includes('input'), false, 'issues attach refuses --input');
+  assert.ok(schema.commands['issues attach'].options.includes('file'));
+  assert.equal(schema.commands['seat run'].options.includes('dry-run'), false, 'seat run refuses --dry-run');
+  assert.equal(schema.commands['issues get'].options.includes('project'), false, 'issues get refuses --project');
+  assert.equal(schema.commands['inbox list'].options.includes('project'), false, 'inbox list refuses --project');
+  assert.equal(schema.commands['issues attach'].options.includes('dry-run'), true);
+  assert.equal(f.calls.length, 0);
+});
+
+test('file inputs and previews keep their validation and send nothing in dry run', async t => {
+  const f = await fixture(t);
+  const description = '## Summary\nRead from stdin ✅\n';
+  const preview = await f.run(['issues', 'create', '--title', 'Stdin issue', '--project-id', 'project-one', '--description-file', '-', '--dry-run'], { input: description });
+  assert.equal(preview.code, 0, preview.stderr);
+  assert.equal(preview.data.dryRun, true);
+  assert.equal(preview.data.method, 'POST');
+  assert.equal(preview.data.body.title, 'Stdin issue');
+  assert.equal(preview.data.body.projectId, 'project-one');
+  assert.equal(preview.data.body.description, description);
+
+  const descriptionFile = path.join(f.dir, 'description.md');
+  writeFileSync(descriptionFile, '## Summary\nRead from a file\n');
+  const filePreview = await f.run(['issues', 'create', '--title', 'File issue', '--project-id', 'project-one', '--description-file', descriptionFile, '--dry-run']);
+  assert.equal(filePreview.code, 0, filePreview.stderr);
+  assert.equal(filePreview.data.body.description, '## Summary\nRead from a file\n');
+  assert.equal(filePreview.data.dryRun, true);
+
+  // Unsupported options stay refused even though the schema lists every accepted option.
+  for (const args of [['issues', 'attach', 'APP-1', '--input', '-'], ['seat', 'run', '--dry-run', '--', process.execPath]]) {
+    const refused = await f.run(args);
+    assert.equal(refused.code, 2, args.join(' '));
+    assert.equal(refused.error.error, 'unknown_flag', args.join(' '));
+  }
+  const descriptionFlagMissing = await f.run(['issues', 'create', '--description-file', descriptionFile, '--dry-run']);
+  assert.equal(descriptionFlagMissing.code, 2);
+  assert.equal(descriptionFlagMissing.error.error, 'required_field');
+
+  // seat request refuses project through --input and accepts it as --project.
+  const requestBody = { project: 'OTHER', role: 'developer', title: 'Fix', body: 'Text', fromIssue: 'APP-1' };
+  const refusedProject = await f.run(['seat', 'request', '--input', '-'], { input: JSON.stringify(requestBody) });
+  assert.equal(refusedProject.code, 2);
+  assert.equal(refusedProject.error.error, 'unknown_field');
+  const acceptedProject = await f.run(['seat', 'request', '--from-issue', 'APP-1', '--role', 'developer', '--title', 'Fix', '--body', 'Text', '--project', 'OPS', '--dry-run']);
+  assert.equal(acceptedProject.code, 0, acceptedProject.stderr);
+  assert.equal(acceptedProject.data.body.project, 'OPS');
+  assert.equal(acceptedProject.data.dryRun, true);
+
+  // run ask reads --ask-file as plain text; run finish reads it as a JSON object declaration.
+  const questionFile = path.join(f.dir, 'question.txt');
+  writeFileSync(questionFile, '  May I restart?\n  Keep the queue?  \n');
+  const askPreview = await f.run(['run', 'ask', 'run-one', '--generation', 'gen-one', '--ask-file', questionFile, '--dry-run']);
+  assert.equal(askPreview.code, 0, askPreview.stderr);
+  assert.equal(askPreview.data.body.ask, '  May I restart?\n  Keep the queue?  \n');
+  assert.equal(askPreview.data.body.event, 'ask');
+
+  const decision = { kind: 'decision', questions: [{ question: 'Ship it?', options: ['yes', 'no'], suggested: 'yes' }] };
+  const decisionFile = path.join(f.dir, 'decision.json');
+  writeFileSync(decisionFile, JSON.stringify(decision));
+  const finishArgs = ['run', 'finish', 'run-one', '--generation', 'gen-one', '--outcome', 'blocked', '--asked-user', 'user-one', '--next-step', 'Answer', '--note', '## Done\nAsked\n## Decisions\nNone\n## Evidence\nNone\n## Next\nAnswer'];
+  const finishPreview = await f.run([...finishArgs, '--ask-file', decisionFile, '--dry-run']);
+  assert.equal(finishPreview.code, 0, finishPreview.stderr);
+  assert.deepEqual(finishPreview.data.body.ask, decision);
+  assert.equal(finishPreview.data.body.event, 'finish');
+  writeFileSync(path.join(f.dir, 'not-json.json'), 'kind: decision');
+  const invalidFinish = await f.run([...finishArgs, '--ask-file', path.join(f.dir, 'not-json.json')]);
+  assert.equal(invalidFinish.code, 2);
+  assert.equal(invalidFinish.error.error, 'invalid_input');
+
+  assert.equal(f.calls.length, 0, 'previews and refused inputs send nothing');
 });
 
 test('working-directory runtime configuration cannot inject credentials or preload code', async t => {

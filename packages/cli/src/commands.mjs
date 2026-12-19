@@ -201,4 +201,19 @@ export const commands = {
 };
 
 export const scopes = ['user:read', 'workspace:read', 'workspace:write', 'projects:read', 'projects:write', 'issues:read', 'issues:write', 'context:read', 'context:write', 'prompts:read', 'knowledge:read'];
+export const globals = ['url', 'profile', 'workspace', 'project', 'timeout', 'json'];
 export const flagName = key => key.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`);
+const textFileFields = ['content', 'description', 'body', 'note', 'ask'];
+// Every flag a command accepts: the declared fields, query parameters and local options plus the derived ones.
+export const commandOptions = (name, spec) => [...new Set([
+  ...globals.filter(key => key !== 'project' || spec.query.projectId || spec.defaultProject),
+  ...Object.keys(spec.fields).map(flagName),
+  ...Object.keys(spec.query).map(flagName),
+  ...(spec.wait ? ['wait-seconds'] : []),
+  ...Object.keys(spec.localOptions || {}).map(flagName),
+  ...(Object.keys(spec.fields).length && name !== 'issues attach' ? ['input'] : []),
+  ...textFileFields.filter(key => Object.hasOwn(spec.fields, key)).map(key => `${key}-file`),
+  ...(spec.method === 'DELETE' || spec.setupPreview ? ['yes'] : []),
+  ...(spec.seatRun ? [] : ['dry-run']),
+  ...(spec.pagination ? ['all'] : []),
+])];

@@ -9,13 +9,13 @@ import { coordinatorCommands, runCoordinator } from '../src/coordinator.mjs';
 import { serverAway, watchInbox } from '../src/inbox-watch.mjs';
 import { seatRun } from '../src/seat-run.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { commands, flagName, scopes } from '../src/commands.mjs';
+import { commands, commandOptions, flagName, globals, scopes } from '../src/commands.mjs';
 import { CliError, request, session, store } from '../src/client.mjs';
 import { login, refresh } from '../src/auth.mjs';
 import cliPackage from '../package.json' with { type: 'json' };
 
-const booleans = new Set(['help', 'json', 'all', 'yes', 'dry-run', 'read-only', 'manage-existing', 'once']);
-const globals = ['url', 'profile', 'workspace', 'project', 'timeout', 'json'];
+const booleans = new Set(['help', 'version', 'json', 'all', 'yes', 'dry-run', 'read-only', 'manage-existing', 'once']);
+const RAW_OUTPUT = Symbol('rawOutput');
 function parse(argv) {
   const words = [], options = Object.create(null);
   let rest;
@@ -73,8 +73,177 @@ async function boundedBytes(file, limit, message) {
   } finally { clearTimeout(timer); if (file !== '-') stream.destroy(); }
 }
 const boundedInput = async file => (await boundedBytes(file, 1024 * 1024, 'Input is limited to 1 MiB.')).toString('utf8');
-function help() {
-  return { name: 'collab', version: cliPackage.version, output: 'JSON on stdout; errors and deletion previews on stderr', commands: Object.fromEntries(Object.entries(commands).map(([name, spec]) => [name, { ...spec, options: [...Object.keys(spec.fields), ...Object.keys(spec.query), ...(spec.wait ? ['waitSeconds'] : []), ...Object.keys(spec.localOptions || {})].map(flagName) }])), localCommands: ['auth login', 'auth status', 'auth refresh', 'auth logout', 'config show', 'config set --workspace ID [--project ID]', 'schema', 'update'], workerCommands, coordinatorCommands, globals, input: '--input FILE|- for a JSON body, or named field flags; --content-file/--description-file FILE|- for text', pagination: '--all on issues list, notes list, worklogs list; at most 100 pages', scopes };
+const localCommands = ['auth login', 'auth status', 'auth refresh', 'auth logout', 'config show', 'config set --workspace ID [--project ID]', 'schema', 'update'];
+const localCommandHelp = {
+  'auth login': { description: 'Sign in through your browser and approve access.', options: ['url', 'workspace', 'read-only', 'profile', 'json'] },
+  'auth status': { description: 'Show the saved login state without printing tokens.', options: ['profile', 'json'] },
+  'auth refresh': { description: 'Refresh the saved login.', options: ['profile', 'json'] },
+  'auth logout': { description: 'Remove the saved login from this computer.', options: ['profile', 'json'] },
+  'config show': { description: 'Show the saved origin and context without tokens.', options: ['profile', 'json'] },
+  'config set': { description: 'Save a verified workspace and/or project context.', options: ['workspace', 'project', 'profile', 'json'] },
+  'update': { description: 'Update the installed native executable with the one-command installer.', options: ['json'] },
+  'schema': { description: 'Print the machine-readable command schema as JSON.', options: [] },
+  'help': { description: 'Show general help or help for one command.', options: [] },
+};
+const workerExtras = name => name === 'worker setup' ? ['host', 'cwd', 'claude', 'model', 'tools', 'review-agent', 'attempt-usd', 'daily-usd', 'timeout-seconds', 'poll-seconds', 'max-restarts', 'max-starts', 'manage-existing', 'label-ids'] : ['worker install', 'worker uninstall'].includes(name) ? ['dry-run'] : name === 'worker run' ? ['service-id'] : [];
+const coordinatorExtras = name => name === 'coordinator setup' ? ['workers', 'overdue-seconds', 'stall-seconds', 'poll-seconds'] : ['coordinator install', 'coordinator uninstall'].includes(name) ? ['dry-run'] : name === 'coordinator run' ? ['service-id'] : name === 'coordinator status' ? ['page'] : [];
+const knownCommandWords = new Set([...Object.keys(commands).map(name => name.split(' ')[0]), ...Object.keys(workerCommands).map(name => name.split(' ')[0]), ...Object.keys(coordinatorCommands).map(name => name.split(' ')[0]), 'auth', 'config', 'update', 'schema', 'help', 'orca']);
+function schemaFor(names) {
+  const all = Object.fromEntries(Object.entries(commands).map(([name, spec]) => [name, { ...spec, options: commandOptions(name, spec) }]));
+  return { name: 'collab', version: cliPackage.version, output: 'JSON on stdout; errors and deletion previews on stderr', commands: names ? Object.fromEntries(names.map(name => [name, all[name]])) : all, localCommands, workerCommands, coordinatorCommands, globals, input: '--input FILE|- for a JSON body, or named field flags; --content-file/--description-file FILE|- for text', pagination: '--all on issues list, notes list, worklogs list; at most 100 pages', scopes };
+}
+const raw = text => ({ [RAW_OUTPUT]: text });
+const terminalHelp = options => Boolean(process.stdout.isTTY) && !options.json;
+const constraintText = rule => [
+  rule?.enum && `values: ${rule.enum.join(', ')}`,
+  rule?.minimum !== undefined && `minimum ${rule.minimum}`,
+  rule?.maximum !== undefined && `maximum ${rule.maximum}`,
+  rule?.minLength !== undefined && `minimum length ${rule.minLength}`,
+  rule?.maxLength !== undefined && `maximum length ${rule.maxLength}`,
+  rule?.trim && 'trimmed',
+  rule?.format && `format: ${rule.format}`,
+  rule?.pattern && `pattern: ${rule.pattern}`,
+].filter(Boolean).join(', ');
+function humanFlagLines(name, spec) {
+  const fields = Object.fromEntries(Object.entries(spec.fields).map(([key, type]) => [flagName(key), { key, type }]));
+  const queries = Object.fromEntries(Object.entries(spec.query).map(([key, type]) => [flagName(key), { key, type }]));
+  const locals = Object.fromEntries(Object.entries(spec.localOptions || {}).map(([key, type]) => [flagName(key), { key, type }]));
+  const special = {
+    input: ['FILE|-', 'JSON body (at most 1 MiB); use - for stdin'],
+    yes: ['', 'Confirm the action (a --dry-run preview does not need it where supported)'],
+    'dry-run': ['', 'Print what would be sent without sending it'],
+    all: ['', 'Fetch every page (at most 100 pages / 10,000 items)'],
+    'wait-seconds': ['INTEGER', `Wait 1 to ${spec.waitMax ?? 60} seconds (default 30)`],
+  };
+  const globalDetails = {
+    url: ['URL', 'Server origin (global)'],
+    profile: ['NAME', 'Saved login profile (global; default default)'],
+    workspace: ['ID', 'Workspace override (global)'],
+    project: ['ID', 'Project override (global)'],
+    timeout: ['SECONDS', 'Per-request timeout, 1 to 120 (global; default 30)'],
+    json: ['', 'Machine-readable JSON output (global)'],
+  };
+  return commandOptions(name, spec).map(option => {
+    let type, detail;
+    if (fields[option]) {
+      type = fields[option].type;
+      detail = (spec.required || []).includes(fields[option].key) ? 'required' : '';
+    } else if (queries[option]) {
+      const { key, type: queryType } = queries[option];
+      type = queryType;
+      const parts = [];
+      if ((spec.requiredQuery || []).includes(key)) parts.push('required');
+      if (spec.defaults?.[key] !== undefined) parts.push(`CLI default: ${spec.defaults[key]}`);
+      if (spec.defaultDescriptions?.[key]) parts.push(`default: ${spec.defaultDescriptions[key]}`);
+      const limits = constraintText(spec.constraints?.[key]);
+      if (limits) parts.push(limits);
+      detail = parts.join('; ');
+    } else if (locals[option]) {
+      type = locals[option].type === 'boolean' && booleans.has(option) ? '' : locals[option].type;
+      detail = (spec.requiredOptions || []).includes(locals[option].key) ? 'required' : '';
+    } else if (Object.hasOwn(special, option)) {
+      [type, detail] = special[option];
+    } else if (option.endsWith('-file') && Object.hasOwn(spec.fields, option.slice(0, -5))) {
+      type = 'FILE|-';
+      detail = `Read --${option.slice(0, -5)} text from a file or stdin (-)`;
+    } else if (globalDetails[option]) {
+      [type, detail] = globalDetails[option];
+    } else {
+      type = 'string'; detail = '';
+    }
+    const value = type ? ` <${type}>` : '';
+    return `  --${option}${value}${detail ? `  ${detail}` : ''}`;
+  });
+}
+function humanRequiredLines(spec) {
+  const lines = [];
+  if (spec.setupPreview) lines.push('  PROJECT [PROJECT ...]  One or more project IDs or prefixes');
+  for (const key of spec.required || []) lines.push(`  --${flagName(key)} <${spec.fields[key] ?? 'string'}>`);
+  for (const key of spec.requiredQuery || []) lines.push(`  --${flagName(key)} <${spec.query[key] ?? 'string'}>`);
+  for (const key of spec.requiredOptions || []) lines.push(`  --${flagName(key)}${spec.localOptions?.[key] && !booleans.has(flagName(key)) ? ` <${spec.localOptions[key]}>` : ''}`);
+  if (!lines.length) lines.push('  None.');
+  if (spec.defaultProject || spec.requiredQuery?.includes('projectId')) lines.push('  The project may also come from --project or saved context.');
+  if (spec.method === 'DELETE' && spec.deletePreview) lines.push('  --yes is required unless --dry-run reads only the preview.');
+  else if (spec.method === 'DELETE') lines.push('  --yes');
+  else if (spec.setupPreview) lines.push('  --yes applies the setup; without it the command prints the preview.');
+  return lines;
+}
+function humanLimitLines(name, spec) {
+  const lines = [];
+  for (const [key, rule] of Object.entries(spec.constraints || {})) {
+    const text = constraintText(rule);
+    if (text) lines.push(`  --${flagName(key)}: ${text}`);
+  }
+  if (spec.wait) lines.push(`  --wait-seconds: 1 to ${spec.waitMax ?? 60} seconds (default 30)`);
+  lines.push('  --timeout: 1 to 120 seconds (default 30)');
+  lines.push('  --input and text files: at most 1 MiB, read within 30 seconds');
+  if (name === 'issues attach') lines.push('  --file: at most 5 MiB');
+  if (['limit', 'page', 'offset'].some(key => Object.hasOwn(spec.query, key))) lines.push('  --limit: 1 to 100; --page: at least 1; --offset: at least 0');
+  if (spec.pagination) lines.push('  --all: at most 100 pages / 10,000 items');
+  return lines;
+}
+function humanCommandHelp(name, spec) {
+  const placeholders = [...spec.path.matchAll(/:(\w+)/g)].map(([, key]) => key === 'childId' ? 'CHILD_ID' : 'ID');
+  const args = spec.setupPreview ? ['PROJECT', '[PROJECT ...]'] : placeholders;
+  const usage = ['collab', name, ...args, '[options]'].join(' ');
+  const lines = [`collab ${name}`, '', 'Usage:', `  ${usage}`, '', `Method: ${spec.method} /api/apps/auth/${spec.path}`];
+  if (spec.description) lines.push('', spec.description);
+  lines.push('', 'Required fields:', ...humanRequiredLines(spec), '', 'Supported flags:', ...humanFlagLines(name, spec), '', 'Known limits:', ...humanLimitLines(name, spec), '', 'More help:', '  Run `collab --help` for all commands. Run `collab schema` or add `--json` for JSON.');
+  return `${lines.join('\n')}\n`;
+}
+function humanRootHelp() {
+  const groups = new Map();
+  for (const name of Object.keys(commands)) {
+    const [first, ...rest] = name.split(' ');
+    if (!groups.has(first)) groups.set(first, []);
+    groups.get(first).push(rest.length ? rest.join(' ') : first);
+  }
+  const pad = Math.max(...[...groups.keys()].map(group => group.length));
+  const lines = [
+    `collab ${cliPackage.version}`, '', 'Usage:',
+    '  collab <command> [arguments] [options]',
+    '  collab <command> --help      Show help for one command',
+    '  collab help <command>        Show help for one command',
+    '  collab schema                Print the command schema as JSON',
+    '  collab --version             Print the version', '',
+    'Commands:', ...[...groups].map(([group, children]) => `  ${group.padEnd(pad)}  ${children.join(', ')}`), '',
+    'Local commands:',
+    '  auth login, auth status, auth refresh, auth logout',
+    '  config show, config set',
+    '  update, schema, help', '',
+    'Run `collab <command> --help` for required fields, limits and supported flags.',
+    'Pipe output or add `--json` for JSON; `collab schema` always prints JSON.',
+  ];
+  return `${lines.join('\n')}\n`;
+}
+function humanSimpleHelp(name, description, options) {
+  const lines = [`collab ${name}`, '', 'Usage:', `  collab ${name}${options.length ? ' [options]' : ''}`, '', description, '', 'Supported flags:', ...(options.length ? options.map(option => `  --${option}`) : ['  None.']), '', 'More help:', '  Run `collab --help` for all commands.'];
+  return `${lines.join('\n')}\n`;
+}
+function resolveHelpTarget(tokens) {
+  if (!tokens.length) return null;
+  const two = tokens.slice(0, 2).join(' ');
+  if (tokens.length === 2 && commands[two]) return { kind: 'api', name: two, spec: commands[two] };
+  if (tokens.length === 1 && commands[tokens[0]]) return { kind: 'api', name: tokens[0], spec: commands[tokens[0]] };
+  const joined = tokens.join(' ');
+  if (Object.hasOwn(workerCommands, joined)) return { kind: 'service', name: joined };
+  if (Object.hasOwn(coordinatorCommands, joined)) return { kind: 'service', name: joined };
+  if (Object.hasOwn(localCommandHelp, joined)) return { kind: 'local', name: joined, ...localCommandHelp[joined] };
+  throw new CliError('unknown_command', 'Unknown command. Run collab --help.');
+}
+function helpForTokens(tokens, options) {
+  const target = resolveHelpTarget(tokens);
+  if (!target) return terminalHelp(options) ? raw(humanRootHelp()) : schemaFor();
+  if (target.kind === 'api') return terminalHelp(options) ? raw(humanCommandHelp(target.name, target.spec)) : schemaFor([target.name]);
+  if (target.kind === 'service') {
+    const optionsList = workerCommands[target.name] ? ['profile', 'workspace', 'agent', 'json', 'config-dir', ...workerExtras(target.name)] : ['profile', 'workspace', 'project', 'agent', 'json', 'config-dir', ...coordinatorExtras(target.name)];
+    const description = workerCommands[target.name] || coordinatorCommands[target.name];
+    return terminalHelp(options) ? raw(humanSimpleHelp(target.name, description, optionsList)) : { name: 'collab', version: cliPackage.version, command: target.name, description, options: optionsList };
+  }
+  return terminalHelp(options) ? raw(humanSimpleHelp(target.name, target.description, target.options)) : { name: 'collab', version: cliPackage.version, command: target.name, description: target.description, options: target.options };
+}
+function rootHelp(options) {
+  return terminalHelp(options) ? raw(humanRootHelp()) : schemaFor();
 }
 async function update() {
   const windows = process.platform === 'win32';
@@ -116,7 +285,11 @@ async function main() {
   const { words, options, rest } = parse(process.argv.slice(2));
   const name = commands[words[0]] ? words[0] : words.slice(0, 2).join(' ');
   if (rest && name !== 'seat run') throw new CliError('unexpected_arguments', 'Only collab seat run takes arguments after --.');
-  if (options.help || !words.length || words[0] === 'help' || words[0] === 'schema') return help();
+  if (options.version && (!words.length || !knownCommandWords.has(words[0]))) return raw(`${cliPackage.version}\n`);
+  if (words[0] === 'schema') return schemaFor();
+  if (words[0] === 'help') return helpForTokens(words.slice(1), options);
+  if (options.help) return words.length ? helpForTokens(words, options) : rootHelp(options);
+  if (!words.length) return rootHelp(options);
   if (words[0] === 'orca') throw new CliError('orca_retired', 'Terminal dispatch was retired. Use worker setup/run with a dedicated owned Claude process.');
   if (['worker', 'coordinator'].includes(words[0]) && options['config-dir']) {
     if (!path.isAbsolute(options['config-dir'])) throw new CliError('invalid_config_dir', 'Use an absolute private --config-dir.');
@@ -156,7 +329,7 @@ async function main() {
   }
   if (Object.hasOwn(coordinatorCommands, name)) {
     if (words.length !== 2) throw new CliError('unexpected_arguments', 'Unexpected positional arguments.');
-    const extra = name === 'coordinator setup' ? ['workers', 'overdue-seconds', 'stall-seconds', 'poll-seconds'] : ['coordinator install', 'coordinator uninstall'].includes(name) ? ['dry-run'] : name === 'coordinator run' ? ['service-id'] : name === 'coordinator status' ? ['page'] : [];
+    const extra = coordinatorExtras(name);
     allowed(options, ['profile', 'workspace', 'project', 'agent', 'json', 'config-dir', ...extra]);
     const state = stateStore.load();
     if (process.env.COLLAB_TOKEN) throw new CliError('environment_context', 'Coordinators use an existing saved login.');
@@ -173,7 +346,7 @@ async function main() {
   }
   if (Object.hasOwn(workerCommands, name)) {
     if (words.length !== 2) throw new CliError('unexpected_arguments', 'Unexpected positional arguments.');
-    const extra = name === 'worker setup' ? ['host', 'cwd', 'claude', 'model', 'tools', 'review-agent', 'attempt-usd', 'daily-usd', 'timeout-seconds', 'poll-seconds', 'max-restarts', 'max-starts', 'manage-existing', 'label-ids'] : ['worker install', 'worker uninstall'].includes(name) ? ['dry-run'] : name === 'worker run' ? ['service-id'] : [];
+    const extra = workerExtras(name);
     allowed(options, ['profile', 'workspace', 'agent', 'json', 'config-dir', ...extra]);
     let state = {}, selected;
     try {
@@ -201,7 +374,7 @@ async function main() {
   }
   const textFiles = ['content', 'description', 'body', 'note', 'ask'].filter(key => Object.hasOwn(spec.fields, key));
   // --project is declared only by a command that reads a project; elsewhere it used to be dropped without a word.
-  allowed(options, [...globals.filter(key => key !== 'project' || spec.query.projectId || spec.defaultProject), ...Object.keys(spec.fields).map(flagName), ...Object.keys(spec.query).map(flagName), ...(spec.wait ? ['wait-seconds'] : []), ...Object.keys(spec.localOptions || {}).map(flagName), ...(Object.keys(spec.fields).length && name !== 'issues attach' ? ['input'] : []), ...textFiles.map(key => `${key}-file`), ...(spec.method === 'DELETE' || spec.setupPreview ? ['yes'] : []), ...(spec.seatRun ? [] : ['dry-run']), ...(spec.pagination ? ['all'] : [])]);
+  allowed(options, commandOptions(name, spec));
   if (spec.method === 'DELETE' && !options.yes && !(spec.deletePreview && options['dry-run'])) throw new CliError('confirmation_required', 'Deletion requires --yes.');
   if (spec.requiredQuery?.includes('projectId') && options.project && options['project-id'] && options.project !== options['project-id']) {
     throw new CliError('conflicting_project', '--project and --project-id must identify the same project.');
@@ -525,7 +698,10 @@ async function main() {
 }
 
 async function run() {
-  try { process.stdout.write(JSON.stringify(await main()) + '\n'); }
+  try {
+    const result = await main();
+    process.stdout.write(result && typeof result === 'object' && typeof result[RAW_OUTPUT] === 'string' ? result[RAW_OUTPUT] : JSON.stringify(result) + '\n');
+  }
   catch (error) {
     const safe = error instanceof CliError ? error : new CliError('local_error', 'Command could not complete. Local or remote error details were omitted.', 1);
     process.stderr.write(JSON.stringify({ error: safe.code, message: safe.message, ...safe.details }) + '\n');

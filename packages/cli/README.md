@@ -169,7 +169,9 @@ See [search API behavior](../../docs/agent-search.md) and [project context seman
 
 ## Commands and inputs
 
-`collab schema` (or `--help`) returns the machine-readable API command, method, field and query inventory, plus summaries of local commands. Worker setup flags and limits are documented in the [worker guide](#dedicated-managed-workers-cli-070). Output is JSON, including when piped; `--json` is also accepted. No table scraping or interactive confirmation is required.
+In a terminal, `collab --help` prints concise usage, the command groups and how to get more help. `collab <command> --help` or `collab help <command>` prints that command's usage, required fields, known limits and every supported flag (including `--description-file`, `--input`, `--yes`, `--dry-run` and `--all`), derived from the flags the command actually accepts. Help is offline and never sends a request; an unknown command reports `unknown_command` with exit 2. `collab --version` prints only the package version.
+
+For automation, `collab schema` always prints the machine-readable JSON inventory: name, version, output, commands, methods, fields, query parameters, options, defaults, constraints, scopes, and local, worker and coordinator commands. Piping help output or adding `--json` also selects JSON, so existing `collab --help | jq` workflows keep working. In a terminal, `collab --help --json` prints the same JSON as `collab schema`, and `collab issues create --help --json` prints the focused command entry. Worker setup flags and limits are documented in the [worker guide](#dedicated-managed-workers-cli-070). No table scraping or interactive confirmation is required.
 
 | Area | Commands |
 | --- | --- |
@@ -380,7 +382,7 @@ For the full send contract and retry rules, see [Send a handoff](skills/collab-a
 
 ### Operating steps on each computer
 
-1. Upgrade to CLI 0.8.0, run `collab --help` and check its `version` field, and load the updated [agent skill](skills/collab-agents/SKILL.md). Use the existing authorized login.
+1. Upgrade to CLI 0.8.0, run `collab --version` and `collab --help`, and load the updated [agent skill](skills/collab-agents/SKILL.md). Use the existing authorized login.
 2. Keep one stable name for this agent. Use the actual session ID reported by your agent host, and a short host label without spaces. If you already have an established name, keep it; do not create a fresh name for every task or restart. Stop its previous watcher before binding a replacement session.
 
 ```sh

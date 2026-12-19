@@ -16,7 +16,14 @@ Reads.
 collab agents list
 ```
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab agents register`
 
@@ -34,6 +41,13 @@ Bind a stable agent name to a host and session with --host and --session-id toge
 | `--label-ids` | array |  |
 | `--host` | string |  |
 | `--session-id` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab agents retire`
 
@@ -48,6 +62,13 @@ Remove an agent registration that is no longer used, after reading what it holds
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--agent` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--yes` | boolean | confirm the deletion |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## inbox
 
@@ -65,6 +86,12 @@ collab inbox list
 | `--state` | string | values: unseen, claimed |
 | `--limit` | integer | minimum: 1 · maximum: 50 |
 | `--cursor` | string | minimum length: 1 · maximum length: 4096 |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab inbox watch`
 
@@ -86,6 +113,12 @@ Foreground bounded watcher; invokes a trusted local executable with JSON stdin f
 | `--callback-timeout` | integer |  |
 | `--host` | string |  |
 | `--session-id` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab inbox wait`
 
@@ -100,6 +133,12 @@ collab inbox wait
 | `--agent` | string | required |
 | `--limit` | integer | minimum: 1 · maximum: 50 |
 | `--wait-seconds` | integer | 1 to 60 seconds, default 30. A wait only reads; an empty wait returns `timedOut: true` |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## handoffs
 
@@ -123,6 +162,14 @@ Send from --agent to at least one registered recipient in --to-agents or role la
 | `--request-ack` | boolean |  |
 | `--request-id` | string |  |
 | `--after-id` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--content-file` | FILE\|- | text for `--content` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab handoffs get`
 
@@ -137,6 +184,12 @@ ID is the resource ID.
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--agent` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab handoffs seen`
 
@@ -152,6 +205,14 @@ ID is the resource ID.
 | --- | --- | --- |
 | `--agent` | string | required |
 | `--content` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--content-file` | FILE\|- | text for `--content` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab handoffs ack`
 
@@ -167,6 +228,14 @@ ID is the resource ID.
 | --- | --- | --- |
 | `--agent` | string | required |
 | `--content` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--content-file` | FILE\|- | text for `--content` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab handoffs claim`
 
@@ -182,6 +251,14 @@ ID is the resource ID.
 | --- | --- | --- |
 | `--agent` | string | required |
 | `--content` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--content-file` | FILE\|- | text for `--content` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab handoffs progress`
 
@@ -197,6 +274,14 @@ ID is the resource ID.
 | --- | --- | --- |
 | `--agent` | string | required |
 | `--content` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--content-file` | FILE\|- | text for `--content` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab handoffs release`
 
@@ -212,6 +297,14 @@ ID is the resource ID.
 | --- | --- | --- |
 | `--agent` | string | required |
 | `--content` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--content-file` | FILE\|- | text for `--content` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab handoffs complete`
 
@@ -227,6 +320,14 @@ ID is the resource ID.
 | --- | --- | --- |
 | `--agent` | string | required |
 | `--content` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--content-file` | FILE\|- | text for `--content` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab handoffs supersede`
 
@@ -245,6 +346,14 @@ ID is the resource ID.
 | `--agent` | string | required |
 | `--content` | string | required |
 | `--replacement-id` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--content-file` | FILE\|- | text for `--content` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## transfers
 
@@ -265,6 +374,14 @@ collab transfers offer
 | `--to-agent` | string | required |
 | `--request-id` | string | required |
 | `--content` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--content-file` | FILE\|- | text for `--content` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab transfers list`
 
@@ -280,6 +397,12 @@ collab transfers list
 | `--status` | string |  |
 | `--limit` | integer | minimum: 1 · maximum: 50 |
 | `--cursor` | string | minimum length: 1 · maximum length: 4096 |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab transfers accept`
 
@@ -294,6 +417,13 @@ ID is the resource ID.
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--agent` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab transfers cancel`
 
@@ -308,6 +438,13 @@ ID is the resource ID.
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--agent` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## reviews
 
@@ -331,6 +468,14 @@ Request review without releasing your handoff. Use the reviewer registration ID 
 | `--pull-request-number` | integer | required |
 | `--revision` | string | required |
 | `--content` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--content-file` | FILE\|- | text for `--content` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab reviews list`
 
@@ -347,6 +492,12 @@ List reviews for this agent; pass the returned nextCursor as --cursor to read th
 | `--agent` | string | required |
 | `--limit` | integer | minimum: 1 · maximum: 50 |
 | `--cursor` | string | minimum length: 1 · maximum length: 4096 |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab reviews wait`
 
@@ -364,6 +515,12 @@ Poll read-only for pending or claimed reviews addressed to --reviewer-id. Follow
 | `--cursor` | string | minimum length: 1 · maximum length: 4096 |
 | `--reviewer-id` | string | required |
 | `--wait-seconds` | integer | 1 to 60 seconds, default 30. A wait only reads; an empty wait returns `timedOut: true` |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab reviews get`
 
@@ -378,6 +535,12 @@ ID is the resource ID.
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--agent` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab reviews claim`
 
@@ -392,6 +555,13 @@ ID is the resource ID.
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--agent` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab reviews reply`
 
@@ -411,6 +581,14 @@ ID is the resource ID.
 | `--verdict` | string | required |
 | `--reviewed-revision` | string | required |
 | `--content` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--content-file` | FILE\|- | text for `--content` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab reviews hold`
 
@@ -429,6 +607,13 @@ ID is the resource ID.
 | `--agent` | string | required |
 | `--reason` | string | required |
 | `--expected-hold-version` | integer | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab reviews release-hold`
 
@@ -446,6 +631,13 @@ ID is the resource ID.
 | --- | --- | --- |
 | `--agent` | string | required |
 | `--expected-hold-version` | integer | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab reviews cancel`
 
@@ -463,6 +655,13 @@ ID is the resource ID.
 | --- | --- | --- |
 | `--agent` | string | required |
 | `--reason` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab reviews resolve`
 
@@ -479,6 +678,13 @@ ID is the resource ID.
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--agent` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## seat
 
@@ -492,7 +698,14 @@ collab seat show
 
 The seat behind this token: its project and role. Refused with seat_required for a token that is not a seat.
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab seat inbox`
 
@@ -507,6 +720,12 @@ What to work on next, in order, each with its reason. With --wait-seconds 1..60 
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--wait-seconds` | integer | 1 to 60 seconds, without it the command reads once. A wait only reads; an empty wait returns `timedOut: true` |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab seat request`
 
@@ -526,6 +745,14 @@ Ask a seat for work on one of your issues. Use --role developer, review, release
 | `--body` | string | required |
 | `--from-issue` | string | required |
 | `--blocks` | boolean |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--body-file` | FILE\|- | text for `--body` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab seat setup`
 
@@ -543,6 +770,14 @@ ID is the resource ID.
 | --- | --- | --- |
 | `--carry-over` | array |  |
 | `--roles` | array |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--yes` | boolean | apply the setup |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab seat run`
 
@@ -557,6 +792,11 @@ collab seat run [--once] -- PROGRAM [ARGS...]. Waits for the next issue in the i
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--once` | boolean |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
 
 ## run
 
@@ -575,6 +815,13 @@ Take an issue assigned to you. One run is open per issue. The reply carries the 
 | `--issue` | string | required |
 | `--generation` | string |  |
 | `--runner` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab run context`
 
@@ -588,7 +835,14 @@ What a fresh session needs to work an issue, in one read: the issue, its instruc
 
 ID is the issue ID or key (such as APP-123).
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab run renew`
 
@@ -605,6 +859,13 @@ ID is the resource ID.
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--generation` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab run ask`
 
@@ -622,6 +883,14 @@ ID is the resource ID.
 | --- | --- | --- |
 | `--generation` | string | required |
 | `--ask` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--ask-file` | FILE\|- | text for `--ask` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab run show`
 
@@ -635,7 +904,14 @@ Read the run, including its questions and answers in run.ask.
 
 ID is the resource ID.
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab run finish`
 
@@ -665,6 +941,14 @@ ID is the resource ID.
 | `--head-commit` | string |  |
 | `--next-step` | string |  |
 | `--ask-file` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--note-file` | FILE\|- | text for `--note` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## search
 
@@ -691,6 +975,13 @@ Ranked results include URLs and matching methods. Compare requestedMode with mod
 | `--offset` | integer | minimum: 0 · maximum: 9007199254740941 · CLI default: 0 |
 | `--limit` | integer | minimum: 1 · maximum: 50 · CLI default: 20 |
 | `--max-tokens` | integer | minimum: 1024 · maximum: 64000 · CLI default: 8000 |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## live
 
@@ -708,6 +999,12 @@ The commit of Collab that the server runs. With --commit ID also contains: true,
 | --- | --- | --- |
 | `--commit` | string |  |
 | `--wait-seconds` | integer | 1 to 3600 seconds, without it the command reads once. A wait only reads; an empty wait returns `timedOut: true` |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## whoami
 
@@ -719,7 +1016,14 @@ Reads.
 collab whoami
 ```
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## workspaces
 
@@ -731,7 +1035,14 @@ Reads.
 collab workspaces list
 ```
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## workspace
 
@@ -743,7 +1054,14 @@ Reads.
 collab workspace get
 ```
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab workspace members`
 
@@ -760,6 +1078,12 @@ collab workspace members
 | `--role` | string |  |
 | `--status` | string |  |
 | `--search` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab workspace stats`
 
@@ -769,7 +1093,14 @@ Reads.
 collab workspace stats
 ```
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab workspace activity`
 
@@ -786,6 +1117,13 @@ collab workspace activity
 | `--project-id` | string |  |
 | `--action` | string |  |
 | `--user-id` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## projects
 
@@ -801,6 +1139,12 @@ collab projects list
 | --- | --- | --- |
 | `--search` | string |  |
 | `--include-archived` | boolean |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab projects get`
 
@@ -812,7 +1156,14 @@ collab projects get ID
 
 ID is the resource ID.
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab projects create`
 
@@ -829,6 +1180,14 @@ collab projects create
 | `--issue-prefix` | string | required |
 | `--description` | string |  |
 | `--color` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--description-file` | FILE\|- | text for `--description` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab projects update`
 
@@ -846,6 +1205,14 @@ ID is the resource ID.
 | `--description` | string |  |
 | `--color` | string |  |
 | `--is-archived` | boolean |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--description-file` | FILE\|- | text for `--description` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab projects statuses`
 
@@ -857,7 +1224,14 @@ collab projects statuses ID
 
 ID is the resource ID.
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab projects stats`
 
@@ -869,7 +1243,14 @@ collab projects stats ID
 
 ID is the resource ID.
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab projects activity`
 
@@ -885,6 +1266,12 @@ ID is the resource ID.
 | --- | --- | --- |
 | `--limit` | integer |  |
 | `--action` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## issues
 
@@ -907,6 +1294,14 @@ collab issues list
 | `--type` | string |  |
 | `--priority` | string |  |
 | `--search` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
+| `--all` | boolean | fetch every page; at most 100 pages / 10,000 items |
 
 `--all` fetches every page.
 
@@ -920,7 +1315,14 @@ collab issues get ID
 
 ID is the issue ID or key (such as APP-123).
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab issues create`
 
@@ -946,6 +1348,15 @@ collab issues create
 | `--color` | string |  |
 | `--labels` | array |  |
 | `--project-id` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--description-file` | FILE\|- | text for `--description` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab issues update`
 
@@ -976,6 +1387,14 @@ ID is the issue ID or key (such as APP-123).
 | `--labels` | array |  |
 | `--progress` | integer |  |
 | `--time-estimate-minutes` | integer |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--description-file` | FILE\|- | text for `--description` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab issues delete`
 
@@ -992,6 +1411,14 @@ ID is the issue ID or key (such as APP-123).
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--project-id` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--yes` | boolean | confirm the deletion |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab issues trash`
 
@@ -1004,6 +1431,13 @@ collab issues trash
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--project-id` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab issues restore`
 
@@ -1018,6 +1452,13 @@ ID is the issue ID or key (such as APP-123).
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--project-id` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab issues assign`
 
@@ -1034,6 +1475,13 @@ ID is the issue ID or key (such as APP-123).
 | `--assignee-id` | string |  |
 | `--role` | string |  |
 | `--unassign` | boolean |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab issues activity`
 
@@ -1049,6 +1497,12 @@ ID is the issue ID or key (such as APP-123).
 | --- | --- | --- |
 | `--limit` | integer |  |
 | `--action` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab issues attach`
 
@@ -1067,6 +1521,12 @@ ID is the issue ID or key (such as APP-123).
 | `--name` | string |  |
 | `--file` | string | required |
 | `--comment` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## comments
 
@@ -1083,6 +1543,12 @@ ID is the issue ID or key (such as APP-123).
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--flat` | boolean |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab comments add`
 
@@ -1098,6 +1564,14 @@ ID is the issue ID or key (such as APP-123).
 | --- | --- | --- |
 | `--content` | string | required |
 | `--parent-id` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--content-file` | FILE\|- | text for `--content` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab comments wait`
 
@@ -1115,6 +1589,12 @@ ID is the issue ID or key (such as APP-123).
 | --- | --- | --- |
 | `--since` | string | format: date-time |
 | `--wait-seconds` | integer | 1 to 3600 seconds, default 30. A wait only reads; an empty wait returns `timedOut: true` |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## relations
 
@@ -1128,7 +1608,14 @@ collab relations list ID
 
 ID is the issue ID or key (such as APP-123).
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab relations add`
 
@@ -1144,6 +1631,13 @@ ID is the issue ID or key (such as APP-123).
 | --- | --- | --- |
 | `--target-issue-id` | string | required |
 | `--relation-type` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab relations delete`
 
@@ -1155,7 +1649,15 @@ collab relations delete ID CHILD_ID --yes
 
 ID is the issue ID or key (such as APP-123). CHILD_ID is the relation or work log ID.
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--yes` | boolean | confirm the deletion |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## worklogs
 
@@ -1174,6 +1676,13 @@ ID is the issue ID or key (such as APP-123).
 | `--offset` | integer |  |
 | `--limit` | integer |  |
 | `--user-id` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
+| `--all` | boolean | fetch every page; at most 100 pages / 10,000 items |
 
 `--all` fetches every page.
 
@@ -1187,7 +1696,14 @@ collab worklogs get ID CHILD_ID
 
 ID is the issue ID or key (such as APP-123). CHILD_ID is the relation or work log ID.
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab worklogs add`
 
@@ -1204,6 +1720,14 @@ ID is the issue ID or key (such as APP-123).
 | `--time-spent` | integer | required |
 | `--description` | string |  |
 | `--logged-at` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--description-file` | FILE\|- | text for `--description` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab worklogs update`
 
@@ -1220,6 +1744,14 @@ ID is the issue ID or key (such as APP-123). CHILD_ID is the relation or work lo
 | `--time-spent` | integer |  |
 | `--description` | string |  |
 | `--logged-at` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--description-file` | FILE\|- | text for `--description` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab worklogs delete`
 
@@ -1231,7 +1763,15 @@ collab worklogs delete ID CHILD_ID --yes
 
 ID is the issue ID or key (such as APP-123). CHILD_ID is the relation or work log ID.
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--yes` | boolean | confirm the deletion |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## labels
 
@@ -1246,6 +1786,12 @@ collab labels list
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--search` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab labels create`
 
@@ -1259,6 +1805,13 @@ collab labels create
 | --- | --- | --- |
 | `--name` | string | required |
 | `--color` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## templates
 
@@ -1272,7 +1825,14 @@ collab templates list
 
 The issue template for each type in the workspace: required sections, required fields and a Markdown body to fill in.
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab templates get`
 
@@ -1286,7 +1846,14 @@ One issue template by type: BUG, STORY, EPIC, MILESTONE or TASK. Subtasks have n
 
 ID is the resource ID.
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## views
 
@@ -1298,7 +1865,14 @@ Reads.
 collab views list
 ```
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab views get`
 
@@ -1310,7 +1884,14 @@ collab views get ID
 
 ID is the resource ID.
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## members
 
@@ -1329,6 +1910,12 @@ collab members search
 | `--team` | string |  |
 | `--has-active-issues` | boolean |  |
 | `--limit` | integer |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## notes
 
@@ -1349,6 +1936,14 @@ collab notes list
 | `--scope` | string |  |
 | `--search` | string |  |
 | `--ai-context` | boolean |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
+| `--all` | boolean | fetch every page; at most 100 pages / 10,000 items |
 
 `--all` fetches every page.
 
@@ -1362,7 +1957,14 @@ collab notes get ID
 
 ID is the resource ID.
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab notes create`
 
@@ -1382,6 +1984,15 @@ collab notes create
 | `--is-ai-context` | boolean |  |
 | `--ai-context-priority` | integer |  |
 | `--tag-ids` | array |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--content-file` | FILE\|- | text for `--content` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab notes update`
 
@@ -1403,6 +2014,14 @@ ID is the resource ID.
 | `--is-ai-context` | boolean |  |
 | `--ai-context-priority` | integer |  |
 | `--tag-ids` | array |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--input` | FILE\|- | JSON body; at most 1 MiB (stdin with `-`) |
+| `--content-file` | FILE\|- | text for `--content` (stdin with `-`) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab notes delete`
 
@@ -1416,7 +2035,15 @@ Permanently delete one Note you authored, after reading its identity. Notes have
 
 ID is the resource ID.
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--yes` | boolean | confirm the deletion |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## folders
 
@@ -1434,6 +2061,13 @@ List workspace folders and optionally project folders, up to 500; Follow nextOff
 | --- | --- | --- |
 | `--project-id` | string |  |
 | `--offset` | integer | minimum: 0 · maximum: 50000 |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab folders get`
 
@@ -1450,6 +2084,12 @@ ID is the resource ID.
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--offset` | integer | minimum: 0 · maximum: 50000 |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## files
 
@@ -1465,7 +2105,14 @@ Read metadata and up to 256 KiB of text/CSV or embedded PDF text (8 MiB input, f
 
 ID is the resource ID.
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## context
 
@@ -1488,6 +2135,13 @@ With a project, return pipeline context including workspace and project folders.
 | `--limit` | integer | minimum: 1 · maximum: 50 · default: 10 (server default; includePipeline=true only) |
 | `--max-tokens` | integer | minimum: 2048 · maximum: 64000 · CLI default: 8000 |
 | `--since` | string | format: date-time · default: 7 days before the server request time (server default; includePipeline=true only) |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## knowledge
 
@@ -1506,6 +2160,13 @@ collab knowledge list
 | `--project-id` | string |  |
 | `--q` | string |  |
 | `--type` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab knowledge get`
 
@@ -1517,7 +2178,14 @@ collab knowledge get ID
 
 ID is the resource ID.
 
-No flags of its own.
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ## reports
 
@@ -1534,6 +2202,13 @@ collab reports issues
 | `--project-id` | string |  |
 | `--period` | integer |  |
 | `--compare-period` | boolean |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab reports workload`
 
@@ -1548,6 +2223,13 @@ collab reports workload
 | `--project-id` | string |  |
 | `--period` | integer |  |
 | `--include-completed` | boolean |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab reports timeline`
 
@@ -1563,6 +2245,13 @@ collab reports timeline
 | `--days-ahead` | integer |  |
 | `--assignee-id` | string |  |
 | `--include-completed` | boolean |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
 
 ### `collab reports time`
 
@@ -1581,3 +2270,10 @@ collab reports time
 | `--user-id` | string |  |
 | `--group-by` | string |  |
 | `--include-details` | boolean |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
