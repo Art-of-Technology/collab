@@ -592,7 +592,7 @@ Room is the percent of allowance a seat has left on the program it would run nex
 
 | Field | Type | What it is |
 | --- | --- | --- |
-| `state` | `working`, `paused` or `disk_full` | Send the runner’s current state with every call. If the runner has seats but can’t connect to any of them during the call, Collab keeps its previous state. |
+| `state` | `working`, `paused` or `disk_full` | Send the runner’s current state with every call. |
 | `rooms` | list, up to 1000 entries | One entry per seat you report for. A seat appears at most once. The body as a whole stays within 64 KiB, which long names reach before 1000 entries. |
 | `seat` | text, 1 to 128 characters | The seat's `id` from `seats`. |
 | `room` | whole number, 0 to 100 | Percent of allowance left, after your own hold-back. `0` means no room: the allowance is used up, or the seat cannot run now for a reason of your own (switched off, paused, or no program signed in). Collab reads it as "its runner reports no room". |
@@ -604,9 +604,9 @@ Check `refused` for the IDs of seats whose figures Collab skipped. A personal, c
 
 An accepted state change applies to every eligible seat. For a seat listed in both `seats` and `refused`, Collab keeps its saved figure. Its reassignment waits continue if the state is unchanged or the seat still has no room after the change.
 
-For personal, company and unused trial runners, Collab checks the connection when it selects the seat for the report. Later token expiry or revocation alone does not cancel that reading. Collab refuses figures for seats that could not connect then or have since changed, lost eligibility or had their account deactivated. One qualifying seat is enough to accept the runner state. If none qualify, the previous state stays. Collab checks delivery separately and never returns a lost token.
+For personal runners, ordinary company runners and unused trials, Collab checks the connection when it selects the seat for the report. Later token expiry or revocation alone does not cancel that reading. Collab refuses figures for seats that could not connect then or have since changed, lost eligibility or had their account deactivated. One qualifying seat is enough to accept `state`. If all listed seats fail these checks, Collab keeps the previous state. Collab rechecks each token before delivery.
 
-For a one-seat trial, report room only for the selected seat before checkout. After checkout, Collab refuses new figures even if it still returns the seat. If the trial needs to reconnect, Collab can accept a new `state` when the connection recovers during the same call.
+For a one-seat trial, report room only for the selected seat before checkout. After checkout, Collab refuses new figures even if it still returns the seat. A change to `state` still requires an active seat account. If the trial reconnects during the same call, Collab can accept the new state then.
 
 - **Room reports carry only the seat ID, percentage and program name.** Keep the optional account label on checkout. Collab refuses extra keys in a room report.
 - Collab stores a figure with the time it arrived, by its own clock. Send the figures with every call: a figure at least 15 minutes old counts as unknown.
