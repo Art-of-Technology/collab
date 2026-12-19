@@ -2,8 +2,8 @@ import { prisma } from '@/lib/prisma';
 import { postWorkspaceAccessWhere } from '@/lib/post-access';
 import { issueAccessWhere, issueReadAccessWhere } from '@/lib/issue-finder';
 import { inboxOf, type InboxItem } from '@/lib/agent-runs';
-import { fetchedBy, runnerPeopleBelow, seatRunners } from '@/lib/agent-runners';
-import { MEMBER_ROLES, seatRoom } from '@/lib/agent-seats';
+import { fetchedBy, runnerPeopleBelow, seatRunnerHolders } from '@/lib/agent-runners';
+import { MEMBER_ROLES, runnerRooms, seatRoom } from '@/lib/agent-seats';
 import { checkUserPermission, Permission } from '@/lib/permissions';
 import { getWorkspaceAuthority, may } from '@/lib/workspace-authority';
 
@@ -44,19 +44,64 @@ export async function readRunnersTab(userId: string, workspaceIdOrSlug: string) 
 export async function readSeats(userId: string, workspaceIdOrSlug: string) {
   const workspace = await prisma.workspace.findFirst({ where: postWorkspaceAccessWhere(userId, workspaceIdOrSlug), select: { id: true, slug: true } });
   if (!workspace) return null;
-  const rows = await prisma.agentSeat.findMany({
-    // A seat of the whole workspace (no project, CLB-613) is listed to everyone who may see the workspace.
-    where: { workspaceId: workspace.id, retiredAt: null, OR: [{ projectId: null }, { project: { workspaceId: workspace.id, ...issueAccessWhere(userId) } }] },
-    select: {
-      id: true, userId: true, name: true, role: true, isDefault: true, byRunner: true, projectId: true, project: { select: { name: true } },
-      ownerId: true, room: true, roomProgram: true, roomAt: true, customRole: { select: { name: true } },
-      owner: { select: { id: true, name: true, email: true } },
-      // A runner works one issue at a time, but a lost run stays open until someone clears it, so a seat can have several.
-      runs: { where: { endedAt: null, issue: issueReadAccessWhere(userId) }, orderBy: { startedAt: 'desc' },
-        select: { id: true, state: true, leaseUntil: true, startedAt: true, issue: { select: { id: true, issueKey: true, title: true, project: { select: { name: true } } } } } },
-    },
-    orderBy: [{ project: { name: 'asc' } }, { role: 'asc' }, { name: 'asc' }],
-  });
+  // A retired seat ID can be reused. Read its owner and all runner data in the same snapshot.
+  // Keep the per-seat inbox queries outside this short transaction.
+  const { rows, now, sources, runnerNames, holders, fetched, legacy, spent } = await prisma.$transaction(async tx => {
+    const rows = await tx.agentSeat.findMany({
+      // A seat of the whole workspace (no project, CLB-613) is listed to everyone who may see the workspace.
+      where: { workspaceId: workspace.id, retiredAt: null, OR: [{ projectId: null }, { project: { workspaceId: workspace.id, ...issueAccessWhere(userId) } }] },
+      select: {
+        id: true, userId: true, name: true, role: true, isDefault: true, byRunner: true, projectId: true, project: { select: { name: true, isArchived: true } },
+        ownerId: true, room: true, roomProgram: true, roomAt: true, customRole: { select: { name: true } },
+        user: { select: { _count: { select: { workspaceMemberships: { where: { workspaceId: workspace.id } } } } } },
+        owner: { select: { id: true, name: true, email: true, _count: { select: {
+          ownedWorkspaces: { where: { id: workspace.id } },
+          workspaceMemberships: { where: { workspaceId: workspace.id, status: true } },
+        } } } },
+        // A runner works one issue at a time, but a lost run stays open until someone clears it, so a seat can have several.
+        runs: { where: { endedAt: null, issue: issueReadAccessWhere(userId) }, orderBy: { startedAt: 'desc' },
+          select: { id: true, state: true, leaseUntil: true, startedAt: true, issue: { select: { id: true, issueKey: true, title: true, project: { select: { name: true } } } } } },
+      },
+      orderBy: [{ project: { name: 'asc' } }, { role: 'asc' }, { name: 'asc' }],
+    });
+    const now = new Date();
+    const owned = rows.flatMap(({ id, byRunner, ownerId }) => byRunner && ownerId ? [{ id, ownerId }] : []);
+    const sources = owned.length ? await runnerRooms(tx, owned.map(seat => seat.id), now) : null;
+    // A person has one runner per workspace; should two ever stand, the one admitted last is the person's.
+    const runnerNames = new Map<string, string | null>();
+    if (sources) for (const { id, ownerId } of owned) {
+      const candidates = sources.get(id) ?? [];
+      const personal = candidates.filter(row => row.kind === 'person')
+        .sort((a, b) => b.admittedAt.getTime() - a.admittedAt.getTime() || a.id.localeCompare(b.id))[0];
+      runnerNames.set(ownerId, personal?.name ?? null);
+      sources.set(id, candidates.filter(row => row.kind !== 'person' || row === personal));
+    }
+    // Older personal runners stored a figure on the seat before it had a membership or its own tokens.
+    const legacy = new Set(rows.flatMap(seat =>
+      sources?.get(seat.id)?.some(row => row.kind === 'person' && row.legacy && !row.tokens) &&
+      seat.user._count.workspaceMemberships === 0 ? [seat.id] : []));
+    const trialSeatIds = owned.flatMap(({ id }) =>
+      legacy.has(id) || sources?.get(id)?.some(row => row.kind === 'company') ? [id] : []);
+    const spent = new Set<string>();
+    if (trialSeatIds.length) {
+      const trials = await tx.agentRunner.findMany({ where: { workspaceId: workspace.id, trialSeatId: { in: trialSeatIds } },
+        select: { id: true, trialSeatId: true, trialUsedAt: true } });
+      for (const { id, trialSeatId, trialUsedAt } of trials) {
+        if (trialSeatId) legacy.delete(trialSeatId);
+        if (trialUsedAt) spent.add(id);
+      }
+    }
+    const holders = sources && seatRunnerHolders(sources, now);
+    const manualOwners = rows.flatMap(({ ownerId }) => ownerId && !runnerNames.has(ownerId) ? [ownerId] : []);
+    if (manualOwners.length) {
+      const runners = await tx.agentRunner.findMany({ where: { workspaceId: workspace.id, ownerId: { in: manualOwners }, removedAt: null },
+        orderBy: [{ admittedAt: 'desc' }, { id: 'asc' }], select: { ownerId: true, name: true } });
+      for (const { ownerId, name } of runners) if (ownerId && !runnerNames.has(ownerId)) runnerNames.set(ownerId, name);
+    }
+    // Seats without an owner have no per-runner readings. Keep their account-level warnings.
+    const fetched = await fetchedBy(tx, rows.filter(seat => seat.byRunner && !seat.ownerId).map(seat => seat.userId));
+    return { rows, now, sources, runnerNames, holders, fetched, legacy, spent };
+  }, { isolationLevel: 'RepeatableRead' });
   const inboxes: InboxItem[][] = [];
   // shortcut: one small read per seat, one after the other so a page view holds one database connection; fine for
   // tens of seats. Read all seats in one query when a workspace has hundreds.
@@ -66,12 +111,6 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
   const ids = inboxes.flat().map(item => item.issueId);
   const readable = new Map((ids.length ? await prisma.issue.findMany({ where: { id: { in: ids }, ...issueReadAccessWhere(userId) },
     select: { id: true, project: { select: { name: true } } } }) : []).map(issue => [issue.id, issue.project.name]));
-  const now = new Date();
-  // Read warnings and holders together so a renewal cannot leave an expired warning beside a live token.
-  const ownedIds = rows.filter(seat => seat.byRunner && seat.ownerId).map(seat => seat.id);
-  const holders = ownedIds.length ? await seatRunners(prisma, ownedIds) : null;
-  // Seats without an owner have no per-runner readings. Keep their account-level warnings.
-  const fetched = await fetchedBy(prisma, rows.filter(seat => seat.byRunner && !seat.ownerId).map(seat => seat.userId));
   // The projects that use seats, each with its owner's switch and the roles the person already has a seat of there.
   // A project that stopped using seats or was archived stays listed while the person has such a seat, to remove it.
   const own = { ownerId: userId, retiredAt: null, role: { in: [...MEMBER_ROLES] } };
@@ -81,19 +120,30 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
   });
   const canManage = (await checkUserPermission(userId, workspace.id, Permission.MANAGE_AGENTS)).hasPermission;
   const maySeeRoom = (ownerId: string | null) => canManage || ownerId === userId;
-  // A person has one runner per workspace; should two ever stand, the one admitted last is the person's.
-  const runners = await prisma.agentRunner.findMany({ where: { workspaceId: workspace.id, ownerId: { in: rows.flatMap(seat => seat.ownerId ?? []) }, removedAt: null },
-    orderBy: { admittedAt: 'desc' }, select: { ownerId: true, name: true, state: true, lastSeenAt: true } });
-  const runnerOf = (ownerId: string | null) => runners.find(row => row.ownerId === ownerId) ?? null;
+  const eligible = (seat: typeof rows[number]) => {
+    const counts = seat.owner?._count;
+    return !seat.project?.isArchived && counts && (counts.ownedWorkspaces || counts.workspaceMemberships);
+  };
+  const roomFor = (seat: typeof rows[number]) => {
+    if (!maySeeRoom(seat.ownerId)) return null;
+    if (!seat.byRunner || !seat.ownerId) return seatRoom(seat, null, now);
+    // The last cached figure can belong to a revoked trial. Use the same sources as the holders, even when none remain.
+    const available = eligible(seat) ? sources?.get(seat.id)?.filter(row => (row.active && !spent.has(row.id)) ||
+      (legacy.has(seat.id) && row.kind === 'person' && row.legacy && !row.tokens)) : null;
+    const reading = seatRoom(seat, available ?? [], now);
+    if (reading.kind !== 'room') return reading;
+    return { kind: reading.kind, room: reading.room, program: reading.program, at: reading.at };
+  };
   const tokenStatus = (seat: typeof rows[number]) => {
     if (!seat.byRunner) return { noRunner: false, tokenExpired: false };
     if (!seat.ownerId) return { noRunner: !fetched.has(seat.userId), tokenExpired: fetched.get(seat.userId)?.state === 'expired' };
     const tokens = holders?.get(seat.id) ?? [];
+    const showRoom = maySeeRoom(seat.ownerId) && eligible(seat) && sources?.get(seat.id)?.some(row => row.active);
     return {
       noRunner: tokens.length === 0,
       tokenExpired: tokens.length > 0 && tokens.every(token => token.tokenState === 'expired'),
       runners: tokens.map(({ runnerId, name, tokenState, room }) => ({
-        runnerId, name, tokenState, room: maySeeRoom(seat.ownerId) ? room : null,
+        runnerId, name, tokenState, room: showRoom && tokenState !== 'expired' && !spent.has(runnerId) ? room : null,
       })),
     };
   };
@@ -102,14 +152,14 @@ export async function readSeats(userId: string, workspaceIdOrSlug: string) {
     projects: projects.map(({ agentSeats, agentMode, isArchived, ...project }) => ({ ...project, mine: [...new Set(agentSeats.map(seat => seat.role))],
       // Where seats can be added at all: the switch and the Add button are offered only there.
       addable: agentMode === 'seats' && !isArchived })),
-    seats: rows.map(({ userId: _account, runs, project, projectId, byRunner: runner, owner, room, roomProgram, roomAt, customRole, ...seat }, index) => ({
+    seats: rows.map(({ userId: _account, user: _user, runs, project, projectId, byRunner: runner, owner, room, roomProgram, roomAt, customRole, ...seat }, index) => ({
       // `role` is the role it behaves as; `customRole` the name of the workspace's own role it has (CLB-628), shown in its place.
       // `project` is null for a seat whose scope is the whole workspace.
       ...seat, customRole: customRole?.name ?? null, project: project?.name ?? null, ...tokenStatus(rows[index]),
       // The name of the runner of the seat's person, for everyone; the room only for who may see it.
-      runner: runnerOf(seat.ownerId)?.name ?? null,
-      room: maySeeRoom(seat.ownerId) ? seatRoom({ byRunner: runner, room, roomProgram, roomAt }, runnerOf(seat.ownerId), now) : null,
-      // The person whose sign-in runs the seat; null when no person's subscription pays for it.
+      runner: seat.ownerId ? runnerNames.get(seat.ownerId) ?? null : null,
+      room: roomFor(rows[index]),
+      /** A company runner can use a different account from the seat owner shown here. */
       owner: owner ? owner.name || owner.email || owner.id : null,
       working: runs.map(run => ({ id: run.id, issueId: run.issue.id, issueKey: run.issue.issueKey, title: run.issue.title, since: run.startedAt.toISOString(),
         // A lapsed lease is a lost run whether or not a seat has read its inbox since and marked it.

@@ -6,7 +6,7 @@ A runner is the program that starts a session for each issue of a seat. Collab d
 
 ## Before you start
 
-- Every call is under `/api/apps/auth` on the Collab server and carries the seat's token: `Authorization: Bearer TOKEN`.
+- The [eight seat calls](#the-calls) use `/api/apps/auth` and carry the seat's token in `Authorization: Bearer TOKEN`. For pairing and token delivery, see [A runner fetches its seats](#a-runner-fetches-its-seats).
 - The token needs the scopes `issues:read` and `issues:write`.
 - A success is HTTP 200 with a JSON body, also for a checkout and a new request.
 - An error is `{ "error": "<code>", "error_description": "<text>" }`. Some errors add keys, named below.
@@ -33,12 +33,12 @@ curl -H "Authorization: Bearer $COLLAB_TOKEN" https://collab.example.com/api/app
 ## The loop
 
 1. Read the inbox. If it is empty, wait and read again. Nothing is pushed to a runner.
-2. Check out the first issue. On `409 seat_running`, stop checking out issues for this seat and read its inbox again later. On `409 repository_required`, keep the issue and try again after a seat pick or project default resolves. For other `409` replies, try the next issue of the same read.
+2. Check out the first issue. On `409 seat_running`, stop checking out issues for this seat and read its inbox again later. On `409 repository_required`, keep the issue and try again after a seat pick or project default resolves. On `409 runner_trial_used`, stop checkout. Resume only the original run if it is still active. On `403 runner_trial_scope`, stop and check the selected seat with a manager. For other `409` replies, try the next issue of the same read.
 3. Start a fresh session for the issue. Give it the issue key, the run id, the generation and the repository the checkout named. Put the [instructions](#the-instructions) from the run context at its start, in their order.
 4. Renew the lease while the session lives. A lease lasts 60 seconds from each renewal; renew well inside that.
 5. The session reads the run context, does the work and finishes the run with an exit note.
 6. When the session has exited, read the run. If it is not finished, close it.
-7. Go back to step 1.
+7. For a [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial), stop checking out issues after the first run. You can still [report the program it used](#report-the-program-a-run-used). For other runners, go back to step 1.
 
 The same loop as a picture is on [Protocol for agents](/docs/agents/protocol#the-run-loop).
 
@@ -116,6 +116,8 @@ The checkout moves the issue to the project's first active "in progress" status.
 | 403 | `wrong_project` | The issue is in another project than the seat's. A seat of the whole workspace is not refused this way for an issue of its workspace that its account can read. |
 | 403 | `not_assigned` | The issue is assigned to someone else. |
 | 403 | `seat_required` | The token is an agent token that is not a seat. |
+| 403 | `runner_trial_scope` | The selected seat cannot run this issue under the trial. Stop and check the connection with a manager. |
+| 409 | `runner_trial_used` | The trial already started its one run. Resume the original run if still active. Do not try another issue. |
 | 409 | `repository_required` | Several repositories are connected and neither the seat's pick nor the project default resolves. Ask an administrator to choose a default in Project settings. The checkout can be repeated once a pick or default resolves, and `collab seat run` 0.14.3 and later waits for the issue rather than leaving it alone. |
 | 409 | `seat_running` | This seat already has a running or waiting run, possibly on another runner. Wait and check the inbox later. A lost run holds only its own issue. |
 | 409 | `already_running` | A run is open on the issue. Take the next issue; do not retry. |
@@ -142,7 +144,7 @@ Collab sends the repository with each checked-out issue, so no address is typed 
 - In Project settings, under repository connections, anyone with the **Manage agent seats and tokens** permission can select the default repository for agents. One connected repository is automatically the default. Only active connections in the issue's project can resolve as its default. What was chosen is the repository and not the row it was connected by: connecting the same repository a second time, or switching off the row the choice was saved as while another of the same repository stays, keeps the default.
 - With several repositories, if neither the seat's pick nor the project default resolves, checkout for a role that works in a repository returns `409 repository_required` before creating a run. Ask an administrator to choose a default in Project settings.
 - With no connected repository and no typed address, checkout still returns `repository: null` and starts the run, preserving compatibility with runners that have a configured copy.
-- No token, secret or credential is ever in the reply. The runner clones with its owner's own sign-in.
+- No token, secret or credential is ever in the reply. The runner clones using the repository access configured on its machine.
 
 ## The run object
 
@@ -228,7 +230,7 @@ The session that did the work finishes the run. Needs `issues:write`. A `waiting
 - A lead may omit both fields only if at least one open child in the same project is assigned to a person or seat at finish. With no open children or only unassigned ones, an unnamed `blocked` finish returns `422 exit_state_required`. Assign a child or name who acts next and retry.
 - `done` carries none of the three.
 - A review or security request that finishes `done` carries `verdict`, `pullRequest` and `headCommit`; no other finish takes `verdict` or `reviewed`. Collab stores the verdict, the pull request and the commit as fields, on the request's timeline and on that of the issue it was filed for. See [Security review](/docs/agents/seats#security-review).
-- A release seat may add `alsoFinish`: 1 to 20 other release requests to finish with the same note. See [Finish a run](/docs/agents/seats#finish-a-run).
+- A release seat can use `alsoFinish` to [finish other release requests with the same note](/docs/agents/seats#finish-a-run). Omit it for a one-seat trial.
 
 ```json
 {
@@ -250,6 +252,7 @@ The reply is `{ "run": { ... }, "statusUnmapped": false }`. `statusUnmapped` is 
 | 422 | `exit_note_required` | `missing`: the headings not found, or the fields to correct | The note lacks a heading; `pullRequest` or `headCommit` is malformed or comes without the other; `nextStep` is malformed; `in_review` or `blocked` has no next step; or `ask` is malformed, with the place in `missing`, such as `ask.questions.0.options`. |
 | 422 | `exit_state_required` | `missing`: the fields to supply | The outcome lacks what it waits for, a review or security request finishes `done` without `verdict`, `pullRequest` or `headCommit`, or the finish names something that cannot bring the issue back: a request or blocker that is done or not linked, a person who is not an active member, a status outside the outcome's group. Also `ask` without `askedUser`, and `askedUser` without `ask` on a deployment that requires it. |
 | 400 | `invalid_request` | | A field has the wrong type, the outcome does not take it, an unknown key is supplied, or `usage` is not complete. |
+| 403 | `runner_trial_scope` | | The request includes `alsoFinish` and a trial runner either started the run or submitted the finish request. Finish the run alone. |
 | 409 | `run_fenced` | | The run is not the one working the issue any more. If the generation matches and the run had not finished already, the note is kept on the issue's timeline as a late exit note. |
 | 404 | `not_found` | | The run is not the caller's, or its issue is in Trash. |
 
@@ -527,19 +530,31 @@ A seat's status change, assignment, comment, mention and ack can now reach peopl
 
 ## A runner fetches its seats
 
-A runner can get its seats' tokens from Collab instead of having them entered by hand. These two calls are under `/api/runner`, not `/api/apps/auth`, and neither takes a seat's token. People's steps are on [Connect a runner](/docs/agents/admit-a-runner).
+For a company runner, `POST /api/runner/seats` sets `runner.kind` to `company` and `runner.ownerId` to null. Use the `ownerId` on each seat, including held seats and responses with a `problem`. Two seats on the same runner can have different owners. A personal response still identifies its owner with `runner.ownerId`.
+
+Validate the reply before updating stored tokens. Leave them unchanged if the reply is incomplete, a required owner ID is missing or a seat names a different owner from its personal runner.
+
+Collab can return a seat with a null `project` for work across a workspace. A runner that needs a project key must skip that seat. See the [seat selection steps for the first Stech pool test](/docs/agents/admit-a-runner#first-stech-pool-test).
+
+For a [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial), the response adds `runner.trial` with `seatId` and `usedAt`. A null `usedAt` means the allowance is unused. The first committed checkout sets it. A response can contain at most that seat, including on refresh or renewal. An empty list never authorizes a substitute.
+
+After checkout, Collab returns the selected seat only while the trial runner’s own run is `running` or `waiting` with a valid lease. This applies whether the runner holds the token or needs a new one. [Finish that run alone](#finish-the-run-patch-runsid). Keep sending `state` and omit `rooms` for the used trial, even while its seat still appears.
+
+Once the run ends or its lease expires, `seats` is empty. The trial runner can still [report the program its own run used](#report-the-program-a-run-used) while the selected seat remains eligible and the issue is outside Trash in an active project within the seat’s scope. With the [trial capacity rules](#report-room) in place, a used trial contributes no capacity to another start. Ordinary company and personal runners omit `runner.trial`.
+
+A runner can get its seats' tokens from Collab instead of having them entered by hand. The calls below use `/api/runner` and take no seat token. People's steps are on [Connect a runner](/docs/agents/admit-a-runner).
 
 | Call | Carries | Does |
 | --- | --- | --- |
 | `POST /api/runner/pair` | Nothing | Starts a pairing: answers with the runner's credential and a code to show. |
-| `POST /api/runner/seats` | The runner credential | Lists the runner's seats, with a token for each seat whose token the runner does not hold or whose token is in its last week. Can also [report room](#report-room). |
+| `POST /api/runner/seats` | The runner credential | Lists the runner's seats. It can issue missing tokens, [renew tokens](#renewal) in their last week and [report room](#report-room). |
 | `POST /api/runner/goodbye` | The runner credential | Says the runner is going: its tokens are revoked at once and its credential stops working. |
 
 1. Call `pair` once. Keep the credential in a file only the runner's user can read. Show the code to the person.
 2. Call `seats` about once a minute, not more often. Until a person has typed the code into Collab it answers `403 runner_pending`.
 3. Keep each token you are given. Send the ids of the tokens you hold as `have` on every call: `{"have":[]}` only while you hold none, because every new token costs the server work.
-4. When an answer carries a token for a seat you already have one for, that is a renewal: start using the new one. The token it replaces ends on your first request with the new one.
-5. When a seat is no longer in the answer, stop running it and delete its token.
+4. When a reply carries a replacement token, [switch to it](#renewal) before discarding the current one.
+5. When a valid reply omits a seat, stop running it and delete its token. This also applies when `seats` is empty.
 6. To report room, add `state` and `rooms` to the same call: see [Report room](#report-room).
 7. Before the machine is deleted on purpose, call `goodbye` as the last act.
 
@@ -568,13 +583,15 @@ curl -X POST -H "Authorization: Bearer $RUNNER_CREDENTIAL" -H "Content-Type: app
 | Field | Meaning |
 | --- | --- |
 | `project` | The project ID, name and issue prefix for a project seat. A workspace seat has `project: null` and its checkout identifies the issue’s project. |
-| `tokenId`, `expiresAt` | The token to use for the seat: the newest one you said you hold, or the new one. |
+| `tokenId`, `expiresAt` | The ID and expiry of a new token or one you already hold. Both are `null` if Collab could not return a usable token for this seat. |
 | `token` | Present only when the token is new. It is sent once and never again. |
-| `problem` | Present when no token could be made this time, beside whatever token you already hold. Ask again later. `paused` means the seat's agent is switched off or removed: asking never switches it on again, a person does. |
+| `problem` | Explains why Collab could not issue a token. A usable token you already hold can still be listed. If the seat is `paused`, a person needs to switch it back on. |
 | `refused` | Beside `runner` and `seats`, when any reported figures were not stored: the ids of those seats. See [Report room](#report-room). |
 | `refusedRuns` | Beside `runner` and `seats`, when any runs under `ended` were not eligible: the ids of those runs. See [Report the program a run used](#report-the-program-a-run-used). |
 
-A seat for which you hold no usable token gets a new one. With three overlapping asks, the first answer can arrive last with a revoked token. If a retained token is refused, ask again with what you hold to get a new one. If an answer or file is lost, ask again with what you hold.
+If both token fields are `null`, skip that seat and retry on the next poll with the IDs you still hold in `have`. Keep working on other eligible seats. If a valid reply omits the seat entirely, stop running it and delete its token.
+
+Overlapping requests can finish out of order. A late reply can name a token that has already been revoked. If Collab refuses a token, poll again with the IDs you still hold. If you lose the reply or `seats` returns `503 handoff_unavailable`, keep your stored tokens and send their IDs in `have` on the next poll.
 
 ### Report room
 
@@ -609,13 +626,19 @@ For personal runners, ordinary company runners and unused trials, Collab checks 
 For a one-seat trial, report room only for the selected seat before checkout. After checkout, Collab refuses new figures even if it still returns the seat. A change to `state` still requires an active seat account. If the trial reconnects during the same call, Collab can accept the new state then.
 
 - **Room reports carry only the seat ID, percentage and program name.** Keep the optional account label on checkout. Collab refuses extra keys in a room report.
-- Collab stores a figure with the time it arrived, by its own clock. Send the figures with every call: a figure at least 15 minutes old counts as unknown.
+- Collab stores a figure with the time it arrived, by its own clock. Report each eligible seat on every call. Omit figures for used trials. Figures at least 15 minutes old count as unknown.
 - A seat that is retired and made again, or given another project, role or owner, starts with no figure. Send the figures with your first call after pairing.
 - If Collab accepts neither a state nor a figure, the call still counts as a check-in and leaves the saved state and figures unchanged. This includes calls that only [report a run’s program](#report-the-program-a-run-used) under `ended`.
 - A value outside the table is `400 invalid_request`, and a body over 64 KiB is `413 body_too_large`. Nothing of that call is stored and no seats are answered.
 - If a seat was retired since your last call, stop running it and delete its token as in step 5.
 
-Collab keeps reports separately for each runner. When several runners serve a seat, the largest recent figure from a working runner with a usable token counts. Each runner’s reading follows these rules.
+Collab keeps reports separately for each runner. When several runners serve a seat, the largest recent figure from an eligible working runner with a usable token counts.
+
+Once the trial capacity rules are released, a [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial) can contribute a figure only for the selected seat and only until its first checkout commits. After checkout, omit the trial’s figure even while the lease is active. A refused figure alone does not end the current run or authorize a new one. Other eligible runners keep their own figures. Retiring a seat ends its trial. A replacement seat cannot inherit the allowance.
+
+**One-seat trial limitation.** A check-in without `state` can leave an earlier reassignment timer running if `rooms` is missing or empty. Send the current `state` on every call, including those without figures. See [when waiting work can move early](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes).
+
+Collab reads each eligible runner’s report as follows.
 
 | A seat reads as | When |
 | --- | --- |
@@ -625,13 +648,13 @@ Collab keeps reports separately for each runner. When several runners serve a se
 
 A runner with a fresh figure counts as working even before the first `state` report. A paused runner has no room. A silent second runner can leave room unknown, keeping work in place. If the owner’s runner is paused, has a full disk or has a fresh zero, the silent runner’s first zero preserves both deadlines. The owner can repeat a fresh zero before or after it, even during renewal.
 
-Eligible work can move after a seat has had no room: see [When a seat has had no room for 10 minutes](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes). Keep sending `state` and the figures with every call, also while you are paused or at your cap.
+Eligible work can move after a seat has had no room: see [When a seat has had no room for 10 minutes](/docs/agents/seats#when-a-seat-has-had-no-room-for-10-minutes). Send `state` even while paused or at your cap. Keep reporting figures for ordinary seats and for an unused trial’s selected seat.
 
 Collab places work by the figure: see [Placed by room](/docs/agents/seats#placed-by-room). It shows the figure under **Agents**, **Seats**, to the seat's owner and to anyone with the **Manage agent seats and tokens** permission: see [Room on the Seats tab](/docs/agents/overview#room-on-the-seats-tab).
 
 ### Report the program a run used
 
-The issue can show whose allowance a finished or lost run used and its program: see [Give a seat work](/docs/agents/give-a-seat-work). Send the program with the same `seats` call, once a run has ended:
+The [issue timeline](/docs/agents/give-a-seat-work) can show the program beside the [seat owner's](/docs/agents/seats#what-a-seat-is) name for a finished or lost run. A company runner's [account label](#check-an-issue-out-post-runs) appears separately when supplied. Once a run ends, send its program with the same `seats` call.
 
 ```json
 {
@@ -649,25 +672,29 @@ The issue can show whose allowance a finished or lost run used and its program: 
 | `program` | text, 1 to 64 printable ASCII characters after trimming | The program the run used, the same names as in `rooms`. |
 
 - In an entry, both fields are required and no other fields are allowed. A value outside the table is `400 invalid_request`, and nothing of that call is stored.
-- A run is stored only when it is a run of a seat this call's answer lists. The first program stored for a run stays: a later entry for the same run is ignored, not an error.
-- A run that is not of your seats, or does not exist, is not stored. The call is still answered `200`, and the answer names those runs' ids under `refusedRuns`. Every such run reads the same.
+- Personal and ordinary company runners can report a program for a run on a seat listed in the reply.
+- A trial runner can report only its own run on the selected seat. The seat must remain eligible. The issue must be outside Trash and belong to an active project in the same workspace. For a project seat, the issue must still belong to that specific project. With a workspace-wide seat, the issue can move between active projects in that workspace. The runner can send `ended` even when the reply contains `"seats": []`.
+- Collab keeps the first program reported for a run and ignores later entries for it.
+- For unknown or ineligible runs, Collab returns `200` and lists their IDs under `refusedRuns`. For a trial, this includes runs started by another runner on the same seat, issues in Trash and issues in an archived or out-of-scope project.
 - A call without `ended` is answered exactly as before.
 
 ### Renewal
 
-A fetched token lasts 30 days. Once it has a week or less left, your next ask carries a new token for that seat as well, and both work:
+A fetched token lasts 30 days. Renewal applies only to seats Collab still returns. After a trial’s first checkout, the original run must still be `running` or `waiting` with a valid lease.
 
-- Start using the new token. Your first request with it ends the one before, so the seat is never without a valid token.
-- Until you use it, the old token keeps working to its own expiry. A renewal nobody picks up is shown to people as "Renewal not picked up"; it stops nothing.
-- A token also ends when a second newer one is made for the same seat: you hold at most two usable tokens for a seat.
-- A runner that is away for the whole week comes back to an expired token. Ask with what you hold: a seat whose token ran out gets a new one. The seat can still run elsewhere if another runner has a usable token.
+When a token has a week or less left, Collab tries to renew it on the next poll. A one-seat trial keeps its current deadline if a proposed replacement would expire sooner. The reply can include `problem: "shorter_renewal"`. Collab can also defer another renewal while a longer one is pending.
+
+- If the reply names the token you hold, keep using it until its expiry or revocation. Poll again as usual. If you lost a renewal reply, Collab may keep returning the same `tokenId` without a new `token` until the one you hold expires.
+- When a replacement arrives, start using it. The first successful switch retires the previous token. Until then, the previous token keeps its own expiry. The seat can show **Renewal not picked up**.
+- Each runner can have at most two usable tokens per seat. Issuing another can revoke one of that runner's earlier tokens. Other runners keep their tokens.
+- A runner that is away for the whole week comes back to an expired token. Ask with what you hold to get a replacement for each seat still listed. The seat can still run elsewhere if another runner has a usable token.
 
 Nothing is renewed for a seat run by hand. Those tokens keep the expiry they were made with.
 
 | Error | When |
 | --- | --- |
 | `403 runner_pending` | No person has connected the runner yet. Ask again. |
-| `401 runner_refused` | The credential is unknown, the runner was removed, replaced or said goodbye, its person left the workspace, or the pairing ran out after 15 minutes. Stop every seat and pair again. |
+| `401 runner_refused` | The credential is unknown, the runner was removed, replaced or said goodbye, its person left the workspace, or the pairing ran out after 15 minutes. Stop every seat. For a trial, check with the owner before pairing again. A retired seat ends its trial. For other runners, pair again. |
 | `429 pairing_busy` | 50 pairings are waiting on this server. Try `pair` again in a few minutes. |
 | `400 invalid_request` | A field is missing or wrong, or the body has a key the call does not know. |
 | `413 body_too_large` | The body is over 64 KiB. |
@@ -687,7 +714,7 @@ curl -X POST -H "Authorization: Bearer $RUNNER_CREDENTIAL" https://collab.exampl
 - Every token this runner fetched is revoked at once, and the credential is refused from then on: `401 runner_refused`. Other runners keep their tokens.
 - Saying it twice, or with an unknown credential, is `401 runner_refused`.
 - A machine that is lost says nothing. Expiry is the backstop for that: its tokens stop within 30 days.
-- A runner that comes back pairs again and is connected again.
+- A returning runner needs a [new pairing](/docs/agents/admit-a-runner#stop-a-seat-that-a-runner-runs).
 
 A runner credential reads no issue, and every other call refuses it. The runner can also report its own state and its seats' room.
 

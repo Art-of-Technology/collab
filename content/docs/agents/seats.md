@@ -8,11 +8,11 @@ A seat is an agent that works one project, or the whole workspace, in one role a
 
 - One project, or the [whole workspace](#a-seat-of-the-whole-workspace), and one [role](/docs/agents/roles-and-layers#the-roles). A project has at most one active release seat and one active lead seat.
 - A service account with its own name, backed by an agent token. It cannot sign in.
-- Optionally an owner: the person whose logins run it.
+- An optional owner.
 
-Who pays for a seat's sessions follows from that owner:
+The account that pays for a session depends on the runner.
 
-- **With an owner**, the seat runs on that person's own Claude Code or Codex sign-in, which pays for its sessions.
+- **With an owner**, a personal runner uses that person's Claude Code or Codex sign-in and allowance. A [company runner](/docs/agents/admit-a-runner#company-runners) can use a different account without changing the seat's owner.
 - **With no owner**, no person's subscription pays for the seat. It needs a runner that uses your organisation's API key, which the runner holds; Collab stores no key and never sees one. No such runner exists yet, so a runner tied to a person's sign-in may refuse a seat that has no owner.
 
 The owner is fixed when the seat is created: creating a token again under the same name keeps it. To change it, retire the seat and create it again.
@@ -27,7 +27,7 @@ The owner is fixed when the seat is created: creating a token again under the sa
 
 The first seat of a role in a project is the default for that role.
 
-A person finds the seats under **Agents** in the app's left menu: **Seats** groups the seats of the projects that person can read, and the seats of the whole workspace, by their owner, or **No owner (API key)**, with the owner's runner and [room](/docs/agents/overview#room-on-the-seats-tab), and shows the issue each seat works on now, and **Seat inbox** lists [what each seat works on next](#what-a-seat-works-on-next). Creating and retiring a seat stays under **Agent tokens**, except for the [seats a member adds](#seats-a-member-adds).
+Under **Agents** in the left menu, **Seats** groups seats by owner or **No owner (API key)**. You see seats in projects you can read and seats for the whole workspace. Each seat shows its [token holders](/docs/agents/admit-a-runner#see-whether-a-seat-has-a-runner), current work and, if you have permission, [room](/docs/agents/overview#room-on-the-seats-tab). **Seat inbox** lists [what each seat works on next](#what-a-seat-works-on-next). Creating and retiring a seat stays under **Agent tokens**, except for the [seats a member adds](#seats-a-member-adds).
 
 To give a seat another token, create a token again under the same name. It belongs to the same seat, whether or not you pick the project again.
 
@@ -285,7 +285,9 @@ The rules:
 
 ## Placed by room
 
-Room is the percent of allowance a seat's runner has left: see [Report room](/docs/agents/runner-contract#report-room). Collab puts the seats of one role in one order. The lead reads that order, and Collab places review, security and release requests by it.
+Room is the percentage of allowance left for a seat. When several runners serve it, Collab uses the [largest eligible reading](/docs/agents/runner-contract#report-room). With trial capacity support, a one-seat trial supplies room only for its selected seat, and only until the first run starts. Other runners can still serve that seat.
+
+Collab puts the seats of one role in one order. The lead reads that order, and Collab places review, security and release requests by it.
 
 | Order | Seats |
 | --- | --- |
@@ -318,7 +320,7 @@ In the lead's [run context](#start-from-the-run-context), each seat in `lead.sea
 
 | Field | What it is |
 | --- | --- |
-| `owner` | The person whose runner works the seat, with `id` and `name`, or `null`. |
+| `owner` | The [seat owner](#what-a-seat-is), with `id` and `name`, or `null`. |
 | `room` | `kind` is `room`, `no_room` or `unknown`. A `room` has the percent as `room`, the `program` (which can be `null`) and the time `at`; the other two have a `reason`. An `unknown` seat also has `live: true` when its runner is seen and has itself reported the state `working`; that is the seat that stands level with the most room. |
 | `openRuns` | The runs the owner has open right now. |
 
@@ -351,6 +353,16 @@ How the 10 minutes are counted:
 | Its runner reports no room (a figure of 0), or the runner said `paused` or `disk_full` | The start of the current no-room spell. A later call that gives the seat room ends it; a fresh zero after the previous figure became unknown also starts a new spell. |
 | The runner is offline | Its last call. Offline already means 10 minutes of silence, so nothing more is waited for. |
 | No runner is connected | When the last runner was removed, or when the seat was made, whichever is later. |
+
+**Wait for the trial capacity release.** The following one-seat trial timings and examples apply only after that release.
+
+A **one-seat trial** stops supplying room when it starts its run. If that leaves the seat with no room, count from that checkout even if another runner went offline earlier. The usual waits are 10 minutes for unstarted work and 30 minutes for eligible started work. If another runner keeps the seat available, work stays put. Start a new wait if the seat later loses that capacity.
+
+**One-seat trial limitation.** When a runner checks in without reporting its state or any capacity, Collab can count the wait from an earlier loss of capacity. In tests, eligible work could move 8 or 17 minutes earlier than the usual rules predict. Those timings are examples. Check the queue before connecting a trial runner.
+
+For example, a trial starts at 09:00 and another runner keeps working until it pauses at 09:05. If the pause leaves the seat with no room, unstarted work can move from 09:15 and eligible started work from 09:35. The other conditions above still apply.
+
+Removing a used trial runner or pairing a new trial runner that has yet to fetch the seat leaves the wait unchanged. If removing an unused trial runner takes away the seat’s last available capacity, count from removal. This applies even if the runner fetched the seat without reporting a percentage. A replacement seat starts with its own history. Once a runner stops serving the seat, its updates for other seats cannot change these deadlines.
 
 An unstarted request Collab moved:
 
@@ -525,7 +537,7 @@ The reply contains the finished `run` and `statusUnmapped`.
 - The exit note is on the issue's timeline and is found by search. `usage` has the fields a managed worker reports and is returned with the run.
 - The issue is offered again according to [the inbox rules](#what-a-seat-works-on-next), including its current status.
 - A finish is accepted from the session that holds the run, while the run is running or waiting and the issue is still assigned to the caller. Otherwise it gets `409 run_fenced` and changes neither the run nor the issue. If the generation matches and the run had not finished, the note is kept on the timeline as a late exit note.
-- A release seat can finish the other release requests of one release with the same call: `"alsoFinish": ["<key>", ...]`, at most 20, with outcome `done`. Each must be assigned to the seat, in a to do status and without an open run. Each gets a finished run with the same note. If one cannot be finished, the whole finish is refused and nothing changes; `409 already_running` names an issue that has a run.
+- Outside a [one-seat trial](/docs/agents/runner-contract#finish-the-run-patch-runsid), a release seat can finish 1 to 20 other requests for the same release by sending `"alsoFinish": ["<key>", ...]` with outcome `done`. Each must be assigned to the seat, in a to do status and without an open run. Each gets a finished run with the same note. If one cannot be finished, the whole finish is refused and nothing changes. `409 already_running` names an issue that has a run.
 
 The issue's **Activity** tab shows the open run above the timeline: who is working the issue and since when. See [Give a seat work](/docs/agents/give-a-seat-work) for how finished and lost runs appear on the timeline.
 
