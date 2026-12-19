@@ -39,10 +39,10 @@ async function retiredTrials(db: DB, runnerIds: string[]) {
   return new Set(rows.map(row => row.id));
 }
 
-async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: SeatIdentity,
-  reply?: { tokenId: string | null; expiresAt: Date | null }) {
-  const read = () => db.$queryRaw<{ usedAt: Date | null; leaseUntil: Date | null; userId: string | null; ownerId: string | null; projectId: string | null; role: string | null; customRoleId: string | null; tokenExpiresAt: Date | null }[]>`
-    SELECT r."trialUsedAt" AS "usedAt", s."userId", s."ownerId", s."projectId", s.role, s."customRoleId", t."tokenExpiresAt",
+type TrialReply = { tokenId: string | null; expiresAt: Date | null };
+
+const trialStatus = (runnerId: string, seatId: string, seat?: SeatIdentity, reply?: TrialReply) => Prisma.sql`
+    SELECT r."trialUsedAt" AS "usedAt", s."userId", t."tokenExpiresAt",
       (SELECT MAX(j."leaseUntil") FROM "AgentRun" j
         JOIN "Issue" i ON i.id = j."issueId" AND i."workspaceId" = r."workspaceId" AND i."deletedAt" IS NULL
         JOIN "Project" p ON p.id = i."projectId" AND p."workspaceId" = r."workspaceId" AND p."isArchived" IS NOT TRUE
@@ -52,13 +52,19 @@ async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: Se
     FROM "AgentRunner" r
     LEFT JOIN "AgentSeat" s ON s.id = r."trialSeatId" AND s."workspaceId" = r."workspaceId"
       AND s."byRunner" AND s."retiredAt" IS NULL AND s."ownerId" IS NOT NULL
+      ${seat ? Prisma.sql`AND s."userId" = ${seat.userId} AND s."ownerId" = ${seat.ownerId} AND s.role = ${seat.role}
+        AND s."projectId" IS NOT DISTINCT FROM ${seat.projectId} AND s."customRoleId" IS NOT DISTINCT FROM ${seat.customRoleId}` : Prisma.empty}
       AND (s."projectId" IS NULL OR EXISTS (SELECT 1 FROM "Project" p WHERE p.id = s."projectId" AND p."isArchived" IS NOT TRUE))
       AND (EXISTS (SELECT 1 FROM "Workspace" w WHERE w.id = s."workspaceId" AND w."ownerId" = s."ownerId")
         OR EXISTS (SELECT 1 FROM "WorkspaceMember" m WHERE m."workspaceId" = s."workspaceId" AND m."userId" = s."ownerId" AND m.status))
     LEFT JOIN "AppToken" t ON t.id = ${reply?.tokenId ?? null} AND t."runnerId" = r.id
-      AND t."workspaceId" = r."workspaceId" AND t."userId" = s."userId" AND NOT t."isRevoked"
+      AND t."workspaceId" = r."workspaceId" AND t."userId" = s."userId" AND NOT t."isRevoked" AND t."tokenExpiresAt" = ${reply?.expiresAt ?? null}
       AND EXISTS (SELECT 1 FROM "WorkspaceMember" m WHERE m."workspaceId" = t."workspaceId" AND m."userId" = t."userId" AND m.status)
     WHERE r.id = ${runnerId} AND r."trialSeatId" = ${seatId} AND r."removedAt" IS NULL AND NOT ${retiredTrial()}`;
+
+async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: SeatIdentity, reply?: TrialReply) {
+  const read = () => db.$queryRaw<{ usedAt: Date | null; leaseUntil: Date | null; userId: string | null; tokenExpiresAt: Date | null }[]>(
+    trialStatus(runnerId, seatId, seat, reply));
   let [current] = await read();
   let now = new Date();
   if (current?.leaseUntil && current.leaseUntil < now) {
@@ -70,11 +76,9 @@ async function trialDelivery(db: DB, runnerId: string, seatId: string, seat?: Se
     now = new Date();
   }
   if (!current) throw new HandoffError('runner_refused', 'This runner credential is not accepted', 401);
-  const { usedAt, leaseUntil, userId, ownerId, tokenExpiresAt } = current;
-  const eligible = !!userId && (!seat || (userId === seat.userId && ownerId === seat.ownerId && current.projectId === seat.projectId
-    && current.role === seat.role && current.customRoleId === seat.customRoleId));
-  const tokenCurrent = !reply?.tokenId || (!!tokenExpiresAt && tokenExpiresAt > now && tokenExpiresAt.getTime() === reply.expiresAt?.getTime());
-  return { usedAt, tokenCurrent, deliver: eligible && (!usedAt || (leaseUntil != null && leaseUntil >= now)) };
+  const { usedAt, leaseUntil, userId, tokenExpiresAt } = current;
+  const tokenCurrent = !reply?.tokenId || (!!tokenExpiresAt && tokenExpiresAt > now);
+  return { usedAt, tokenCurrent, deliver: !!userId && (!usedAt || (leaseUntil != null && leaseUntil >= now)) };
 }
 
 const hash = (credential: string) => createHash('sha256').update(credential).digest('hex');
@@ -190,7 +194,7 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
         CASE WHEN r."lastSeenAt" > LEAST(t."revokedAt", t."tokenExpiresAt")
           THEN GREATEST(began, r."updatedAt", f.at) ELSE r."lastSeenAt" END AS "lastSeenAt",
         cutoff.waiting, cutoff.since,
-        CASE WHEN r.kind <> 'company' OR (cutoff.observed AND r."trialSeatId" IS NOT NULL)
+        CASE WHEN (cutoff.observed AND r."trialSeatId" IS NOT NULL)
           OR (r."trialSeatId" IS NULL AND t.id = ANY(cutoff.withdrawn))
           THEN began ELSE GREATEST(r."updatedAt", f.at,
             CASE WHEN r."trialSeatId" IS NULL AND r.state = 'working' AND NOT cutoff.waiting THEN cutoff.since END,
@@ -245,7 +249,7 @@ async function roomLosses(tx: Prisma.TransactionClient, checks: LossChecks, now:
 type Peer = { id: string; updatedAt: Date; roomAt: Date | null };
 type RoomChanges = Map<string, Set<string> | 'recovered' | Peer[]>;
 
-async function roomHistory(tx: Prisma.TransactionClient, workspaceId: string, seats: RoomSeat[], at: Date, departing?: string) {
+async function roomHistory(tx: Prisma.TransactionClient, workspaceId: string, seats: RoomSeat[], at: Date, departing?: string, handoff: string | null = null) {
   const rows = await tx.$queryRaw<{ actorId: string; action: string | null; createdAt: Date | null; unconfirmed: string[]; coveredAt: Date | null; repeated: boolean | null; pendingOnly: boolean }[]>`
     SELECT s."userId" AS "actorId", a.action, a."createdAt", ARRAY(
       SELECT r.id FROM "AppToken" t JOIN "AgentRunner" r ON r.id = t."runnerId"
@@ -255,15 +259,16 @@ async function roomHistory(tx: Prisma.TransactionClient, workspaceId: string, se
         OR (t."updatedAt" = t."createdAt" AND t."createdAt" >= GREATEST(a."createdAt", r."lastSeenAt")))
     ) AS unconfirmed, pending.*
     FROM "AgentSeat" s LEFT JOIN LATERAL (
-      SELECT MAX((e.details->'pending'->>'loss')::timestamp) AS "coveredAt",
-        bool_or(e.details->'pending' ? 'repeated') AS repeated,
+      SELECT MAX((evidence->>'loss')::timestamp) AS "coveredAt",
+        bool_or(evidence ? 'repeated') AS repeated,
         count(*) > 0 AND NOT EXISTS (
           SELECT 1 FROM "AppToken" t WHERE t."runnerId" = ${departing ?? null} AND t."userId" = s."userId"
             AND t."workspaceId" = s."workspaceId" AND NOT t."isRevoked" AND t."tokenExpiresAt" > ${at}
             AND NOT ${replacedAtExpiry} AND NOT ${unconfirmedToken(Prisma.sql`t.id`)}
         ) AS "pendingOnly"
       FROM "AppAuditLog" e
-      WHERE e."workspaceId" = s."workspaceId" AND e.action = 'agent_token.created' AND e.details ? 'pending'
+      CROSS JOIN LATERAL (SELECT COALESCE(e.details->'pending', ${handoff}::jsonb->e.id) AS evidence) saved
+      WHERE e."workspaceId" = s."workspaceId" AND e.action = 'agent_token.created' AND evidence IS NOT NULL AND NOT (e.details ? 'withdrawn')
         AND e.details->>'runnerId' = ${departing ?? null} AND e.details->>'serviceUserId' = s."userId"
     ) pending ON TRUE LEFT JOIN LATERAL (
       SELECT "workspaceId", "actorId", action, "createdAt" FROM "AppAuditLog" WHERE "workspaceId" = s."workspaceId" AND "actorId" = s."userId"
@@ -451,7 +456,7 @@ async function matchingSeats(db: DB, workspaceId: string, selected: SeatIdentity
 
 /** Capture the spell before removal or revocation. A paused runner can have no
  * cached figure even while the seat has an open spell. */
-async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: string, runnerId: string, selected?: SeatIdentity[], prior?: Set<string>) {
+async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: string, runnerId: string, selected?: SeatIdentity[], prior?: Set<string>, handoff?: string | null) {
   // Take the history for the linked seats in the same snapshot as their identity.
   const linked = selected ? [] : await tx.$queryRaw<(SeatIdentity & { company: boolean; retired: string[] })[]>`
     SELECT s.id, s."userId", s."ownerId", s."projectId", s.role, s."customRoleId", r.kind = 'company' AS company,
@@ -491,7 +496,7 @@ async function prepareSharedRefresh(tx: Prisma.TransactionClient, workspaceId: s
     OR: [{ id: { in: shared } }, { rooms: { some: { runnerId } }, AND: { rooms: { some: { runner: { kind: 'company' } } } } }],
   });
   if (!seats.length) return;
-  const history = await roomHistory(tx, workspaceId, seats, observedAt, runnerId);
+  const history = await roomHistory(tx, workspaceId, seats, observedAt, runnerId, handoff);
   return (at: Date, changes?: RoomChanges, revoked: { id: string; createdAt: Date }[] = []) => {
     // History already excludes unconfirmed tokens. Only correct IDs from this revocation.
     const ahead = new Set(revoked.filter(row => row.createdAt > at).map(row => row.id));
@@ -829,15 +834,24 @@ export async function fetchSeats(credential: string, have: string[],
       AND t."userId" = ANY(${seats.map(seat => seat.userId)}) ${ids ? Prisma.sql`AND t.id = ANY(${ids})` : Prisma.empty}
       ORDER BY t."createdAt" DESC` : [];
   const issued = new Map<string, { seatId: string; auditId: string; peers: Peer[] }>();
+  let handoff: string | null = null;
   let confirmation: ((tx: Prisma.TransactionClient) => Promise<boolean>) | undefined;
-  const confirm = async (db: DB, ids: string[]) => {
+  const confirm = async (ids: string[], tx?: Prisma.TransactionClient) => {
     const audits = ids.flatMap(id => issued.has(id) ? [issued.get(id)!.auditId] : []);
     if (trialSeatId || !audits.length) return;
     const scope = Prisma.sql`id = ANY(${audits}) AND "workspaceId" = ${workspaceId} AND action = 'agent_token.created'`;
+    const clear = (db: Prisma.TransactionClient) => db.$executeRaw`UPDATE "AppAuditLog" SET details = details - 'pending' WHERE ${scope} AND details ? 'pending'`;
+    if (tx) return clear(tx);
     try {
-      await db.$executeRaw`UPDATE "AppAuditLog" SET details = details - 'pending' WHERE ${scope} AND details ? 'pending'`;
+      await prisma.$transaction(async tx => {
+        const [row] = await tx.$queryRaw<{ pending: string | null }[]>`
+          SELECT jsonb_object_agg(id, details->'pending')::text AS pending FROM (
+            SELECT id, details FROM "AppAuditLog" WHERE ${scope} AND details ? 'pending' ORDER BY id FOR UPDATE
+          ) locked`;
+        handoff = row.pending;
+        await clear(tx);
+      });
     } catch (error) {
-      if (!Object.is(db, prisma)) throw error;
       // Wait out the write before deciding whether only its acknowledgement was lost.
       confirmation = async tx => {
         const rows = await tx.$queryRaw<{ confirmed: boolean }[]>`
@@ -875,12 +889,12 @@ export async function fetchSeats(credential: string, have: string[],
         reportTransaction = undefined;
       }
       const audits = ids.filter(id => !contributions.has(id)).map(id => issued.get(id)!.auditId);
-      const refresh = await prepareSharedRefresh(tx, workspaceId, runner.id, seats.filter(seat => seatIds.has(seat.id)), priorRetirements);
+      const refresh = await prepareSharedRefresh(tx, workspaceId, runner.id, seats.filter(seat => seatIds.has(seat.id)), priorRetirements, handoff);
       if (confirmation && await confirmation(tx)) return true;
       const now = new Date();
       const deliveries = audits.length ? await tx.$queryRaw<{ id: string }[]>`
         WITH delivery AS (
-          SELECT a.id, t."userId", a.details->'pending' AS pending, t."isRevoked" OR t."updatedAt" = t."createdAt" AS unused
+          SELECT a.id, t."userId", COALESCE(a.details->'pending', ${handoff}::jsonb->a.id) AS pending, t."isRevoked" OR t."updatedAt" = t."createdAt" AS unused
           FROM "AppAuditLog" a JOIN "AppToken" t ON t.id = a.details->>'tokenId' AND t."runnerId" = ${runner.id}
           WHERE a.id = ANY(${audits}) AND a."workspaceId" = ${workspaceId} AND a.action = 'agent_token.created'
             AND NOT (a.details ? 'withdrawn') FOR UPDATE OF a
@@ -1150,7 +1164,7 @@ export async function fetchSeats(credential: string, have: string[],
       const accounts = new Map(current.map(seat => [seat.userId, seat.id]));
       const last = held.lastSeenAt;
       const contact = last && last > held.updatedAt ? last : held.updatedAt;
-      const coverage = company && !trialSeatId ? Prisma.sql`,
+      const coverage = !trialSeatId ? Prisma.sql`,
         CASE WHEN t."createdAt" > ${contact} THEN (
           SELECT range_agg(tsrange(p."createdAt", LEAST(p."revokedAt", p."tokenExpiresAt"), '[]'))
             @> tsrange(GREATEST(${contact}::timestamp, MIN(p."createdAt")), t."createdAt", '[]')
@@ -1197,8 +1211,9 @@ export async function fetchSeats(credential: string, have: string[],
       const readings = await refreshRoom(tx, workspaceId, changed, at, sources, { runnerId: runner.id, allowed, report: async () => {
         const touch = reportedContact && (!last || last < cutoff);
         // Overlapping renewals preserve contact. A figure confirms only its seat.
-        const reconnected = company && connections.some(token => token.active && reportedSeats.has(accounts.get(token.userId)!)
-          && !token.unavailable && token.createdAt > contact && !token.covered);
+        const reconnected = connections.some(token => token.active && reportedSeats.has(accounts.get(token.userId)!)
+          && !token.unavailable && token.createdAt > contact && !token.covered
+          && (company || sources?.get(accounts.get(token.userId)!)?.some(row => row.kind === 'company' && row.usable)));
         const seen = reconnected && !trialSeatId && (!last || at > last) ? at : touch ? now : undefined;
         // Order used trial reports even when state repeats.
         const version = trialSeatId && held.trialUsedAt && state ? new Date(Math.max(+at, +held.updatedAt + 1)) : undefined;
@@ -1207,10 +1222,12 @@ export async function fetchSeats(credential: string, have: string[],
           confirmState = async tx => {
             const current = await trialDelivery(tx, runner.id, trialSeatId, seats[0], answer[0]);
             if (!current.deliver || !current.tokenCurrent) return;
-            await tx.agentRunner.updateMany({
-              where: { id: runner.id, trialSeatId, removedAt: null, lastSeenAt: last, state: held.state, updatedAt: version },
-              data: { state, updatedAt: version },
-            });
+            const now = new Date();
+            await tx.$executeRaw`
+              UPDATE "AgentRunner" SET state = ${state} WHERE id = ${runner.id} AND "updatedAt" = ${version}
+                AND "lastSeenAt" IS NOT DISTINCT FROM ${last} AND state IS NOT DISTINCT FROM ${held.state}
+                AND EXISTS (SELECT 1 FROM (${trialStatus(runner.id, trialSeatId, seats[0], answer[0])}) live
+                  WHERE "usedAt" = ${held.trialUsedAt} AND "leaseUntil" >= ${now} AND "tokenExpiresAt" > ${now})`;
             confirmState = undefined;
           };
         } else if (touch && !capacityAccepted && company) await heartbeat(tx);
@@ -1255,7 +1272,7 @@ export async function fetchSeats(credential: string, have: string[],
       if (evidence.length) await tx.$executeRaw`
         UPDATE "AppAuditLog" a SET details = jsonb_set(details, '{pending,loss}', to_jsonb(c.loss))
         FROM (VALUES ${Prisma.join(evidence)}) c(id, loss) WHERE a.id = c.id AND a.details ? 'pending'`;
-      await confirm(tx, [...accepted.keys()]);
+      await confirm([...accepted.keys()], tx);
       contributions = accepted;
       if (accepted.size) reportTransaction = held.xid;
     });
@@ -1287,7 +1304,7 @@ export async function fetchSeats(credential: string, have: string[],
         }
         if (pending.length) {
           // Membership or another token can change during confirmation, even if only the reply was lost.
-          await confirm(prisma, pending);
+          await confirm(pending);
           pending = [];
           continue;
         }
