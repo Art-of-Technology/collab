@@ -540,7 +540,7 @@ For a [one-seat trial](/docs/agents/admit-a-runner#one-seat-trial), the response
 
 After checkout, Collab returns the selected seat only while the trial runner’s own run is `running` or `waiting` with a valid lease. This applies whether the runner holds the token or needs a new one. [Finish that run alone](#finish-the-run-patch-runsid). Keep sending `state` and omit `rooms` for the used trial, even while its seat still appears.
 
-Once the run ends or its lease expires, `seats` is empty. The trial runner can still [report the program its own run used](#report-the-program-a-run-used) if the selected seat remains eligible. With the [trial capacity rules](#report-room) in place, a used trial contributes no capacity to another start. Ordinary company and personal runners omit `runner.trial`.
+Once the run ends or its lease expires, `seats` is empty. The trial runner can still [report the program its own run used](#report-the-program-a-run-used) if the selected seat remains eligible and the run’s project is still active in the same workspace. With the [trial capacity rules](#report-room) in place, a used trial contributes no capacity to another start. Ordinary company and personal runners omit `runner.trial`.
 
 A runner can get its seats' tokens from Collab instead of having them entered by hand. The calls below use `/api/runner` and take no seat token. People's steps are on [Connect a runner](/docs/agents/admit-a-runner).
 
@@ -673,9 +673,9 @@ The issue can show whose allowance a finished or lost run used and its program: 
 
 - In an entry, both fields are required and no other fields are allowed. A value outside the table is `400 invalid_request`, and nothing of that call is stored.
 - Personal and ordinary company runners can report a program for a run on a seat listed in the reply.
-- A trial runner can report only its own run on the selected seat. If that seat is still eligible, Collab accepts the `ended` entry even when the reply contains `"seats": []`.
+- A trial runner can report only its own run on the selected seat. The seat must remain eligible and the run’s project must still be active in the same workspace, including for a workspace-wide seat. When both conditions hold, Collab accepts the `ended` entry even when the reply contains `"seats": []`.
 - Collab keeps the first program reported for a run and ignores later entries for it.
-- For unknown or ineligible runs, Collab returns `200` and lists their IDs under `refusedRuns`. For a trial, this includes any run another runner started on the same seat.
+- For unknown or ineligible runs, Collab returns `200` and lists their IDs under `refusedRuns`. For a trial, this includes runs another runner started on the same seat and runs whose project is archived or belongs to another workspace.
 - A call without `ended` is answered exactly as before.
 
 ### Renewal

@@ -106,7 +106,9 @@ A fetched token lasts 30 days. Automatic renewal applies only to seats the runne
 
 If a token may have leaked, choose **Renew tokens** under **Agents**, **Runners** and confirm. This immediately revokes all tokens that runner fetched. Other runners can keep working. At its next check-in, about a minute later, the runner gets replacements only for seats it still receives. Renewal never changes a trial's seat or resets its allowance.
 
-After a trial starts its run, Collab sends a replacement token only while that run is running or waiting with a valid lease. Once the run ends or the lease expires, **Renew tokens** still revokes the old tokens, but the runner gets no seat or replacement token. It can still [report the program it used](/docs/agents/runner-contract#report-the-program-a-run-used) for its own run if the selected seat remains eligible.
+After a trial starts its run, Collab sends a replacement token only while that run is running or waiting with a valid lease. Once the run ends or the lease expires, **Renew tokens** still revokes the old tokens, but the runner gets no seat or replacement token.
+
+The trial runner can still [report the program it used](/docs/agents/runner-contract#report-the-program-a-run-used) for its own run if the selected seat remains eligible and the run’s project is still active in the same workspace. Collab checks the run’s project even if you chose **Whole workspace**.
 
 A fetched token is also revoked at once when:
 
