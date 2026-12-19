@@ -13,20 +13,24 @@ module.exports = async function runnerDeliveryCases(t, {
     await setPendingDeadline(tokenId, new Date(deadline));
     const [, renewal] = await refresh();
     assert.ok(renewal.seats[0].expiresAt && renewal.seats[0].tokenId !== tokenId);
-    let now = deadline - 1, pruned = false;
+    let now = deadline - 1, pruned = false, roomWrites = 0;
     class Clock extends Date {
       constructor(value = now) { super(value); }
       static now() { return now; }
     }
     const transact = prisma.$transaction;
     prisma.$transaction = (work, ...options) => transact.call(prisma, tx =>
-      afterRead(tx.appToken, 'updateManyAndReturn', () => { pruned = true; now = deadline; }, () => work(tx)), ...options);
+      afterRead(tx.appToken, 'updateManyAndReturn', () => { pruned = true; now = deadline; }, () =>
+        afterRead(tx.agentSeatRoom, 'upsert', ({ where: { seatId_runnerId: key } }) => {
+          if (key.runnerId === runnerId && key.seatId === ada.id) roomWrites++;
+        }, () => work(tx))), ...options);
     const report = { state: 'working', rooms: [{ seat: ada.id, room: 63, program: 'test' }] };
     try {
       const reply = await loadRunners(Clock, loadTokens(Clock)).fetchSeats(credential, [tokenId], report);
       assert.ok(pruned);
       assert.ok(reply.seats[0].tokenId && reply.seats[0].tokenId !== tokenId);
       assert.deepEqual(Array.from(reply.refused ?? []), []);
+      assert.equal(roomWrites, 1);
       assert.equal((await prisma.agentSeatRoom.findUniqueOrThrow({ where: { seatId_runnerId: { runnerId, seatId: ada.id } } })).room, 63);
     } finally { prisma.$transaction = transact; }
   });
