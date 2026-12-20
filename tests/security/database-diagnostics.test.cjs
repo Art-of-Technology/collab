@@ -2,6 +2,20 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { load } = require('./helpers.cjs');
 
+test('separate production bundles in one process share one Prisma client', t => {
+  const { Prisma, PrismaClient } = require('@prisma/client');
+  const Client = t.mock.fn(PrismaClient);
+  const runtime = { global: {}, process: { env: { NODE_ENV: 'production' } } };
+  const loadBundle = () => load('src/lib/prisma.ts', {
+    '@prisma/client': { Prisma, PrismaClient: Client },
+    './database-diagnostics': load('src/lib/database-diagnostics.ts'),
+    './issue-visibility': load('src/lib/issue-visibility.ts'),
+  }, runtime);
+  loadBundle();
+  loadBundle();
+  assert.equal(Client.mock.callCount(), 1);
+});
+
 function fixture() {
   let clock = 0;
   const scheduled = [], logs = [];
