@@ -78,3 +78,12 @@ test('bounded lists use stable cursors and omit recipients', async () => {
   assert.equal(second.nextCursor, null);
   await assert.rejects(lib.listPages('reader', { ...where, limit: '101' }), { status: 400 });
 });
+
+test('stale visibility changes cannot reopen a private page', async () => {
+  const { lib, input } = fixture();
+  const { page } = await lib.publishPage('seat', input);
+  const expectedUpdatedAt = page.updatedAt.toISOString();
+  await lib.updatePage('owner', page.id, { visibility: 'private', expectedUpdatedAt });
+  await assert.rejects(lib.updatePage('admin', page.id, { visibility: 'workspace', expectedUpdatedAt }), { status: 409 });
+  await assert.rejects(lib.readPage('reader', page.id), { status: 404 });
+});

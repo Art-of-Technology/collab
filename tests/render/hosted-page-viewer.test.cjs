@@ -22,7 +22,7 @@ async function render(userId, workspaceId = 'team') {
         assert.equal(id, 'p');
         if (actor === 'outsider') throw new HostedPageError();
         return { id, title: 'Plan', createdById: 'seat', ownerId: 'owner', workspaceId: 'w',
-          issueId: 'i', version: 2, visibility: 'workspace', sharedWith: [] };
+          issueId: 'i', updatedAt: new Date(), version: 2, visibility: 'workspace', sharedWith: [] };
       },
     },
     '@/lib/workspace-authority': {

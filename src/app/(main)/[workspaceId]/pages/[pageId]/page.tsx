@@ -50,6 +50,7 @@ export default async function HostedPage({
       version={page.version}
       issueHref={page.issueId ? `/${encodeURIComponent(workspace.slug)}/issues/${encodeURIComponent(page.issueId)}` : undefined}
       management={canManage ? {
+        updatedAt: page.updatedAt.toISOString(),
         workspaceName: workspace.name,
         visibility: page.visibility,
         sharedWith: page.sharedWith,

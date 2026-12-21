@@ -39,7 +39,7 @@ test('mobile viewer runs page scripts but blocks storage and network access', as
       import { PageViewer } from './src/components/pages/PageViewer';
       createRoot(document.querySelector('main')).render(
         <PageViewer id="${published.id}" title={'Very long title '.repeat(12)} author="Planner" version={1}
-          issueHref="/team/issues/i" management={{ workspaceName: 'Team', visibility: 'private',
+          issueHref="/team/issues/i" management={{ updatedAt: '${published.updatedAt.toISOString()}', workspaceName: 'Team', visibility: 'private',
             isOwner: true, sharedWith: ['former-member'], members: [{ id: 'reader', name: 'Alex' }] }} />
       );
     ` },
@@ -110,12 +110,13 @@ test('mobile viewer runs page scripts but blocks storage and network access', as
   await page.getByText('Alex').click();
   await page.getByRole('button', { name: 'Save' }).click();
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
-  assert.deepEqual(patch, { visibility: 'people', shareWith: ['reader'] });
+  assert.deepEqual(patch, { expectedUpdatedAt: published.updatedAt.toISOString(), visibility: 'people', shareWith: ['reader'] });
   await page.getByRole('button', { name: 'Visibility' }).click();
+  const changed = await lib.readPage('owner', published.id);
   await page.getByText('Only me').click();
   await page.getByRole('button', { name: 'Save' }).click();
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
-  assert.deepEqual(patch, { visibility: 'private' });
+  assert.deepEqual(patch, { expectedUpdatedAt: changed.updatedAt.toISOString(), visibility: 'private' });
   await page.getByRole('button', { name: 'Visibility' }).click();
   await page.getByText('Specific people').click();
   assert.equal(await page.getByRole('checkbox', { name: 'Alex' }).isChecked(), true);

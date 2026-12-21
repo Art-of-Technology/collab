@@ -21,7 +21,7 @@ test('bootstrap contract matches the actual schema and complete migration histor
 test('the bootstrap recipe pins the new migration', () => {
   const sha = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   const contract = JSON.parse(fs.readFileSync(path.join(root, 'prisma/bootstrap-contract.json'), 'utf8'));
-  for (const name of ['20261125000200_manage_agents_permission', '20261125000300_manage_agents_rows', '20261214000100_workspace_search']) {
+  for (const name of ['20261125000200_manage_agents_permission', '20261125000300_manage_agents_rows', '20261214000100_workspace_search', '20261221000100_hosted_pages']) {
     assert.equal(contract.migrations.find(row => row.name === name)?.sha256, sha(path.join(root, 'prisma/migrations', name, 'migration.sql')), name);
   }
 });
@@ -89,6 +89,7 @@ test('actual bootstrap CLI emits one guarded schema transaction then ordered nat
     '20261213000200_workspace_transfer',
     '20261213000600_company_runner_trial',
     '20261214000100_workspace_search',
+    '20261221000100_hosted_pages',
   ];
   assert.deepEqual(contract.migrations.slice(-expectedMigrations.length).map(row => row.name), expectedMigrations);
   // The seat rules Prisma cannot model reach a fresh database as the migration's own statements.

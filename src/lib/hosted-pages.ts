@@ -177,17 +177,26 @@ export async function listPages(userId: string, { workspaceId, projectId, issueI
   };
 }
 
-export async function updatePage(userId: string, id: string, input: Changes) {
+export async function updatePage(userId: string, id: string, input: Changes & { expectedUpdatedAt?: unknown }) {
   return prisma.$transaction(async tx => {
     const row = await load(tx, userId, id, 'manage');
+    if (input.expectedUpdatedAt !== undefined && input.expectedUpdatedAt !== row.updatedAt.toISOString()) {
+      throw new HostedPageError(409, 'visibility_conflict');
+    }
     const create = input.shareWith === undefined ? undefined : await shares(tx, row.workspaceId, userId, input.shareWith);
-    return view(await tx.hostedPage.update({
-      where: { id, deletedAt: null }, include, data: {
-        ...(input.title !== undefined && { title: title(input.title) }),
-        ...(input.visibility !== undefined && { visibility: visibility(input.visibility) }),
-        ...(create && { shares: { deleteMany: {}, create } }),
-      },
-    }), true);
+    try {
+      return view(await tx.hostedPage.update({
+        where: { id, deletedAt: null, updatedAt: row.updatedAt }, include, data: {
+          updatedAt: new Date(Math.max(Date.now(), row.updatedAt.getTime() + 1)),
+          ...(input.title !== undefined && { title: title(input.title) }),
+          ...(input.visibility !== undefined && { visibility: visibility(input.visibility) }),
+          ...(create && { shares: { deleteMany: {}, create } }),
+        },
+      }), true);
+    } catch (error) {
+      if ((error as { code?: string })?.code === 'P2025') throw new HostedPageError(409, 'visibility_conflict');
+      throw error;
+    }
   });
 }
 

@@ -16,7 +16,7 @@ function fixture() {
     workspaceMember: { findMany: async ({ where }) => [...members].map(userId => ({ userId, workspaceId: 'w', status: true })).filter(m => matches(m, where)) },
     hostedPage: {
       create: async ({ data }) => {
-        const row = write({ id: String(rows.length), version: 1, shares: [], deletedAt: null }, data);
+        const row = write({ id: String(rows.length), version: 1, shares: [], updatedAt: new Date(0), deletedAt: null }, data);
         rows.push(row);
         return { ...row };
       },

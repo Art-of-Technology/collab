@@ -8,15 +8,16 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import type { PageView } from "@/lib/hosted-pages";
 
 export interface PageManagement extends Pick<PageView, "visibility" | "sharedWith"> {
+  updatedAt: string;
   workspaceName: string;
   members: { id: string; name: string }[];
   isOwner: boolean;
 }
 
-export function PageVisibilityControl({ id, workspaceName, visibility, sharedWith, members, isOwner }: PageManagement & { id: string }) {
+export function PageVisibilityControl({ id, updatedAt, workspaceName, visibility, sharedWith, members, isOwner }: PageManagement & { id: string }) {
   const [open, setOpen] = useState(false);
   const [saved, setSaved] = useState(() => ({
-    visibility,
+    visibility, updatedAt,
     sharedWith: sharedWith.filter(id => members.some(member => member.id === id)),
   }));
   const [draft, setDraft] = useState(saved);
@@ -36,10 +37,11 @@ export function PageVisibilityControl({ id, workspaceName, visibility, sharedWit
       const response = await fetch(`/api/pages/${encodeURIComponent(id)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ visibility: draft.visibility, shareWith }),
+        body: JSON.stringify({ visibility: draft.visibility, shareWith, expectedUpdatedAt: saved.updatedAt }),
       });
       if (!response.ok) throw new Error("Visibility update failed");
-      setSaved({ visibility: draft.visibility, sharedWith: shareWith ?? saved.sharedWith });
+      const { page } = await response.json();
+      setSaved({ updatedAt: page.updatedAt, visibility: draft.visibility, sharedWith: shareWith ?? saved.sharedWith });
       setOpen(false);
     } catch {
       setFailed(true);
@@ -94,7 +96,7 @@ export function PageVisibilityControl({ id, workspaceName, visibility, sharedWit
             ))}
           </fieldset>
         )}
-        {failed && <p role="alert">Couldn’t save visibility. Try again.</p>}
+        {failed && <p role="alert">Couldn’t save visibility. Reload the page to check the latest settings.</p>}
         <Button onClick={save} disabled={saving || (draft.visibility === "people" && !draft.sharedWith.length)}>
           {saving ? "Saving…" : "Save"}
         </Button>
