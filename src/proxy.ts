@@ -19,9 +19,8 @@ export const config = {
 
 function isHtmlRequest(req: NextRequest) {
   // Never an API route, whatever it says it accepts. Next applies these headers before the route runs
-  // and keeps them over the route's own, so a route that seals the bytes it serves — a file preview —
-  // would have its seal silently replaced by the policy of Collab's own pages. No API route renders a
-  // page, so there is nothing here for that policy to protect.
+  // and keeps them over the route's own, so a route that seals the bytes it serves — a file preview or a hosted page —
+  // would have its seal silently replaced by the policy of Collab's own pages.
   if (req.nextUrl.pathname === "/api" || req.nextUrl.pathname.startsWith("/api/")) return false;
   const accept = req.headers.get("accept") || "";
   // Only attach CSP to HTML navigations / SSR responses
@@ -144,7 +143,8 @@ export async function proxy(req: NextRequest) {
   res.headers.set("X-Content-Type-Options", "nosniff");
 
   // Referrer policy
-  res.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  const hostedContent = /^\/api\/pages\/[^/]+\/content\/?$/.test(req.nextUrl.pathname);
+  res.headers.set("Referrer-Policy", hostedContent ? "no-referrer" : "strict-origin-when-cross-origin");
 
   // Basic Permissions-Policy: opt-out of powerful features by default
   // Extend as needed per product requirements

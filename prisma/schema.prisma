@@ -8,6 +8,11 @@ datasource db {
 }
 
 model User {
+  hostedPageSharesSent HostedPageShare[] @relation("HostedPageShareSharedBy")
+  hostedPageSharesReceived HostedPageShare[] @relation("HostedPageShareUser")
+  deletedHostedPages HostedPage[] @relation("HostedPageDeletedBy")
+  ownedHostedPages HostedPage[] @relation("HostedPageOwner")
+  createdHostedPages HostedPage[] @relation("HostedPageCreatedBy")
   gitConnections GitConnection[]
   agentRegistrations     AgentRegistration[]
   agentSeat              AgentSeat?          @relation("AgentSeatAccount")
@@ -394,6 +399,7 @@ model FeatureRequestComment {
 }
 
 model Workspace {
+  hostedPages HostedPage[]
   agentRegistrations  AgentRegistration[]
   agentHandoffs       AgentHandoff[]
   agentTransferOffers AgentTransferOffer[]
@@ -533,6 +539,7 @@ model ProjectProductOwner {
 }
 
 model Project {
+  hostedPages HostedPage[]
   gitConnections GitConnection[]
   id               String   @id @default(cuid())
   name             String
@@ -626,6 +633,7 @@ model ForgeExecutionAttempt {
 }
 
 model Issue {
+  hostedPages HostedPage[]
   agentHandoffs AgentHandoff[]
   agentRuns  AgentRun[]
   agentWakes AgentWake[]
@@ -3393,4 +3401,53 @@ model IssueNotificationSetting {
 
   @@unique([userId, workspaceId])
   @@index([workspaceId])
+}
+
+enum PageVisibility {
+  PRIVATE
+  WORKSPACE
+  PEOPLE
+}
+
+model HostedPage {
+  deletedBy   User?             @relation("HostedPageDeletedBy", fields: [deletedById], references: [id], onDelete: SetNull)
+  owner       User              @relation("HostedPageOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  createdBy   User              @relation("HostedPageCreatedBy", fields: [createdById], references: [id], onDelete: Cascade)
+  id          String            @id @default(cuid())
+  title       String            @db.VarChar(200)
+  workspaceId String
+  projectId   String?
+  issueId     String?
+  storageUrl  String // never returned by any read
+  size        Int
+  version     Int               @default(1)
+  visibility  PageVisibility    @default(PRIVATE)
+  createdById String // the seat's user, or the person
+  ownerId     String // the person the page is for
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+  deletedAt   DateTime?
+  deletedById String?
+  workspace   Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  project     Project?          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  issue       Issue?            @relation(fields: [issueId], references: [id], onDelete: SetNull)
+  shares      HostedPageShare[]
+
+  @@index([workspaceId, projectId])
+  @@index([issueId])
+  @@index([deletedAt])
+}
+
+model HostedPageShare {
+  sharedBy   User       @relation("HostedPageShareSharedBy", fields: [sharedById], references: [id], onDelete: Cascade)
+  user       User       @relation("HostedPageShareUser", fields: [userId], references: [id], onDelete: Cascade)
+  id         String     @id @default(cuid())
+  pageId     String
+  userId     String
+  sharedById String
+  sharedAt   DateTime   @default(now())
+  page       HostedPage @relation(fields: [pageId], references: [id], onDelete: Cascade)
+
+  @@unique([pageId, userId])
+  @@index([userId])
 }

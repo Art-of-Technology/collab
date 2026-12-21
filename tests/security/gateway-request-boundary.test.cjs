@@ -11,6 +11,8 @@ function fixture(mode = 'gateway') {
   const identity = load('src/lib/gateway-identity.ts', { 'node:crypto': require('node:crypto') }, globals);
   const adapter = load('src/lib/request-session.ts', { 'server-only': {}, './gateway-identity': identity, 'next-auth': { getServerSession: async () => { state.legacy++; return null; } }, 'next/headers': { headers: () => requestHeaders }, '@/lib/prisma': { prisma: { account: { findUnique: async () => { state.reads++; if (state.fail) throw Error('fixture unavailable'); return state.mapped ? { user: { id: 'actor', email: 'actor@weezboo.com', accounts: [{ id: 'mapping' }] } } : null; } } } } }, globals);
   const dependencies = { 'next/server': { NextRequest, NextResponse }, '@/lib/gateway-identity': identity, '@/lib/request-session': adapter, '@/lib/auth-options': { authOptions: {} }, 'next-auth': { default: () => async () => { state.legacy++; return NextResponse.json({ legacy: true }); } } };
+  // The gateway route must never consult the legacy login or account-linking providers.
+  for (const key of ['next-auth/jwt', '@/lib/maestro-link', '@/lib/prisma', '@/lib/custom-prisma-adapter']) dependencies[key] = {};
   const { proxy, config } = load('src/proxy.ts', dependencies, globals);
   const route = load('src/app/api/auth/[...nextauth]/route.ts', dependencies, globals);
   const request = (pathname = '/api/notes', method = 'GET', headers = claims()) => new NextRequest(origin + pathname, { method, headers });
@@ -25,7 +27,7 @@ function fixture(mode = 'gateway') {
 }
 test('actual Next matcher protects API health/mode and both realtime routes while excluding static assets', () => {
   const f = fixture();
-  for (const url of ['/api/health', '/api/auth/mode', '/api/realtime/workspace/space/stream', '/api/realtime/view/view/stream', '/space/notes', '/api/issues']) assert.equal(unstable_doesMiddlewareMatch({ config: f.config, url: origin + url }), true, url);
+  for (const url of ['/api/health', '/api/auth/mode', '/api/realtime/workspace/space/stream', '/api/realtime/view/view/stream', '/space/notes', '/api/issues', '/space/pages/page', '/api/pages/page/content']) assert.equal(unstable_doesMiddlewareMatch({ config: f.config, url: origin + url }), true, url);
   for (const url of ['/_next/static/chunk.js', '/_next/image', '/favicon.ico', '/images/logo.png']) assert.equal(unstable_doesMiddlewareMatch({ config: f.config, url: origin + url }), false, url);
 });
 test('gateway rejects missing/malformed claims before database or handler', async () => { const f = fixture(); for (const headers of [new Headers(), new Headers({ 'x-collab-subject': 'bad' })]) assert.equal((await f.proxy(f.request('/api/realtime/workspace/space/stream', 'GET', headers))).status, 401); assert.equal(f.state.reads + f.state.legacy, 0); });

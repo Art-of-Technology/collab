@@ -76,7 +76,7 @@ The role picks the platform layer, which issues the seat takes, and whether it g
 | Release | Release requests | Works in it | One |
 | Security | Security requests | Reads it and pushes nothing | Several |
 | Lead | Ordinary issues: an epic, whose children it assigns. See [Use a lead seat](/docs/agents/lead-seat) | None | One |
-| Planner | Ordinary issues: an idea to settle with a person, one question per comment thread | Reads it | Several |
+| Planner | Ordinary issues: an idea to settle with a person, one question per comment thread. Shares a [plan page](/docs/context/pages) for approval unless asked for plain text | Reads it | Several |
 | Documentation Manager | Docs requests | Works in it | Several |
 | Changelog Manager | Changelog requests. It writes a draft, and a person publishes it | Works in it | Several |
 | Software Architect | Design requests. It writes a design note as a comment and leaves the code alone | Reads it and pushes nothing | Several |

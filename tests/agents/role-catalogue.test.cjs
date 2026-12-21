@@ -23,9 +23,14 @@ test('the built-in roles have platform instructions that end with the Asking a p
 });
 
 test('the Planner takes ordinary issues, reads its project\'s repository and grills in rounds before it files anything', () => {
-  const { ROLE_CATALOGUE } = load('src/lib/agent-role-catalogue.ts');
+  const { ROLE_CATALOGUE, LAYER_LIMITS } = load('src/lib/agent-role-catalogue.ts');
   const planner = ROLE_CATALOGUE.getRole('planner');
   assert.equal(planner.name, 'Planner');
+  assert.ok(planner.platformPrompt.length <= LAYER_LIMITS.platform);
+  assert.match(planner.platformPrompt, /grilling/);
+  assert.match(planner.platformPrompt, /collab pages publish --file <page> --title <title> --issue <key>/);
+  assert.match(planner.platformPrompt, /plain-text plan/);
+  assert.match(planner.platformPrompt, /If publishing fails/);
   // Its grilling sessions are ordinary issues assigned to it; no request kind reaches it yet.
   assert.deepEqual(Array.from(planner.issueKinds), [null]);
   assert.deepEqual(Array.from(planner.requests), []);

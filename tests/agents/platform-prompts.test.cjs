@@ -44,6 +44,14 @@ test("a system admin edits a role's platform prompt, with a history", async t =>
     select: { id: true, role: true, version: true, text: true, reason: true, createdById: true, createdAt: true } });
   const developer = async () => (await readPlatformPrompts()).roles.find(role => role.id === 'developer');
 
+  await t.test('the planner asks questions in rounds and publishes a plan page by default', async () => {
+    const view = await readRoleInstructions(member, 'w');
+    const rules = view.roles.find(role => role.id === 'planner').platform;
+    for (const phrase of ['grilling', 'at most five questions', 'collab pages publish', 'plain-text plan', 'If publishing fails']) {
+      assert.ok(rules.includes(phrase), phrase);
+    }
+  });
+
   await t.test('missing lead names a person', async () => {
     const view = await readRoleInstructions(member, 'w');
     const rules = view.roles.find(role => role.id === 'planner').platform;

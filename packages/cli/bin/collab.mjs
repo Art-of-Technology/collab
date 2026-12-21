@@ -399,20 +399,36 @@ async function main() {
   }
   for (const [key, type] of Object.entries(spec.fields)) if (options[flagName(key)] !== undefined) {
     if (Object.hasOwn(body, key)) throw new CliError('duplicate_field', 'Do not repeat a field in JSON and command flags.');
-    body[key] = converted(options[flagName(key)], type);
+    body[key] = key === 'shareWith' && name === 'pages publish'
+      ? options['share-with'].split(',').map(id => id.trim())
+      : converted(options[flagName(key)], type);
   }
   for (const key of textFiles) if (options[`${key}-file`]) {
     if (Object.hasOwn(body, key)) throw new CliError('invalid_input', 'Text file field is duplicated.');
     body[key] = await boundedInput(options[`${key}-file`]);
   }
+  if ((name === 'pages publish' || name === 'pages list') && options.issue && (options['project-id'] || options.project)) {
+    throw new CliError('invalid_input', 'Choose either --issue or --project-id.');
+  }
+  if (name === 'pages publish') {
+    if (body.visibility !== undefined && !['private', 'people', 'workspace'].includes(body.visibility)) {
+      throw new CliError('invalid_value', 'Use --visibility private, people or workspace.');
+    }
+    if (body.shareWith && body.visibility !== 'people') throw new CliError('invalid_input', '--share-with requires --visibility people.');
+    if (body.visibility === 'people' && (!body.shareWith || body.shareWith.includes(''))) {
+      throw new CliError('invalid_input', 'Supply one or more IDs with --share-with ID,ID.');
+    }
+  }
   let attachmentBytes;
-  if (name === 'issues attach') {
+  if (spec.localOptions?.file) {
     if (options.file === undefined) throw new CliError('required_field', 'Missing required --file.');
-    try { attachmentBytes = await boundedBytes(options.file, 5 * 1024 * 1024, 'A file to attach is limited to 5 MiB.'); }
+    try { attachmentBytes = await boundedBytes(options.file, 5 * 1024 * 1024, 'An upload is limited to 5 MiB.'); }
     catch (error) { if (error instanceof CliError) throw error; throw new CliError('invalid_input', 'The file given with --file could not be read.'); }
     if (!attachmentBytes.length) throw new CliError('invalid_input', 'The file given with --file is empty.');
-    if (body.name === undefined && options.file !== '-') body.name = path.basename(options.file);
-    if (body.name === undefined || body.name === null || body.name === '') throw new CliError('required_field', 'Missing required --name.');
+    if (name === 'issues attach') {
+      if (body.name === undefined && options.file !== '-') body.name = path.basename(options.file);
+      if (body.name === undefined || body.name === null || body.name === '') throw new CliError('required_field', 'Missing required --name.');
+    }
   }
   if (['handoffs send', 'transfers offer', 'reviews request'].includes(name) && body.requestId !== undefined &&
       (typeof body.requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(body.requestId))) {
@@ -457,7 +473,7 @@ async function main() {
   const query = new URLSearchParams();
   if (selected.workspace) query.set('workspaceId', selected.workspace);
   for (const [key, type] of Object.entries(spec.query)) if (options[flagName(key)] !== undefined) query.set(key, String(converted(options[flagName(key)], type)));
-  if (spec.query.projectId && !query.has('projectId') && selected.project) query.set('projectId', selected.project);
+  if (spec.query.projectId && !query.has('projectId') && selected.project && !(name === 'pages list' && query.has('issue'))) query.set('projectId', selected.project);
   for (const [key, value] of Object.entries(spec.defaults || {})) if (!query.has(key)) query.set(key, String(value));
   for (const key of spec.requiredQuery || []) if (!query.get(key)?.trim()) throw new CliError('required_field', `Missing required --${flagName(key)}.`);
   for (const [key, constraint] of Object.entries(spec.constraints || {})) if (query.has(key)) {
@@ -500,7 +516,7 @@ async function main() {
     for (const role of body.roles ?? []) query.append('role', role);
     if (body.carryOver !== undefined) query.set('carryOver', JSON.stringify(body.carryOver));
   }
-  const payload = Object.keys(spec.fields).length ? body : undefined;
+  const payload = Object.keys(spec.fields).length || attachmentBytes ? body : undefined;
   const apiPath = () => `/api/apps/auth/${endpoint}${query.size ? `?${query}` : ''}`;
   if (spec.watch) {
     if (!options.callback || !path.isAbsolute(options.callback)) throw new CliError('invalid_callback', 'Supply --callback with an absolute executable path. Use --callback-args for a JSON array of fixed arguments.');
