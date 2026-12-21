@@ -71,3 +71,12 @@ test('proxy preserves the frame policy and no-referrer on HTML navigation', asyn
   assert.equal(reply.headers.get('content-security-policy'), null);
   assert.equal(reply.headers.get('referrer-policy'), 'no-referrer');
 });
+
+test('hosted documents keep custom scripts while restricting connections and WebRTC', async () => {
+  const { request } = await setup();
+  const response = await request('owner', 'iframe');
+  const policy = response.headers.get('content-security-policy').split('; ');
+  for (const directive of ["script-src 'unsafe-inline'", "connect-src 'none'", "webrtc 'block'", 'sandbox allow-scripts allow-forms']) {
+    assert.ok(policy.includes(directive), directive);
+  }
+});

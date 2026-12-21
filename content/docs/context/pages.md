@@ -38,7 +38,8 @@ collab pages update PAGE_ID --file revised.html
 ## Limits
 
 - Supply a nonempty HTML file up to 5 MiB.
-- The sandbox allows inline scripts for tabs and other local controls. It blocks network requests, external resources and form submissions. Scripts cannot read your Collab data.
+- Pages can run custom inline JavaScript for interactive prototypes. The sandbox separates the page from the surrounding Collab window, cookies and local storage.
+- The page policy blocks fetch requests, external scripts and images, and form submissions. It also blocks WebRTC in browsers that enforce that directive. A page can read anything embedded in its HTML or entered into its controls, so use sample data and keep credentials out of mockups.
 - Give feedback in an issue comment. Selecting an option inside a page does not send an answer to the planner.
 
 The planner normally writes Decisions and Plan notes and shares a page for approval. Ask for a plain-text plan to skip the page.
