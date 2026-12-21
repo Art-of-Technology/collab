@@ -42,7 +42,7 @@ async function render(userId, workspaceId = 'team') {
 
 test('viewer identifies the author, version and issue outside an isolated frame', async () => {
   const html = await render('reader');
-  assert.match(html, /made by Planner/i);
+  assert.match(html, /original creator: Planner/i);
   assert.match(html, /v2/);
   assert.match(html, /href="\/team\/issues\/i"/);
   const frame = html.match(/<iframe[^>]*>/)[0];

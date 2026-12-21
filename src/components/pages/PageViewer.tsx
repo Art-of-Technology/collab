@@ -17,7 +17,7 @@ export function PageViewer({ id, title, author, version, issueHref, management }
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-sm font-medium text-collab-50" title={title}>{title}</h1>
           <div className="flex gap-2">
-            <span className="truncate" title={author}>Made by {author}</span>
+            <span className="truncate" title={author}>Original creator: {author}</span>
             <span>v{version}</span>
           </div>
         </div>
