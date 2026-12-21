@@ -32,7 +32,7 @@ function fixture() {
     removeObject: async key => objects.delete(key),
     FileStorageError: class extends Error {},
   };
-  const globals = { Response, TextDecoder, URL, Buffer, console };
+  const globals = { process: { env: { NEXT_PUBLIC_APP_URL: 'https://collab.test' } }, Response, TextDecoder, URL, Buffer, console };
   const deps = {
     '@/lib/prisma': { prisma },
     '@/lib/file-storage': storage,

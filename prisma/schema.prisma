@@ -8,11 +8,11 @@ datasource db {
 }
 
 model User {
-  sharedByPages HostedPageShare[] @relation("HostedPageShareSharedby")
-  userPages HostedPageShare[] @relation("HostedPageShareUser")
-  deletedByPages HostedPage[] @relation("HostedPageDeletedby")
-  ownerPages HostedPage[] @relation("HostedPageOwner")
-  createdByPages HostedPage[] @relation("HostedPageCreatedby")
+  hostedPageSharesSent HostedPageShare[] @relation("HostedPageShareSharedBy")
+  hostedPageSharesReceived HostedPageShare[] @relation("HostedPageShareUser")
+  deletedHostedPages HostedPage[] @relation("HostedPageDeletedBy")
+  ownedHostedPages HostedPage[] @relation("HostedPageOwner")
+  createdHostedPages HostedPage[] @relation("HostedPageCreatedBy")
   gitConnections GitConnection[]
   agentRegistrations     AgentRegistration[]
   agentSeat              AgentSeat?          @relation("AgentSeatAccount")
@@ -3410,42 +3410,44 @@ enum PageVisibility {
 }
 
 model HostedPage {
-  deletedBy User? @relation("HostedPageDeletedby", fields: [deletedById], references: [id], onDelete: SetNull)
-  owner User @relation("HostedPageOwner", fields: [ownerId], references: [id], onDelete: Cascade)
-  createdBy User @relation("HostedPageCreatedby", fields: [createdById], references: [id], onDelete: Cascade)
-  id          String         @id @default(cuid())
-  title       String         @db.VarChar(200)
+  deletedBy   User?             @relation("HostedPageDeletedBy", fields: [deletedById], references: [id], onDelete: SetNull)
+  owner       User              @relation("HostedPageOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  createdBy   User              @relation("HostedPageCreatedBy", fields: [createdById], references: [id], onDelete: Cascade)
+  id          String            @id @default(cuid())
+  title       String            @db.VarChar(200)
   workspaceId String
   projectId   String?
   issueId     String?
-  storageUrl  String         // never returned by any read
+  storageUrl  String // never returned by any read
   size        Int
-  version     Int            @default(1)
-  visibility  PageVisibility @default(PRIVATE)
-  createdById String         // the seat's user, or the person
-  ownerId     String         // the person the page is for
-  createdAt   DateTime       @default(now())
-  updatedAt   DateTime       @updatedAt
+  version     Int               @default(1)
+  visibility  PageVisibility    @default(PRIVATE)
+  createdById String // the seat's user, or the person
+  ownerId     String // the person the page is for
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
   deletedAt   DateTime?
   deletedById String?
-  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  project Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  issue Issue? @relation(fields: [issueId], references: [id], onDelete: SetNull)
+  workspace   Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  project     Project?          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  issue       Issue?            @relation(fields: [issueId], references: [id], onDelete: SetNull)
   shares      HostedPageShare[]
+
   @@index([workspaceId, projectId])
   @@index([issueId])
   @@index([deletedAt])
 }
 
 model HostedPageShare {
-  sharedBy User @relation("HostedPageShareSharedby", fields: [sharedById], references: [id], onDelete: Cascade)
-  user User @relation("HostedPageShareUser", fields: [userId], references: [id], onDelete: Cascade)
-  id         String   @id @default(cuid())
+  sharedBy   User       @relation("HostedPageShareSharedBy", fields: [sharedById], references: [id], onDelete: Cascade)
+  user       User       @relation("HostedPageShareUser", fields: [userId], references: [id], onDelete: Cascade)
+  id         String     @id @default(cuid())
   pageId     String
   userId     String
   sharedById String
-  sharedAt   DateTime @default(now())
-  page HostedPage @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  sharedAt   DateTime   @default(now())
+  page       HostedPage @relation(fields: [pageId], references: [id], onDelete: Cascade)
+
   @@unique([pageId, userId])
   @@index([userId])
 }

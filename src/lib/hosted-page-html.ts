@@ -25,10 +25,10 @@ export function assertHtmlPage(bytes: Uint8Array): void {
 export function outsideReferences(html: string): string[] {
   const urls = new Set<string>();
   for (const [tag] of html.matchAll(/<[a-z][^<>]*>/gi)) {
-    for (const [, attr, url] of tag.matchAll(/\s(src|href)\s*=\s*["']?\s*((?:https?:)?\/\/[^\s"'<>]+)/gi)) {
+    for (const [, attr, url] of tag.matchAll(/\s(src|href)\s*=\s*(?:["']\s*)?((?:https?:)?\/\/[^\s"'<>]+)/gi)) {
       if (attr.toLowerCase() === 'src' || /^<(link|script)\b/i.test(tag)) urls.add(url);
     }
   }
-  for (const [, url] of html.matchAll(/(?:@import|url\()\s*["']?\s*((?:https?:)?\/\/[^\s"')<>]+)/gi)) urls.add(url);
+  for (const [, url] of html.matchAll(/(?:@import|url\()\s*(?:["']\s*)?((?:https?:)?\/\/[^\s"')<>]+)/gi)) urls.add(url);
   return [...urls];
 }

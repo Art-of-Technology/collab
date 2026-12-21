@@ -41,3 +41,11 @@ test('replacement changes version, removes old bytes and hides storage', async (
   assert.ok(!('storageUrl' in next.page));
   assert.deepEqual([...objects.keys()], ['pages/1']);
 });
+
+test('a concurrent replacement returns a conflict and discards only the losing upload', async () => {
+  const { lib, input, prisma, objects } = fixture();
+  const { page } = await lib.publishPage('seat', input);
+  prisma.hostedPage.update = async () => { throw Object.assign(new Error('stale'), { code: 'P2025' }); };
+  await assert.rejects(lib.replacePageContent('seat', page.id, input.bytes), { status: 409, code: 'version_conflict' });
+  assert.deepEqual([...objects.keys()], ['pages/0']);
+});

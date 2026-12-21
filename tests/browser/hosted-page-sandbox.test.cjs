@@ -53,8 +53,16 @@ test('mobile viewer runs page scripts but blocks storage and network access', as
   const requests = [];
   let patch;
   // Let Chromium set Sec-Fetch-Dest on the wire. Keep all requests local.
+  const { NextRequest, NextResponse } = require('next/server');
+  const { proxy } = load('src/proxy.ts', {
+    'next/server': { NextResponse },
+    '@/lib/gateway-identity': { authMode: () => 'nextauth' },
+    '@/lib/request-session': {},
+  }, { process: { env: { NODE_ENV: 'production' } } });
+  const viewer = await proxy(new NextRequest('https://collab.test/team/pages/0', { headers: { accept: 'text/html' } }));
   const server = createServer(async (req, res) => {
     if (req.url === '/') {
+      res.setHeader('Content-Security-Policy', viewer.headers.get('content-security-policy'));
       res.setHeader('Content-Type', 'text/html');
       return res.end('<!doctype html><main style="height:100dvh"></main>');
     }
@@ -111,5 +119,10 @@ test('mobile viewer runs page scripts but blocks storage and network access', as
   await page.getByRole('button', { name: 'Visibility' }).click();
   await page.getByText('Specific people').click();
   assert.equal(await page.getByRole('checkbox', { name: 'Alex' }).isChecked(), true);
+  const child = page.frames().find(f => f.url().endsWith('/content'));
+  await child.evaluate(() => { location.href = 'https://example.com/leave'; }).catch(error => {
+    if (!error.message.includes('Execution context was destroyed')) throw error;
+  });
+  await child.waitForLoadState('load');
   assert.deepEqual(requests, []);
 });

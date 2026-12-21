@@ -15,7 +15,7 @@ async function setup() {
   const content = route('[id]/content/'), item = route('[id]/'), list = route('');
   function request(actor, dest, id = page.id) {
     user = actor;
-    return content.GET(new Request('https://collab.test/api/pages/0/content', {
+    return content.GET(new Request('http://internal:3000/api/pages/0/content', {
       headers: { Accept: 'text/html', ...(dest && { 'Sec-Fetch-Dest': dest }) },
     }), { params: Promise.resolve({ id }) });
   }
@@ -26,7 +26,7 @@ async function setup() {
   }
   return { request, patch, headers, rows, list: actor => {
     user = actor;
-    return list.GET(new Request('https://collab.test/api/pages?workspaceId=w&issueId=i'));
+    return list.GET(new Request('http://internal:3000/api/pages?workspaceId=w&issueId=i'));
   } };
 }
 
@@ -58,4 +58,16 @@ test('owner and admin manage, issue list respects visibility', async () => {
   for (const id of ['seat','reader']) assert.equal((await patch(id)).status, 403);
   for (const id of ['owner','admin']) assert.equal((await patch(id)).status, 200);
   assert.equal((await (await list('reader')).json()).pages.length, 1);
+});
+
+test('proxy preserves the frame policy and no-referrer on HTML navigation', async () => {
+  const { NextRequest, NextResponse } = require('next/server');
+  const { proxy } = load('src/proxy.ts', {
+    'next/server': { NextResponse },
+    '@/lib/gateway-identity': { authMode: () => 'nextauth' },
+    '@/lib/request-session': {},
+  }, { process: { env: { NODE_ENV: 'production' } } });
+  const reply = await proxy(new NextRequest('https://collab.test/api/pages/0/content', { headers: { accept: 'text/html' } }));
+  assert.equal(reply.headers.get('content-security-policy'), null);
+  assert.equal(reply.headers.get('referrer-policy'), 'no-referrer');
 });

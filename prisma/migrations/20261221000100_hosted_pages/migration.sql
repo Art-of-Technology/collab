@@ -74,4 +74,3 @@ ALTER TABLE "HostedPageShare" ADD CONSTRAINT "HostedPageShare_userId_fkey" FOREI
 
 -- AddForeignKey
 ALTER TABLE "HostedPageShare" ADD CONSTRAINT "HostedPageShare_pageId_fkey" FOREIGN KEY ("pageId") REFERENCES "HostedPage"("id") ON DELETE CASCADE ON UPDATE CASCADE;
-

@@ -7,6 +7,11 @@ import { mayManagePage, mayReadPage, mayReplacePage } from '@/lib/hosted-page-ac
 
 export { HostedPageError };
 
+export function pageViewerUrl(request: Request, slug: string, id: string) {
+  const base = process.env.COLLAB_PUBLIC_ORIGIN || process.env.NEXT_PUBLIC_APP_URL || process.env.NEXTAUTH_URL || request.url;
+  return new URL('/' + encodeURIComponent(slug) + '/pages/' + encodeURIComponent(id), base);
+}
+
 const include = { shares: { select: { userId: true } } } as const;
 type Row = Prisma.HostedPageGetPayload<{ include: typeof include }>;
 type DB = Prisma.TransactionClient | typeof prisma;
@@ -122,10 +127,15 @@ export async function replacePageContent(userId: string, id: string, bytes: Uint
     await guard?.(tx);
     const current = await load(tx, userId, id, 'replace', workspaceId);
     if (current.version !== prior.version) throw new HostedPageError(409, 'version_conflict');
-    return tx.hostedPage.update({
-      where: { id, version: prior.version, deletedAt: null }, include,
-      data: { storageUrl, size: bytes.length, version: { increment: 1 } },
-    });
+    try {
+      return await tx.hostedPage.update({
+        where: { id, version: prior.version, deletedAt: null }, include,
+        data: { storageUrl, size: bytes.length, version: { increment: 1 } },
+      });
+    } catch (error) {
+      if ((error as { code?: string })?.code === 'P2025') throw new HostedPageError(409, 'version_conflict');
+      throw error;
+    }
   });
   await discard(prior.storageUrl);
   return result;

@@ -32,7 +32,7 @@ function setup() {
   const collection = route('route'), item = route('[id]/route');
   const contentBase64 = Buffer.from('<html><link href="https://cdn.example/x.css">').toString('base64');
   function call(method, body, id) {
-    const request = new Request('https://collab.test/api/apps/auth/pages', { method, body: JSON.stringify(body) });
+    const request = new Request('http://internal:3000/api/apps/auth/pages', { method, body: JSON.stringify(body) });
     return (id ? item : collection)[method](request, { params: Promise.resolve({ id }) });
   }
   return { ...f, call, context, seat, issue, locks: () => locks, body: { title: 'Plan', issue: 'TASK-1', contentBase64 } };

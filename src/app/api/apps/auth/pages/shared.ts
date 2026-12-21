@@ -5,7 +5,7 @@ import { type AppAuthContext, contextHasScope } from '@/lib/apps/auth-middleware
 import { HandoffError, lockSeatWrite, seatWriteGuard } from '@/lib/agent-seats';
 import { tokenIssueReadWhere } from '@/lib/issue-finder';
 import { assertLegacyIssueWriteAllowed, ForgeProjectWriteError } from '@/lib/forge/legacy-write-guard';
-import { HostedPageError, hostedPageErrorResponse, type PageView } from '@/lib/hosted-pages';
+import { HostedPageError, hostedPageErrorResponse, pageViewerUrl, type PageView } from '@/lib/hosted-pages';
 import { MAX_PAGE_BYTES } from '@/lib/hosted-page-html';
 
 export async function payload(request: Request) {
@@ -58,7 +58,7 @@ export async function writeTarget(context: AppAuthContext, issueKey?: string, re
 }
 
 export function published(request: Request, context: AppAuthContext, result: { page: PageView; warnings: string[] }, status: number) {
-  const url = new URL('/' + encodeURIComponent(context.workspace.slug) + '/pages/' + result.page.id, request.url);
+  const url = pageViewerUrl(request, context.workspace.slug, result.page.id);
   return NextResponse.json({ ...result, url: url.href }, { status, headers: { 'Cache-Control': 'private, no-store' } });
 }
 
