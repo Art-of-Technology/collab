@@ -9,10 +9,10 @@ export { HostedPageError };
 
 const include = { shares: { select: { userId: true } } } as const;
 type Row = Prisma.HostedPageGetPayload<{ include: typeof include }>;
-type DB = Prisma.TransactionClient;
+type DB = Prisma.TransactionClient | typeof prisma;
 type Scope = { workspaceId: string; projectId?: string; issueId?: string };
 type Changes = { title?: unknown; visibility?: unknown; shareWith?: unknown };
-type Guard = (tx: DB) => Promise<void>;
+type Guard = (tx: Prisma.TransactionClient) => Promise<void>;
 
 function facts(row: Row) {
   return { ...row, sharedUserIds: row.shares.map(s => s.userId) };
@@ -82,7 +82,7 @@ async function discard(key: string) {
 }
 
 // Keep slow bucket writes outside the transaction. The caller rechecks its authority under lock.
-async function store(bytes: Uint8Array, write: (tx: DB, key: string) => Promise<Row>) {
+async function store(bytes: Uint8Array, write: (tx: Prisma.TransactionClient, key: string) => Promise<Row>) {
   assertHtmlPage(bytes);
   if (!fileStorageConfigured()) throw new HostedPageError(503, 'storage_unavailable');
   const warnings = outsideReferences(new TextDecoder().decode(bytes));
