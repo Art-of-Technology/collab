@@ -140,6 +140,16 @@ export const commands = {
   'issues restore': command('POST', 'issues/:id/restore', {}, projectQuery, { requiredQuery: ['projectId'] }),
   'issues assign': command('POST', 'issues/:id/assign', { assigneeId: string, role: string, unassign: boolean }),
   'issues activity': command('GET', 'issues/:id/activity', {}, { limit: integer, action: string }),
+  'pages publish': command('POST', 'pages', { title: string, issue: string, projectId: string, visibility: string, shareWith: array }, {}, {
+    required: ['title'], localOptions: { file: string }, requiredOptions: ['file'],
+    description: 'Publish self-contained HTML with --file PATH or --file - for stdin (5 MiB maximum). Choose --issue KEY or --project-id ID. Visibility defaults to private. Use --visibility workspace or --visibility people --share-with ID,ID to share. Give readers the returned url.',
+  }),
+  'pages update': command('PUT', 'pages/:id', {}, {}, {
+    localOptions: { file: string }, requiredOptions: ['file'],
+    description: 'Replace the HTML with --file PATH or --file - for stdin (5 MiB maximum). The page keeps its URL.',
+  }),
+  'pages get': command('GET', 'pages/:id', {}, {}, { description: 'Read page metadata.' }),
+  'pages list': command('GET', 'pages', {}, { issue: string, projectId: string }, { description: 'List readable pages, optionally filtered by --issue KEY or --project-id ID.' }),
   'issues attach': command('POST', 'issues/:id/attachments', { name: string }, {}, {
     localOptions: { file: string, comment: string }, requiredOptions: ['file'],
     description: 'Attach a file to an issue: --file PATH reads it (at most 5 MiB; --name when it is read from stdin with --file -). The file is kept in the Issue attachments folder of the issue\'s project. With --comment TEXT the command also adds a comment to the issue with that text and the file under it, so an image shows on the issue in one step. Without it, the reply has "markdown": put that line in a comment or in the description yourself.',
@@ -211,7 +221,7 @@ export const commandOptions = (name, spec) => [...new Set([
   ...Object.keys(spec.query).map(flagName),
   ...(spec.wait ? ['wait-seconds'] : []),
   ...Object.keys(spec.localOptions || {}).map(flagName),
-  ...(Object.keys(spec.fields).length && name !== 'issues attach' ? ['input'] : []),
+  ...(Object.keys(spec.fields).length && !spec.localOptions?.file ? ['input'] : []),
   ...textFileFields.filter(key => Object.hasOwn(spec.fields, key)).map(key => `${key}-file`),
   ...(spec.method === 'DELETE' || spec.setupPreview ? ['yes'] : []),
   ...(spec.seatRun ? [] : ['dry-run']),

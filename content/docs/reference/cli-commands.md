@@ -1528,6 +1528,98 @@ ID is the issue ID or key (such as APP-123).
 | `--json` | boolean | global: JSON output (accepted for compatibility) |
 | `--dry-run` | boolean | preview the request without sending it |
 
+## pages
+
+### `collab pages publish`
+
+Writes.
+
+```sh
+collab pages publish
+```
+
+Publish self-contained HTML with --file PATH or --file - for stdin (5 MiB maximum). Choose --issue KEY or --project-id ID. Visibility defaults to private. Use --visibility workspace or --visibility people --share-with ID,ID to share. Give readers the returned url.
+
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--title` | string | required |
+| `--issue` | string |  |
+| `--project-id` | string |  |
+| `--visibility` | string |  |
+| `--share-with` | array |  |
+| `--file` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
+
+### `collab pages update`
+
+Writes.
+
+```sh
+collab pages update ID
+```
+
+Replace the HTML with --file PATH or --file - for stdin (5 MiB maximum). The page keeps its URL.
+
+ID is the resource ID.
+
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--file` | string | required |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
+
+### `collab pages get`
+
+Reads.
+
+```sh
+collab pages get ID
+```
+
+Read page metadata.
+
+ID is the resource ID.
+
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
+
+### `collab pages list`
+
+Reads.
+
+```sh
+collab pages list
+```
+
+List readable pages, optionally filtered by --issue KEY or --project-id ID.
+
+| Flag | Type | Details |
+| --- | --- | --- |
+| `--issue` | string |  |
+| `--project-id` | string |  |
+| `--url` | URL | global: server origin |
+| `--profile` | NAME | global: saved login profile (default `default`) |
+| `--workspace` | ID | global: workspace override |
+| `--project` | ID | global: project override where the command takes one |
+| `--timeout` | SECONDS | global: per-request timeout, 1 to 120 (default 30) |
+| `--json` | boolean | global: JSON output (accepted for compatibility) |
+| `--dry-run` | boolean | preview the request without sending it |
+
 ## comments
 
 ### `collab comments list`

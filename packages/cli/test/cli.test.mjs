@@ -1335,7 +1335,7 @@ test('machine-readable discovery covers accepted flags across the registry', asy
     ...Object.keys(spec.query).map(flagName),
     ...(spec.wait ? ['wait-seconds'] : []),
     ...Object.keys(spec.localOptions || {}).map(flagName),
-    ...(Object.keys(spec.fields).length && name !== 'issues attach' ? ['input'] : []),
+    ...(Object.keys(spec.fields).length && !spec.localOptions?.file ? ['input'] : []),
     ...textKeys.filter(key => Object.hasOwn(spec.fields, key)).map(key => `${key}-file`),
     ...(spec.method === 'DELETE' || spec.setupPreview ? ['yes'] : []),
     ...(spec.seatRun ? [] : ['dry-run']),
@@ -1354,7 +1354,7 @@ test('machine-readable discovery covers accepted flags across the registry', asy
     if (options.some(option => option.endsWith('-file'))) fileCommands++;
   }
   assert.equal(inputs, 37);
-  assert.equal(dryRuns, 97);
+  assert.equal(dryRuns, 101);
   assert.equal(confirmations, 6);
   assert.equal(allPages, 3);
   assert.equal(fileCommands, 23);
@@ -3348,4 +3348,50 @@ test('folder and file reads forward their ids and project through authenticated 
     assert.equal(f.calls.at(-1).method, 'GET');
     assert.equal(f.calls.at(-1).url, expected);
   }
+});
+
+test('pages publish and update send HTML bytes, get and list read metadata', async t => {
+  const reply = { page: { id: 'abc' }, url: 'https://example.org/w/pages/abc', warnings: [] };
+  const f = await fixture(t, (_, res) => res.end(JSON.stringify(reply)));
+  const directory = mkdtempSync(path.join(tmpdir(), 'collab-pages-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'plan.html');
+  const input = '<!doctype html><p>Plan ✨</p>';
+  writeFileSync(file, input);
+  const contentBase64 = Buffer.from(input).toString('base64');
+  for (const [args, method, suffix, body] of [
+    [['publish', '--file', file, '--title', 'Plan', '--issue', 'APP-1', '--visibility', 'people', '--share-with', 'a,b'],
+      'POST', '', { title: 'Plan', issue: 'APP-1', visibility: 'people', shareWith: ['a', 'b'], contentBase64 }],
+    [['update', 'abc', '--file', '-'], 'PUT', '/abc', { contentBase64 }],
+    [['get', 'abc'], 'GET', '/abc'],
+    [['list', '--issue', 'APP-1'], 'GET', '?issue=APP-1'],
+    [['list', '--project-id', 'p'], 'GET', '?projectId=p'],
+  ]) {
+    const result = await f.run(['pages', ...args], { input });
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(result.data, reply);
+    const call = f.calls.at(-1);
+    assert.equal(call.method, method);
+    assert.equal(call.url, '/api/apps/auth/pages' + suffix);
+    assert.deepEqual(call.body ? JSON.parse(call.body) : undefined, body);
+  }
+});
+
+test('pages reject invalid sharing, conflicting filters and oversized files locally', async t => {
+  const f = await fixture(t);
+  const directory = mkdtempSync(path.join(tmpdir(), 'collab-pages-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'large.html');
+  writeFileSync(file, Buffer.alloc(5 * 1024 * 1024 + 1));
+  for (const [args, reason] of [
+    [['publish', '--file', '-', '--title', 'Plan', '--share-with', 'a'], /--visibility people/],
+    [['list', '--issue', 'APP-1', '--project-id', 'p'], /--issue/],
+    [['publish', '--title', 'Plan', '--file', file], /5 MiB/],
+    [['update', 'abc', '--file', file], /5 MiB/],
+  ]) {
+    const result = await f.run(['pages', ...args], { input: '<html></html>' });
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, reason);
+  }
+  assert.equal(f.calls.length, 0);
 });
