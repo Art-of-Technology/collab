@@ -1,6 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
-import { inboxOf, NOT_DONE } from '@/lib/agent-runs';
+import { AUTOMATIC_RUN_LIMIT, automaticRunCounts, inboxOf, NOT_DONE } from '@/lib/agent-runs';
 import { isStopIssueDone, lastAssigned } from '@/lib/agent-stop-boundary';
 import { issueReadAccessWhere } from '@/lib/issue-finder';
 
@@ -49,7 +49,11 @@ async function sweepSeat(tx: Prisma.TransactionClient, workspaceId: string,
   const locked = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "Issue" WHERE "workspaceId" = ${workspaceId}
     AND id = ANY(${candidates.map(row => row.id)}::text[]) ORDER BY id FOR UPDATE SKIP LOCKED`;
   if (!locked.length) return;
-  const ids = locked.map(row => row.id);
+  // Count under the issue locks, before loading histories and links for work that cannot wake.
+  const lockedIds = locked.map(row => row.id);
+  const counts = await automaticRunCounts(tx, workspaceId, lockedIds, now);
+  const ids = lockedIds.filter(id => (counts.get(id) ?? 0) < AUTOMATIC_RUN_LIMIT);
+  if (!ids.length) return;
   const issues = await tx.issue.findMany({
     where: { ...scope, id: { in: ids } },
     select: {
@@ -65,9 +69,6 @@ async function sweepSeat(tx: Prisma.TransactionClient, workspaceId: string,
     },
   });
 
-  // Keep targeted replies, completions and lead offers with the normal inbox, including early answers.
-  const inbox = await inboxOf(workspaceId, userId, seat, tx);
-  const offered = new Map(inbox.items.map(item => [item.issueId, item.reason]));
   const finishes = await tx.issueActivity.findMany({ where: { workspaceId, itemType: 'ISSUE', itemId: { in: ids },
     action: 'AGENT_RUN_FINISHED', userId }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], distinct: ['itemId'],
     select: { itemId: true, details: true } });
@@ -78,15 +79,10 @@ async function sweepSeat(tx: Prisma.TransactionClient, workspaceId: string,
       if (typeof facts?.askedUser === 'string') asked.set(facts.runId, facts.askedUser);
     } catch { /* Historical entries without exit facts. */ }
   }
-  // NOT IN alone would also exempt historical runs with a null reason.
-  const starts = await tx.agentRun.groupBy({ by: ['issueId'], _count: true, where: { workspaceId, issueId: { in: ids },
-    startedAt: { gt: new Date(+now - 24 * HOUR), lte: now },
-    OR: [{ reason: null }, { reason: { notIn: ['assigned', 'reply', 'resume'] } }] } });
-  const capped = new Set(starts.filter(row => row._count >= 3).map(row => row.issueId));
 
-  const pending: string[] = [];
+  const eligible: string[] = [];
   for (const issue of issues) {
-    if (isStopIssueDone(issue) || capped.has(issue.id)) continue;
+    if (isStopIssueDone(issue)) continue;
     const assigned = lastAssigned(issue);
     const last = issue.agentRuns[0];
     const current = last?.userId === userId && last.endedAt && last.endedAt >= assigned ? last : undefined;
@@ -100,17 +96,22 @@ async function sweepSeat(tx: Prisma.TransactionClient, workspaceId: string,
       ...issue.sourceRelations.map(row => ({ blocks: row.relationType === 'BLOCKED_BY', other: row.targetIssue })),
       ...issue.targetRelations.map(row => ({ blocks: row.relationType === 'BLOCKS', other: row.sourceIssue })),
     ].filter(({ other }) => !isStopIssueDone(other));
-    const reason = offered.get(issue.id);
     const wait = waitsOn({
-      running: last?.endedAt === null, askedUser: current && asked.get(current.id), answered: reason === 'reply',
+      running: last?.endedAt === null, askedUser: current && asked.get(current.id),
       openRequest: open.some(({ blocks, other }) => other.agentRequestRole && (blocks || other.reporterId === userId)),
       openBlocker: open.some(row => row.blocks),
       leadBlocked: seat.role === 'lead' && current?.outcome === 'blocked',
       heldChild: issue.children.some(child => child.projectId === issue.projectId && !isStopIssueDone(child)),
     });
-    if (wait.kind !== 'nobody' || (reason && reason !== 'assigned')) continue;
-    pending.push(issue.id);
+    if (wait.kind === 'nobody') eligible.push(issue.id);
   }
+
+  // An unanswered ask waits, and an answer belongs to the normal inbox. Neither needs a wake.
+  // Only rebuild the seat's inbox if a remaining issue could wake, to exclude replies and completions.
+  if (!eligible.length) return;
+  const inbox = await inboxOf(workspaceId, userId, seat, tx);
+  const offered = new Map(inbox.items.map(item => [item.issueId, item.reason]));
+  const pending = eligible.filter(id => !offered.has(id) || offered.get(id) === 'assigned');
 
   // The visibility extension rejects createMany for issue links. Insert from the already locked,
   // access-checked issues in one statement, enforcing the live parent and assignment again here.
