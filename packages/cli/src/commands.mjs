@@ -149,7 +149,7 @@ export const commands = {
     description: 'Replace the HTML with --file PATH or --file - for stdin (5 MiB maximum). The page keeps its URL.',
   }),
   'pages get': command('GET', 'pages/:id', {}, {}, { description: 'Read page metadata.' }),
-  'pages list': command('GET', 'pages', {}, { issue: string, projectId: string }, { description: 'List readable pages, optionally filtered by --issue KEY or --project-id ID.' }),
+  'pages list': command('GET', 'pages', {}, { issue: string, projectId: string, limit: integer, cursor: string }, { description: 'List readable pages, optionally filtered by --issue KEY or --project-id ID. Use --limit (1 to 100, default 50) and pass nextCursor as --cursor to continue.' }),
   'issues attach': command('POST', 'issues/:id/attachments', { name: string }, {}, {
     localOptions: { file: string, comment: string }, requiredOptions: ['file'],
     description: 'Attach a file to an issue: --file PATH reads it (at most 5 MiB; --name when it is read from stdin with --file -). The file is kept in the Issue attachments folder of the issue\'s project. With --comment TEXT the command also adds a comment to the issue with that text and the file under it, so an image shows on the issue in one step. Without it, the reply has "markdown": put that line in a comment or in the description yourself.',

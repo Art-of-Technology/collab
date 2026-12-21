@@ -1606,12 +1606,14 @@ Reads.
 collab pages list
 ```
 
-List readable pages, optionally filtered by --issue KEY or --project-id ID.
+List readable pages, optionally filtered by --issue KEY or --project-id ID. Use --limit (1 to 100, default 50) and pass nextCursor as --cursor to continue.
 
 | Flag | Type | Details |
 | --- | --- | --- |
 | `--issue` | string |  |
 | `--project-id` | string |  |
+| `--limit` | integer |  |
+| `--cursor` | string |  |
 | `--url` | URL | global: server origin |
 | `--profile` | NAME | global: saved login profile (default `default`) |
 | `--workspace` | ID | global: workspace override |

@@ -33,7 +33,9 @@ export const GET = withAppAuth(async (request, context) => {
     const query = new URL(request.url).searchParams;
     const { issue, projectId } = filters(query.get('issue') ?? undefined, query.get('projectId') ?? undefined);
     const issueId = issue ? (await findIssue(context, issue)).id : undefined;
-    const pages = await listPages(context.user.id, { workspaceId: context.workspace.id, issueId, projectId });
-    return NextResponse.json({ pages });
+    const result = await listPages(context.user.id, {
+      workspaceId: context.workspace.id, issueId, projectId, limit: query.get('limit'), cursor: query.get('cursor'),
+    });
+    return NextResponse.json(result);
   } catch (error) { return failure(error); }
 }, { requiredScopes: ['context:read'] });

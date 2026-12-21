@@ -25,14 +25,6 @@ tests/security/gateway-client-session.test.cjs > register page preserves login r
 tests/security/gateway-issues.test.cjs > issues POST uses mapped actor and preserves legacy contract
 tests/security/gateway-issues.test.cjs > issues/[issueId]/github GET uses mapped actor and preserves legacy contract
 tests/security/gateway-notes-collections.test.cjs > create-tag executes the real selector, fails closed and preserves legacy options
-tests/security/gateway-request-boundary.test.cjs > actual Next matcher protects API health/mode and both realtime routes while excluding static assets
-tests/security/gateway-request-boundary.test.cjs > current mapping denial and lookup errors fail closed without legacy fallback
-tests/security/gateway-request-boundary.test.cjs > gateway rejects missing/malformed claims before database or handler
-tests/security/gateway-request-boundary.test.cjs > invalid mode rejects even public mode path without lookup or logout navigation
-tests/security/gateway-request-boundary.test.cjs > legacy passthrough and existing HTML security headers are preserved
-tests/security/gateway-request-boundary.test.cjs > only exact GET health/mode bypass identity and lookup, including revoked mapping
-tests/security/gateway-request-boundary.test.cjs > revocation blocks session refresh while mode still permits local logout
-tests/security/gateway-request-boundary.test.cjs > unsafe requests require exact pinned HTTPS Origin before account reads
 tests/security/github-settings-boundary.test.cjs > settings client forwards only configured boolean to webhook status
 tests/security/github-settings-boundary.test.cjs > webhook display preserves configured, unconfigured and disconnected states
 tests/security/identity-runtime.test.cjs > auth image migration uploads only HTTPS Google hosts across all callbacks

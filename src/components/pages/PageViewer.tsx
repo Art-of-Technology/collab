@@ -26,7 +26,7 @@ export function PageViewer({ id, title, author, version, issueHref, management }
       </header>
       <iframe
         className="min-h-0 w-full flex-1 border-0"
-        src={`/api/pages/${encodeURIComponent(id)}/content`}
+        src={`/api/pages/${encodeURIComponent(id)}/content?version=${version}`}
         sandbox="allow-scripts allow-forms"
         referrerPolicy="no-referrer"
         title={title}

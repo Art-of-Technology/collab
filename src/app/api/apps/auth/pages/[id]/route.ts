@@ -20,6 +20,7 @@ export const PUT = withRateLimit(withAppAuth(async (request, context, { params }
     const page = await readPage(userId, id, context.workspace.id);
     if (userId !== page.ownerId && userId !== page.createdById) throw new HostedPageError(404, 'not_found');
     const target = await writeTarget(context, page.issueId ?? undefined, page.projectId ?? undefined);
+    if (page.issueId && target.projectId !== page.projectId) throw new HostedPageError(409, 'issue_moved');
     const { bytes } = await payload(request);
     const result = await replacePageContent(userId, id, bytes, context.workspace.id, target.guard);
     return published(request, context, result, 200);

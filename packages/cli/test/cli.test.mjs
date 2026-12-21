@@ -3365,6 +3365,7 @@ test('pages publish and update send HTML bytes, get and list read metadata', asy
     [['update', 'abc', '--file', '-'], 'PUT', '/abc', { contentBase64 }],
     [['get', 'abc'], 'GET', '/abc'],
     [['list', '--issue', 'APP-1'], 'GET', '?issue=APP-1'],
+    [['list', '--limit', '10', '--cursor', 'abc'], 'GET', '?limit=10&cursor=abc'],
     [['list', '--project-id', 'p'], 'GET', '?projectId=p'],
   ]) {
     const result = await f.run(['pages', ...args], { input });

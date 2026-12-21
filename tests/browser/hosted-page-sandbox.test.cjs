@@ -38,7 +38,7 @@ test('mobile viewer runs page scripts but blocks storage and network access', as
       import { createRoot } from 'react-dom/client';
       import { PageViewer } from './src/components/pages/PageViewer';
       createRoot(document.querySelector('main')).render(
-        <PageViewer id="${published.id}" title={'Very long title '.repeat(12)} author="Planner" version={2}
+        <PageViewer id="${published.id}" title={'Very long title '.repeat(12)} author="Planner" version={1}
           issueHref="/team/issues/i" management={{ workspaceName: 'Team', visibility: 'private',
             isOwner: true, sharedWith: ['former-member'], members: [{ id: 'reader', name: 'Alex' }] }} />
       );
@@ -68,7 +68,7 @@ test('mobile viewer runs page scripts but blocks storage and network access', as
     }
     const path = `/api/pages/${published.id}`;
     let handler;
-    if (req.url === path + '/content' && req.method === 'GET') handler = content.GET;
+    if (req.url === path + '/content?version=1' && req.method === 'GET') handler = content.GET;
     if (req.url === path && req.method === 'PATCH') handler = item.PATCH;
     if (!handler) {
       requests.push(req.url);
@@ -119,7 +119,7 @@ test('mobile viewer runs page scripts but blocks storage and network access', as
   await page.getByRole('button', { name: 'Visibility' }).click();
   await page.getByText('Specific people').click();
   assert.equal(await page.getByRole('checkbox', { name: 'Alex' }).isChecked(), true);
-  const child = page.frames().find(f => f.url().endsWith('/content'));
+  const child = page.frames().find(f => f.url().endsWith('/content?version=1'));
   await child.evaluate(() => { location.href = 'https://example.com/leave'; }).catch(error => {
     if (!error.message.includes('Execution context was destroyed')) throw error;
   });

@@ -23,12 +23,12 @@ function facts(row: Row) {
   return { ...row, sharedUserIds: row.shares.map(s => s.userId) };
 }
 
-function view(row: Row) {
+function view(row: Omit<Row, 'shares' | 'storageUrl'> & { shares?: Row['shares'] }, showRecipients = false) {
   const { id, title, workspaceId, projectId, issueId, size, version, createdById, ownerId, createdAt, updatedAt } = row;
   return {
     id, title, workspaceId, projectId, issueId, size, version, createdById, ownerId, createdAt, updatedAt,
     visibility: row.visibility.toLowerCase() as Lowercase<PageVisibility>,
-    sharedWith: row.shares.map(s => s.userId),
+    sharedWith: showRecipients ? row.shares?.map(s => s.userId) ?? [] : [],
   };
 }
 export type PageView = ReturnType<typeof view>;
@@ -79,7 +79,7 @@ async function load(db: DB, userId: string, id: string, action: 'read' | 'manage
   if (action === 'manage') {
     if (!mayManagePage(userId, may(actor, 'content.manage'), page)) throw new HostedPageError(403, 'forbidden');
   } else if (action === 'replace' ? !mayReplacePage(userId, page) : !mayReadPage(userId, true, page)) missing();
-  return row;
+  return mayManagePage(userId, may(actor, 'content.manage'), page) ? row : { ...row, shares: [] };
 }
 
 async function discard(key: string) {
@@ -142,15 +142,24 @@ export async function replacePageContent(userId: string, id: string, bytes: Uint
 }
 
 export async function readPage(userId: string, id: string, workspaceId?: string) {
-  return view(await load(prisma, userId, id, 'read', workspaceId));
+  return view(await load(prisma, userId, id, 'read', workspaceId), true);
 }
 
-export async function readPageBytes(userId: string, id: string) {
+export async function readPageBytes(userId: string, id: string, version?: string | null) {
   const row = await load(prisma, userId, id);
+  if (version != null && version !== String(row.version)) {
+    throw new HostedPageError(409, 'version_conflict', 'This page changed. Refresh the viewer to see the latest version.');
+  }
   return { page: view(row), body: await openObject(row.storageUrl) };
 }
 
-export async function listPages(userId: string, { workspaceId, projectId, issueId }: Scope) {
+export async function listPages(userId: string, { workspaceId, projectId, issueId, limit, cursor }: Scope & {
+  limit?: string | null; cursor?: string | null;
+}) {
+  const size = Number(limit ?? 50);
+  if (!Number.isInteger(size) || size < 1 || size > 100 || (cursor != null && (!cursor || cursor.length > 128))) {
+    throw new HostedPageError(400, 'invalid_pagination');
+  }
   if (!workspaceId) throw new HostedPageError(400, 'workspace_required');
   if (!(await getWorkspaceAuthority(userId, workspaceId))?.level) missing();
   const rows = await prisma.hostedPage.findMany({
@@ -158,9 +167,14 @@ export async function listPages(userId: string, { workspaceId, projectId, issueI
       { ownerId: userId }, { createdById: userId }, { visibility: 'WORKSPACE' },
       { visibility: 'PEOPLE', shares: { some: { userId } } },
     ] },
-    include, orderBy: { updatedAt: 'desc' },
+    omit: { storageUrl: true },
+    orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
+    take: size + 1, ...(cursor && { cursor: { id: cursor }, skip: 1 }),
   });
-  return rows.map(view);
+  return {
+    pages: rows.slice(0, size).map(row => view(row)),
+    nextCursor: rows.length > size ? rows[size - 1].id : null,
+  };
 }
 
 export async function updatePage(userId: string, id: string, input: Changes) {
@@ -173,7 +187,7 @@ export async function updatePage(userId: string, id: string, input: Changes) {
         ...(input.visibility !== undefined && { visibility: visibility(input.visibility) }),
         ...(create && { shares: { deleteMany: {}, create } }),
       },
-    }));
+    }), true);
   });
 }
 

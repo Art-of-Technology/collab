@@ -21,7 +21,11 @@ function fixture() {
         return { ...row };
       },
       findFirst: async ({ where }) => { const row = rows.find(item => matches(item, where)); return row && { ...row }; },
-      findMany: async ({ where }) => rows.filter(row => matches(row, where)),
+      findMany: async ({ where, cursor, skip, take }) => {
+        const visible = rows.filter(row => matches(row, where)).sort((a, b) => b.id.localeCompare(a.id));
+        const start = cursor ? visible.findIndex(row => row.id === cursor.id) + skip : 0;
+        return visible.slice(start, start + take);
+      },
       update: async ({ where, data }) => write(rows.find(row => matches(row, where)), data),
     },
   };

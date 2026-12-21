@@ -17,7 +17,7 @@ function setup() {
   deps['@/lib/issue-finder'] = { tokenIssueReadWhere: () => ({ workspaceId: 'w' }) };
   deps['@/lib/agent-seats'] = {
     HandoffError,
-    seatWriteGuard: async (_, __, projectId) => { if (projectId !== 'p') throw new HandoffError(); },
+    seatWriteGuard: async (_, __, projectId) => { if (projectId !== seat.projectId) throw new HandoffError(); },
     lockSeatWrite: async () => { locks++; return issue; },
   };
   deps['@/lib/forge/legacy-write-guard'] = { assertLegacyIssueWriteAllowed: async () => {}, ForgeProjectWriteError: class extends Error {} };
@@ -80,4 +80,14 @@ test('invalid or oversized documents never write bytes', async () => {
     assert.equal((await response.json()).error, code);
   }
   assert.equal(objects.size, 0);
+});
+
+test('moving the issue and seat cannot authorize replacing a page from another project', async () => {
+  const { call, body, seat, issue, objects, rows } = setup();
+  const { page } = await (await call('POST', body)).json();
+  issue.projectId = seat.projectId = 'moved';
+  const before = [...objects];
+  assert.equal((await call('PUT', body, page.id)).status, 409);
+  assert.equal(rows[0].version, 1);
+  assert.deepEqual([...objects], before);
 });

@@ -14,7 +14,7 @@ export function GET(request: Request, { params }: PageParams) {
       return Response.redirect(pageViewerUrl(request, workspace.slug, id), 303);
     }
     if (destination !== 'iframe') throw new HostedPageError(403, 'forbidden');
-    const { body } = await readPageBytes(userId, id);
+    const { body } = await readPageBytes(userId, id, new URL(request.url).searchParams.get('version'));
     return new Response(body, { headers: pageContentHeaders() });
   });
 }

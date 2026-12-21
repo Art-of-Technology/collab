@@ -46,7 +46,7 @@ test('viewer identifies the author, version and issue outside an isolated frame'
   assert.match(html, /v2/);
   assert.match(html, /href="\/team\/issues\/i"/);
   const frame = html.match(/<iframe[^>]*>/)[0];
-  for (const attr of ['src="/api/pages/p/content"', 'sandbox="allow-scripts allow-forms"', 'title="Plan"']) {
+  for (const attr of ['src="/api/pages/p/content?version=2"', 'sandbox="allow-scripts allow-forms"', 'title="Plan"']) {
     assert.ok(frame.includes(attr));
   }
   assert.match(frame, /referrerpolicy="no-referrer"/i);
