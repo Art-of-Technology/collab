@@ -6,14 +6,13 @@ import { issueVisibilityExtension } from './issue-visibility';
 const options = {
   omit: { user: { hashedPassword: true, githubAccessToken: true }, project: { coordinator: true }, agentHandoff: { claimedOnce: true } }
 } as const;
-const globalForPrisma = global as unknown as { prisma: PrismaClient<typeof options> };
+const globalForPrisma = global as unknown as { prisma?: PrismaClient<typeof options> };
 
-// Bypass visibility only for the trash lifecycle and retained-relationship integrity guards.
-const basePrisma = globalForPrisma.prisma || new PrismaClient(options);
+// Separate Next.js server bundles can evaluate this module in the same process, even in production.
+const basePrisma = (globalForPrisma.prisma ??= new PrismaClient(options));
 const diagnosticPrisma = basePrisma.$extends(databaseDiagnosticsExtension);
 const visiblePrisma = diagnosticPrisma.$extends(issueVisibilityExtension(Prisma.dmmf.datamodel.models));
+// Bypass visibility only for the trash lifecycle and retained-relationship integrity guards.
 export const issueTrashPrisma = withTransactionDiagnostics(diagnosticPrisma) as unknown as typeof basePrisma;
 // Query rewriting preserves the public model/transaction API and result shape.
 export const prisma = withTransactionDiagnostics(visiblePrisma) as unknown as typeof issueTrashPrisma;
-
-if (process.env.NODE_ENV !== 'production') globalForPrisma.prisma = basePrisma;
