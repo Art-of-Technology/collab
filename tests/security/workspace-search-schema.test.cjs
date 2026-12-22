@@ -120,6 +120,83 @@ test('oversized activity writes survive and overflow indexes find tail and bound
   }
 });
 
+test('Full Note word index covers late words and survives bootstrap', async t => {
+  apply();
+  // CLB-1748 on the throwaway cluster, with the existing prefix indexes in place.
+  db.psql(`DELETE FROM "Note";
+    INSERT INTO "Note" (id,title,content,"authorId","workspaceId","projectId",scope,"updatedAt")
+    SELECT 'shape'||n, 'Routine memo '||n,
+      (SELECT string_agg('<p>ordinary paragraph '||md5(n||'-'||k)||' about routine operations.</p>', '')
+       FROM generate_series(1, CASE WHEN n % 20 < 13 THEN 280 + (n * 37) % 290 ELSE 30 + (n * 37) % 85 END) k),
+      'owner','w','p'||(1+n%3),'PROJECT',now()
+    FROM generate_series(1,1000) n;
+    INSERT INTO "Note" (id,title,content,"authorId","workspaceId","projectId",scope,"updatedAt") VALUES
+      ('hawser-title','Hawser decision','<p>Memo</p>','owner','w','p2','PROJECT',now()),
+      ('hawser-body','Memo','<p>We chose the <b>capstan</b> route.</p>','owner','w','p1','PROJECT',now()),
+      ('hawser-tail','Memo',repeat('<p>ordinary paragraph.</p>',1500)||'<p>Bollard</p>','owner','w','p3','PROJECT',now()),
+      ('hawser-near','Memo','<p>capstans and bollards</p>','owner','w','p1','PROJECT',now());
+    ANALYZE "Note";`);
+  const eligible = sources.find(s => s.table === 'Note').eligible;
+  const words = 'hawser capstan bollard gunwale bowsprit halyard forestay yardarm transom scupper taffrail binnacle'.split(' ');
+  const pattern = `(?<![[:alnum:]])(?:${words.join('|')})(?![[:alnum:]])`;
+  const baseline = `SELECT id FROM "Note" WHERE ${eligible} AND content ~* '${pattern}'
+    AND regexp_replace(content, '<[^>]*>', ' ', 'g') ~* '${pattern}' ORDER BY id`;
+  const hits = [{ id: 'hawser-body' }, { id: 'hawser-tail' }];
+  const measure = async (sql, ...params) => {
+    const start = performance.now();
+    assert.deepEqual(await db.prisma.$queryRawUnsafe(sql, ...params), hits);
+    return Math.round(performance.now() - start);
+  };
+  t.diagnostic(`Body scan: ${await measure(baseline)} ms`);
+  const write = async () => {
+    const start = performance.now();
+    await db.prisma.$executeRawUnsafe(`UPDATE "Note" SET content = content || ' ' WHERE id IN
+      (SELECT 'shape'||n FROM generate_series(1,50) n)`);
+    return Math.round(performance.now() - start);
+  };
+  const before = await write();
+  const start = performance.now();
+  db.psql(readFileSync(join(__dirname, '../../prisma/migrations/20261222000100_note_body_words/migration.sql'), 'utf8'));
+  const build = Math.round(performance.now() - start);
+  const index = (await indexes()).find(i => i.relname === 'wssearch_note_body_words');
+  assert.ok(index?.bytes > 0);
+  t.diagnostic(`Build: ${build} ms, ${index.bytes} bytes. 50 body updates before/after: ${before}/${await write()} ms`);
+  db.psql('ANALYZE "Note"');
+  const sql = `SELECT id FROM "Note" WHERE ${eligible}
+    AND wssearch_note_words(content) && (ARRAY['!overflow'] || $1::text[]) ORDER BY id`;
+  const candidates = terms => db.prisma.$queryRawUnsafe(sql, terms);
+  const times = [];
+  for (let i = 0; i < 5; i++) times.push(await measure(sql, words));
+  const plan = (await db.prisma.$queryRawUnsafe('EXPLAIN (ANALYZE, COSTS OFF) ' + sql, words))
+    .map(row => row['QUERY PLAN']).join('\n');
+  t.diagnostic(`Body candidates in ms: ${times.join(', ')}\n${plan}`);
+  assert.match(plan, /Bitmap Index Scan on wssearch_note_body_words/);
+
+  db.psql(`UPDATE "Note" SET content = '<p class="hiddenword">bilge_pump port-side deck.name crew@example.org ölçu</p>'
+    WHERE id = 'hawser-body'`);
+  for (const term of ['bilge', 'side', 'deck', 'example']) {
+    assert.deepEqual(await candidates([term]), [{ id: 'hawser-body' }]);
+  }
+  assert.deepEqual(await candidates(['hiddenword']), []);
+  // Under LC_CTYPE=C, non-ASCII queries need the existing matcher without a word filter.
+  assert.deepEqual(await query(`SELECT id FROM "Note" WHERE content ~* '(?<![[:alnum:]])ölçu(?![[:alnum:]])'`),
+    [{ id: 'hawser-body' }]);
+  assert.deepEqual(await candidates(['ölçu']), []);
+  db.psql(`UPDATE "Note" SET content = repeat('x', 10000) || ' mooring' WHERE id = 'hawser-body';
+    UPDATE "Note" SET content = (SELECT string_agg(md5(n::text), ' ') FROM generate_series(1,40000) n)
+      || ' mooring' WHERE id = 'hawser-tail'`);
+  assert.deepEqual(await candidates(['mooring']), hits);
+  assert.deepEqual(await candidates(['absent']), hits);
+
+  // The new index must exclude exactly the same Note classes as the prefix index.
+  const predicates = await query(`SELECT pg_get_expr(indpred, indrelid) AS predicate FROM pg_index
+    WHERE indexrelid IN ('wssearch_note_body_words'::regclass, 'wssearch_note_body'::regclass)`);
+  assert.equal(predicates.length, 2);
+  assert.equal(predicates[0].predicate, predicates[1].predicate);
+  db.psql('DROP INDEX wssearch_note_body_words; DROP FUNCTION wssearch_note_words(text);');
+  assert.deepEqual(await query(`SELECT id FROM "Note" WHERE content LIKE '%mooring' ORDER BY id`), hits);
+});
+
 test('removing only search indexes preserves records and the shared extension', async () => {
   apply();
   const before = await snapshot();

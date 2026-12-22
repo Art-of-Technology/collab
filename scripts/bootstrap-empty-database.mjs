@@ -89,6 +89,10 @@ try {
   const searchStart = search.indexOf('CREATE EXTENSION IF NOT EXISTS pg_trgm;');
   if (searchStart < 0 || !search.endsWith('COMMIT;\n')) throw new Error('Workspace search supplements need review.');
   const searchSupplements = search.slice(searchStart, -'COMMIT;\n'.length);
+  const words = rows.find(row => row.name === '20261222000100_note_body_words')?.sql ?? '';
+  const wordsStart = words.indexOf('CREATE FUNCTION wssearch_note_words(');
+  if (wordsStart < 0 || !words.endsWith('COMMIT;\n')) throw new Error('Note word supplements need review.');
+  const wordSupplements = words.slice(wordsStart, -'COMMIT;\n'.length);
   // Reuse the exact unmodeled SQL contracts; fail closed if their format changes.
   const stateCheck = ready.match(/^  CONSTRAINT "ForgeExecutionAttempt_state_check" CHECK .+$/m)?.[0].trim();
   const activeIndex = ready.match(/^CREATE UNIQUE INDEX "ForgeExecutionAttempt_active_issue_key"[\s\S]*?;/m)?.[0];
@@ -123,6 +127,7 @@ ${defaultStatusIndex}
 ${tokenHashSupplements}
 ${finishSupplements}
 ${searchSupplements}
+${wordSupplements}
 COMMIT;
 `;
   // Keep credentials out of command arguments, logs and generated files.
