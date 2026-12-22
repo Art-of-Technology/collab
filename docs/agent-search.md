@@ -111,38 +111,44 @@ reads Notes in ascending `(createdAt, id)` order and resumes after the last
 pair on each page. Making an earlier Note private cannot shift the next page.
 
 On create and update, handlers look up the current row using the event's
-Note ID and workspace. Single and bulk writers recheck eligibility and the
-source version before embedding, before each upsert attempt and after Qdrant
-processes the request. If the Note is now ineligible or a newer revision exists,
-the writer requests removal of the old revision without waiting for a
-replacement.
+Note ID and workspace. Single and bulk writers recheck eligibility and
+compare the workspace, version, `updatedAt`, title and content with PostgreSQL
+before embedding, before each upsert and after Qdrant acknowledges it.
+Writers skip Notes that fail either check before the write.
 
 Qdrant skips a Note write if the point with the same ID has a later ISO
 `updatedAt` timestamp, even in another workspace. Refreshing a legacy point
 with a missing or empty `updatedAt` requires a workspace match.
 
-Two edits can share a version and a timestamp. Each write gets a random
-`writeId` independent of the text. Before rechecking the database, the
-writer reads the stored identifiers and dates. Replacing a point with the
-same timestamp requires both the same workspace and the observed write ID.
+Two edits can share a version and a timestamp. The point ID stays the same,
+but each upsert request gets a random `writeId` independent of the text.
+Before each upsert, the writer reads the stored identifiers and dates,
+then rechecks the Note in PostgreSQL. Replacing a point with the same
+timestamp requires both the same workspace and the observed write ID.
 
 For Notes that pass the post-write check, the writer reads back identifiers
-and dates only. If a point disappeared or a different write won at the same
-timestamp, the writer rechecks the Note and retries once without embedding
-it again. Bulk sync counts a Note in `stats.contexts.synced` only if the
-stored point ID, source ID, workspace, update time and write ID match.
-A skipped conditional write adds no error. A failed upsert or read adds one
-error to `stats.contexts.errors` per Note in that request. Each failed
-removal adds one error separately.
+and dates only. If a point is missing or only its write ID differs, the
+writer rechecks the Note. If it is still current, the writer retries once
+without embedding it again.
+
+Bulk sync counts fetched Notes in `stats.contexts.total`. A Note counts
+toward `stats.contexts.synced` only if the stored point ID, source ID,
+workspace, update time and write ID match. Even a zero vector can count
+as synced. Search checks [semantic readiness](#semantic-readiness) separately.
+A skipped conditional write adds no error. A failed embedding, upsert or
+Qdrant read adds one error to `stats.contexts.errors` per Note in that
+request. Each failed removal adds one error separately.
 
 On a deletion event, or when an update or a pre-write check finds no eligible
-row, cleanup reads the stored `updatedAt` and `writeId`. It stops if the point
-is missing or PostgreSQL shows that the stored revision is still eligible
-in that workspace.
+row, cleanup reads the stored `updatedAt` and `writeId`. A later `updatedAt`
+in PostgreSQL also triggers cleanup before a write. Cleanup stops if the
+point is missing or the same Note is eligible in that workspace with the
+stored timestamp.
 
 Each Note deletion matches the point ID, `workspaceId`, `updatedAt` and
 `writeId`. Fields missing on a legacy point must still be empty at deletion.
-Post-write cleanup targets its own write ID so it cannot remove a replacement.
+If the post-write check finds a stale or ineligible Note, cleanup targets
+that attempt's write ID so a replacement with the same timestamp survives.
 Single writes retry transient upsert failures. If a Note deletion fails
 temporarily, cleanup retries the same deletion without repeating the write.
 
