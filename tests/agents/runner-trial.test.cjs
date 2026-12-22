@@ -1,0 +1,328 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { load } = require('../security/helpers.cjs');
+const { seatsDatabase } = require('./seats-db.cjs');
+
+test('one seat for a company trial', async t => {
+  const scopes = ['issues:read', 'issues:write', 'user:read'];
+  const db = await seatsDatabase(async prisma => {
+    await prisma.user.createMany({ data: ['owner', 'member'].map(id => ({ id, name: id, email: id + '@example.test' })) });
+    for (const id of ['w', 'other']) {
+      await prisma.workspace.create({ data: { id, name: id, slug: id, ownerId: 'owner' } });
+      await prisma.project.create({ data: { id, workspaceId: id, name: id, slug: id, issuePrefix: 'P' } });
+    }
+    await prisma.workspaceMember.create({ data: { id: 'membership', workspaceId: 'w', userId: 'member' } });
+    await prisma.app.create({ data: { id: 'agent', name: 'agent', slug: 'collab-agent', publisherId: 'system', status: 'PUBLISHED',
+      visibility: 'PRIVATE', isSystemApp: true, scopes: { create: scopes.map(scope => ({ scope })) } } });
+  });
+  t.after(db.stop);
+  const { prisma } = db;
+  const database = { prisma }, zod = require('zod'), crypto = require('node:crypto');
+  const globals = { Date, Buffer, console, URL, process: { env: { NEXTAUTH_URL: 'https://collab.test' } } };
+  const handoffs = load('src/lib/agent-handoffs.ts', { 'node:crypto': crypto, 'node:buffer': require('node:buffer'), zod,
+    '@/lib/prisma': database, '@/lib/issue-finder': load('src/lib/issue-finder.ts', { '@/lib/prisma': database }), '@/lib/oauth-scopes': load('src/lib/oauth-scopes.ts') }, globals);
+  const tokens = load('src/lib/agent-tokens.ts', { crypto, '@/lib/prisma': database,
+    '@/lib/apps/crypto': { encryptToken: async value => Buffer.from(value), getEncryptionKey: () => {} } }, globals);
+  const deps = { crypto, '@/lib/prisma': database, '@/lib/agent-handoffs': handoffs, '@/lib/agent-tokens': tokens };
+  const seats = load('src/lib/agent-seats.ts', { ...deps, '@/lib/issue-assignee': load('src/lib/issue-assignee.ts', { './agent-handoffs': handoffs }) }, globals);
+  const runners = load('src/lib/agent-runners.ts', { ...deps, '@/lib/agent-seats': seats }, globals);
+  const route = as => load('src/app/api/workspaces/[workspaceId]/agent-runners/route.ts', {
+    zod, 'next/server': { NextResponse: Response }, '@/lib/auth-options': { authOptions: {} }, '@/lib/agent-runners': runners,
+    '@/lib/request-session': { getServerSession: async () => ({ user: { id: as } }) },
+  }, globals);
+  const admit = async (as, body) => {
+    const response = await route(as).POST(new Request('https://collab.test/api', { method: 'POST', body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', Origin: 'https://collab.test' } }), { params: Promise.resolve({ workspaceId: 'w' }) });
+    return [response.status, await response.json()];
+  };
+  const makeSeat = async (name, ownerId, workspaceId = 'w', byRunner = true) =>
+    (await seats.createSeat({ workspaceId, projectId: workspaceId, actorId: 'owner', ownerId, name, role: 'developer', byRunner, expiresInDays: 30 })).seat;
+  const chosen = await makeSeat('selected', 'member'), next = await makeSeat('other seat', 'owner');
+  const away = await makeSeat('another workspace', 'owner', 'other'), hand = await makeSeat('hand', 'owner', 'w', false);
+  const status = value => prisma.workspaceMember.update({ where: { id: 'membership' }, data: { status: value } });
+  const pairing = await runners.startPairing('one');
+  const body = { code: pairing.code, kind: 'company', trial: { seatId: chosen.id } };
+  const connect = async (request = body) => {
+    const [code, result] = await admit('owner', request);
+    assert.equal(code, 201, result.error);
+    return result.runner;
+  };
+
+  await t.test('trial choices show the workspace role name alongside its built-in role', async () => {
+    const role = await prisma.agentCustomRole.create({ data: { workspaceId: 'w', name: 'QA Tester', baseRole: 'developer', instructions: 'Test fixtures' } });
+    const assign = customRoleId => prisma.agentSeat.update({ where: { id: next.id }, data: { customRoleId } });
+    await assign(role.id);
+    try {
+      const get = async viewer => (await route(viewer).GET(new Request('https://collab.test/api'),
+        { params: Promise.resolve({ workspaceId: 'w' }) })).json();
+      const { trialSeats } = await get('owner');
+      const choice = trialSeats.find(seat => seat.id === next.id);
+      assert.equal(choice.role, 'developer');
+      assert.equal(choice.customRole, 'QA Tester');
+      assert.equal(trialSeats.find(seat => seat.id === chosen.id).customRole, null);
+      assert.equal((await get('member')).trialSeats, undefined);
+    } finally {
+      await assign(null);
+    }
+  });
+
+  await t.test('only authorized company admission can bind an eligible seat', async () => {
+    const choices = await runners.listRunners('w', 'owner');
+    assert.deepEqual(Array.from(choices.trialSeats, s => s.id).sort(), [chosen.id, next.id].sort());
+    assert.equal((await runners.listRunners('w', 'member')).trialSeats, undefined);
+    assert.equal((await admit('member', body))[0], 403);
+    for (const trial of [null, {}, true, { seatId: chosen.id, runs: 2 }]) {
+      assert.equal((await admit('owner', { ...body, trial }))[0], 400);
+    }
+    for (const seatId of [null, 1, '', ' ', 'a b', chosen.id + '\n', 'a\u0000b', '\uD800', '\uDFFF', 'x'.repeat(129)]) {
+      const request = { ...body, trial: { seatId } };
+      assert.equal((await admit('owner', request))[0], 400);
+      await assert.rejects(runners.admitRunner({ workspaceId: 'w', actorId: 'owner', ...request }), { code: 'invalid_request', status: 400 });
+    }
+    assert.equal((await admit('owner', { ...body, kind: 'person' }))[0], 400);
+    const denied = async seatId => assert.equal((await admit('owner', { ...body, trial: { seatId } }))[0], 422);
+    for (const seatId of [away.id, hand.id, 'missing']) await denied(seatId);
+    await status(false);
+    try { await denied(chosen.id); } finally { await status(true); }
+    await prisma.project.update({ where: { id: 'w' }, data: { isArchived: true } });
+    try { await denied(chosen.id); } finally { await prisma.project.update({ where: { id: 'w' }, data: { isArchived: false } }); }
+    assert.equal(await prisma.agentRunner.count({ where: { workspaceId: 'w' } }), 0);
+  });
+
+  const runner = await connect();
+  const admin = () => ({ workspaceId: 'w', actorId: 'owner', runnerId: runner.id });
+  const fetch = (have = [], report) => runners.fetchSeats(pairing.credential, have, report);
+  const row = async as => (await runners.listRunners('w', as)).company.find(r => r.id === runner.id);
+  const room = seat => ({ seat: seat.id, room: 80, program: 'test' });
+  await t.test('delivery and capacity never include a second seat', async () => {
+    assert.equal(runner.trial.seatId, chosen.id);
+    assert.equal((await row('owner')).seats, 1);
+    assert.equal((await row('member')).trial.seatId, undefined);
+    const first = await fetch([], { rooms: [room(chosen), room(next)], state: 'working' });
+    assert.deepEqual(Array.from(first.seats, seat => seat.id), [chosen.id]);
+    assert.equal(first.runner.kind, 'company');
+    assert.equal(first.runner.ownerId, null);
+    assert.equal(first.seats[0].ownerId, 'member');
+    assert.ok(first.seats[0].token);
+    assert.deepEqual(Array.from(first.refused), [next.id]);
+    const held = [first.seats[0].tokenId];
+    assert.deepEqual((await prisma.agentSeatRoom.findMany()).map(r => r.seatId), [chosen.id]);
+    const now = new Date();
+    const readings = await seats.runnerRooms(prisma, [chosen.id, next.id], now);
+    for (const holders of [runners.seatRunnerHolders(readings, now), await runners.seatRunners(prisma, [chosen.id, next.id])]) {
+      assert.deepEqual(Array.from(holders.get(chosen.id), row => [row.runnerId, row.tokenState, row.room.room]), [[runner.id, 'held', 80]]);
+      assert.equal(holders.get(next.id).length, 0);
+    }
+    assert.equal(seats.bestRoom(readings.get(chosen.id), now).room.room, 80);
+    const kept = await fetch(held);
+    assert.deepEqual(Array.from(kept.seats, seat => seat.id), [chosen.id]);
+    assert.equal(kept.seats[0].ownerId, 'member');
+    assert.equal(kept.seats[0].token, undefined);
+    const where = { userId_workspaceId: { userId: chosen.userId, workspaceId: 'w' } };
+    await prisma.workspaceMember.update({ where, data: { status: false } });
+    try {
+      const paused = await fetch();
+      assert.deepEqual(Array.from(paused.seats, seat => [seat.id, seat.ownerId, seat.problem, seat.token]),
+        [[chosen.id, 'member', 'paused', undefined]]);
+    } finally { await prisma.workspaceMember.update({ where, data: { status: true } }); }
+    await status(false);
+    try {
+      assert.equal((await fetch(held)).seats.length, 0);
+      assert.equal((await row('owner')).seats, 0);
+    } finally { await status(true); }
+    await runners.renewRunnerTokens(admin());
+    assert.ok((await fetch(held)).seats[0].token);
+    assert.equal(await prisma.appToken.count({ where: { runnerId: runner.id, userId: { not: chosen.userId } } }), 0);
+  });
+
+  await t.test('first use and renewal never widen the runner', async () => {
+    const { checkout, actOnRun } = load('src/lib/agent-runs.ts', {
+      zod, '@/lib/agent-seats': seats, '@/lib/agent-tokens': tokens, '@/lib/prisma': database,
+      '@/lib/forge/legacy-write-guard': { assertLegacyIssueWriteAllowed: async () => {} },
+      '@/lib/permissions': load('src/lib/permissions.ts', { './prisma': database }, { console }),
+      '@/lib/notification-issue-events': { tellIssueEvent: () => {} }, '@/lib/issue-comment-acks': { recordCommentAcks: async () => {} },
+    }, globals);
+    await prisma.projectStatus.createMany({ data: ['to_do', 'in_progress', 'done'].map((name, order) => ({
+      id: name, name, displayName: name, projectId: 'w', order, isFinal: name === 'done',
+    })) });
+    await prisma.issue.create({ data: { id: 'i', title: 'only', workspaceId: 'w', projectId: 'w', issueKey: 'P-1',
+      statusId: 'to_do', assigneeId: chosen.userId } });
+    // Use the identity returned by seat delivery, including after renewal.
+    const caller = async seat => {
+      const token = await prisma.appToken.findUniqueOrThrow({ where: { id: seat.tokenId },
+        select: { userId: true, runnerId: true, app: { select: { id: true, slug: true } } } });
+      assert.equal(token.runnerId, runner.id);
+      assert.equal(token.userId, chosen.userId);
+      return { user: { id: token.userId }, workspace: { id: 'w' }, app: token.app,
+        installation: { id: 'system_' + seat.tokenId }, token: { runnerId: token.runnerId } };
+    };
+    const claim = who => checkout(who, { issue: 'i', generation: 'g', runner: 'test' });
+    const { run } = await claim(await caller((await fetch()).seats[0]));
+    const used = (await row('owner')).trial.usedAt;
+    assert.ok(used);
+    await runners.renewRunnerTokens(admin());
+    const live = await fetch();
+    assert.equal(live.seats[0].id, chosen.id);
+    assert.equal(live.runner.trial.usedAt.getTime(), used.getTime());
+    assert.equal((await row('owner')).seats, 0);
+    // A waiting job with a live lease may still renew its selected seat.
+    await prisma.agentRun.update({ where: { id: run.id }, data: { state: 'waiting' } });
+    await prisma.appToken.update({ where: { id: live.seats[0].tokenId }, data: { tokenExpiresAt: new Date(Date.now() + 86_400_000) } });
+    const renewal = await fetch([live.seats[0].tokenId]);
+    assert.deepEqual(Array.from(renewal.seats, seat => seat.id), [chosen.id]);
+    assert.ok(renewal.seats[0].token);
+    assert.notEqual(renewal.seats[0].tokenId, live.seats[0].tokenId);
+    const renewed = await caller(renewal.seats[0]);
+
+    const tokenCount = () => prisma.appToken.count({ where: { runnerId: runner.id } });
+    const before = await tokenCount();
+    const held = [renewal.seats[0].tokenId];
+    for (const state of ['running', 'waiting']) {
+      await prisma.agentRun.update({ where: { id: run.id }, data: { state, leaseUntil: run.leaseUntil } });
+      await prisma.issue.update({ where: { id: run.issueId }, data: { deletedAt: new Date() } });
+      try {
+        assert.equal((await fetch(held)).seats.length, 0, `${state} run in Trash returned a held seat`);
+        assert.equal((await fetch()).seats.length, 0, `${state} run in Trash returned a fresh token`);
+      } finally {
+        await prisma.issue.update({ where: { id: run.issueId }, data: { deletedAt: null } });
+      }
+      const restored = await fetch(held);
+      assert.deepEqual(Array.from(restored.seats, seat => [seat.id, seat.tokenId, seat.token]), [[chosen.id, held[0], undefined]]);
+      assert.equal(restored.runner.trial.usedAt.getTime(), used.getTime());
+
+      await prisma.agentRun.update({ where: { id: run.id }, data: { leaseUntil: new Date(0) } });
+      assert.equal((await fetch(held)).seats.length, 0, `expired ${state} lease returned a held seat`);
+      assert.equal((await fetch()).seats.length, 0, `expired ${state} lease returned a fresh token`);
+    }
+    assert.equal(await tokenCount(), before);
+    await prisma.agentRun.update({ where: { id: run.id }, data: { state: run.state, leaseUntil: run.leaseUntil } });
+
+    await actOnRun(renewed, run.id, { event: 'renew', generation: 'g' });
+    await assert.rejects(claim(renewed), { code: 'runner_trial_used' });
+    await actOnRun(renewed, run.id, { event: 'finish', generation: 'g', outcome: 'done',
+      note: ['Done', 'Decisions', 'Evidence', 'Next'].map(h => '## ' + h + '\nVerified').join('\n') });
+    const sibling = await prisma.agentRun.create({ data: { workspaceId: 'w', seatId: chosen.id, issueId: 'i', userId: chosen.userId,
+      runner: 'test', generation: 'g', runnerId: null, state: 'finished', endedAt: new Date() } });
+    const ended = await fetch(held, {
+      rooms: [room(chosen), room(next)], ended: [run, sibling].map(r => ({ run: r.id, program: 'test' })),
+    });
+    assert.equal(ended.seats.length, 0);
+    assert.equal(ended.runner.kind, 'company');
+    assert.equal(ended.runner.ownerId, null);
+    assert.deepEqual(Array.from(ended.refused), [chosen.id, next.id]);
+    assert.deepEqual(Array.from(ended.refusedRuns), [sibling.id]);
+    assert.equal((await prisma.agentRun.findUniqueOrThrow({ where: { id: run.id } })).program, 'test');
+    assert.equal((await prisma.agentRun.findUniqueOrThrow({ where: { id: sibling.id } })).program, null);
+    await runners.renewRunnerTokens(admin());
+    assert.equal((await fetch()).seats.length, 0);
+    assert.equal(await prisma.appToken.count({ where: { runnerId: runner.id, isRevoked: false } }), 0);
+    await prisma.issue.delete({ where: { id: 'i' } });
+    assert.equal((await fetch()).seats.length, 0);
+    assert.equal((await row('owner')).trial.usedAt.getTime(), used.getTime());
+    await runners.removeRunner(admin());
+    await assert.rejects(fetch(), { code: 'runner_refused' });
+  });
+
+  await t.test('company fetch identifies each seat owner and leaves personal responses alone', async () => {
+    const company = await runners.startPairing('ordinary');
+    await connect({ code: company.code, kind: 'company' });
+    const owners = answer => {
+      assert.equal(answer.runner.kind, 'company');
+      assert.equal(answer.runner.ownerId, null);
+      assert.equal(answer.runner.trial, undefined);
+      assert.deepEqual(Array.from(answer.seats, seat => [seat.id, seat.ownerId]).sort(), [[chosen.id, 'member'], [next.id, 'owner']].sort());
+    };
+    const fresh = await runners.fetchSeats(company.credential, []);
+    owners(fresh);
+    const held = await runners.fetchSeats(company.credential, fresh.seats.map(seat => seat.tokenId));
+    owners(held);
+    assert.ok(held.seats.every(seat => seat.token === undefined));
+    const own = await runners.startPairing('personal');
+    await connect({ code: own.code, kind: 'person' });
+    const personal = await runners.fetchSeats(own.credential, []);
+    assert.equal(personal.runner.ownerId, 'owner');
+    assert.equal(personal.runner.kind, undefined);
+    assert.equal(personal.runner.trial, undefined);
+    assert.deepEqual(Array.from(personal.seats, seat => [seat.id, seat.ownerId]), [[next.id, undefined]]);
+  });
+
+  const fetchTrial = async seat => {
+    const { code, credential } = await runners.startPairing(seat.name);
+    const { id } = await connect({ code, kind: 'company', trial: { seatId: seat.id } });
+    const first = await runners.fetchSeats(credential, []);
+    assert.deepEqual(Array.from(first.seats, row => row.id), [seat.id]);
+    assert.ok(first.seats[0].tokenId);
+    return { id, credential, tokenId: first.seats[0].tokenId };
+  };
+
+  await t.test('quiet peer polls update contact without changing zero room or closing its spell after a trial', async () => {
+    const disconnected = await makeSeat('disconnected', 'member');
+    const removed = await makeSeat('spent and removed', 'member');
+    const linked = await makeSeat('spent and linked', 'member');
+    const selected = [disconnected, removed, linked];
+    for (const seat of selected) {
+      const trial = await fetchTrial(seat);
+      if (seat !== disconnected) await prisma.agentRunner.update({ where: { id: trial.id }, data: { trialUsedAt: new Date() } });
+      if (seat !== linked) await runners.runnerGoodbye(trial.credential);
+    }
+    const company = await runners.startPairing('peer');
+    const { id } = await connect({ code: company.code, kind: 'company' });
+    let now = Date.now();
+    const peer = load('src/lib/agent-runners.ts', { ...deps, '@/lib/agent-seats': seats }, {
+      ...globals, Date: class extends Date { constructor(value = now) { super(value); } },
+    });
+    const rooms = room => selected.map(seat => ({ seat: seat.id, room, program: 'test' }));
+    const cached = () => prisma.agentSeat.findMany({ where: { id: { in: selected.map(seat => seat.id) } }, orderBy: { id: 'asc' },
+      select: { id: true, room: true, roomProgram: true, roomAt: true, rooms: { where: { runnerId: id }, select: { room: true, at: true } } } });
+    const events = action => prisma.appAuditLog.count({ where: { actorId: { in: selected.map(seat => seat.userId) }, action } });
+    const first = await peer.fetchSeats(company.credential, [], { state: 'working', rooms: rooms(0) });
+    const held = first.seats.map(seat => seat.tokenId);
+    const zero = await cached();
+    assert.deepEqual(zero.map(row => row.room), [0, 0, 0]);
+    assert.equal(await events('agent_seat.no_room'), 3);
+    for (const report of [undefined, { rooms: [], ended: [] }]) {
+      now += 8 * 60_000;
+      const result = await peer.fetchSeats(company.credential, held, report);
+      assert.equal(result.seats.length, held.length);
+      assert.ok(result.seats.every(row => held.includes(row.tokenId) && row.token === undefined));
+      assert.equal((await prisma.agentRunner.findUniqueOrThrow({ where: { id } })).lastSeenAt.getTime(), now);
+      assert.deepEqual(await cached(), zero);
+      assert.equal(await events('agent_seat.no_room'), 3);
+      assert.equal(await events('agent_seat.room_back'), 0);
+    }
+    await peer.fetchSeats(company.credential, held, { rooms: rooms(70) });
+    assert.deepEqual((await cached()).map(row => row.room), [70, 70, 70]);
+    assert.equal(await events('agent_seat.room_back'), 3);
+  });
+
+  await t.test('a trial cannot follow a retired seat name to another owner or project', async () => {
+    await prisma.project.create({ data: { id: 'second', workspaceId: 'w', name: 'Second', slug: 'second', issuePrefix: 'S' } });
+    const original = await makeSeat('replacement', 'member');
+    const old = await fetchTrial(original);
+    await seats.retireSeat({ workspaceId: 'w', actorId: 'owner', seatId: original.id });
+    const { seat: replacement } = await seats.createSeat({ workspaceId: 'w', projectId: 'second', actorId: 'owner',
+      ownerId: 'owner', name: original.name, role: 'developer', byRunner: true, expiresInDays: 30 });
+    assert.equal(replacement.id, original.id);
+    assert.equal(replacement.ownerId, 'owner');
+    assert.equal(replacement.projectId, 'second');
+    for (const have of [[], [old.tokenId]]) {
+      await assert.rejects(runners.fetchSeats(old.credential, have), { code: 'runner_refused', status: 401 });
+    }
+    await assert.rejects(runners.fetchSeats(old.credential, [], { rooms: [room(replacement)] }), { code: 'runner_refused' });
+    assert.equal(await prisma.appToken.count({ where: { runnerId: old.id, isRevoked: false } }), 0);
+    assert.equal(await prisma.agentSeatRoom.count({ where: { runnerId: old.id } }), 0);
+    assert.ok(!(await runners.listRunners('w', 'owner')).company.some(row => row.id === old.id));
+    const fresh = await fetchTrial(replacement);
+    const held = await runners.fetchSeats(fresh.credential, [fresh.tokenId]);
+    assert.deepEqual(Array.from(held.seats, seat => [seat.id, seat.ownerId]), [[replacement.id, 'owner']]);
+  });
+
+  await t.test('retiring or deleting the selected seat cannot expose other seats', async () => {
+    const other = await runners.startPairing('retire');
+    await connect({ ...body, code: other.code });
+    await prisma.agentSeat.update({ where: { id: chosen.id }, data: { retiredAt: new Date() } });
+    assert.equal((await runners.fetchSeats(other.credential, [])).seats.length, 0);
+    await prisma.agentSeat.delete({ where: { id: chosen.id } });
+    assert.equal((await runners.fetchSeats(other.credential, [])).seats.length, 0);
+  });
+});

@@ -263,24 +263,42 @@ const tokenHash = (token: string) => createHash('sha256').update(token).digest('
 const adoptedTokens = new Set<string>();
 
 /**
- * The first request made with a token a runner fetched ends the tokens that runner holds for the same seat from
- * before it (rule 4, src/lib/agent-runners.ts): the renewal a runner is given a week before the old token runs out
- * takes over when the runner starts using it, and a renewal it never uses leaves the old token working to its own
- * expiry. Once per token per process; it is the same write every time, so a lost one costs only a later request.
+ * A renewal can revoke a replacement between token lookup and first use. Recheck the replacement under
+ * the same seat account lock as `createAgentToken` before revoking older tokens for this runner and seat.
+ * Cache successful adoptions per process so a later request can retry a failed revocation.
  */
-async function adoptRunnerToken(token: { id: string; runnerId: string; userId: string | null; createdAt: Date }) {
-  if (adoptedTokens.has(token.id)) return;
-  try {
-    await prisma.appToken.updateMany({
-      where: { runnerId: token.runnerId, userId: token.userId, isRevoked: false, createdAt: { lt: token.createdAt } },
-      data: { isRevoked: true, revokedAt: new Date() },
+async function adoptRunnerToken(token: VerifiedToken & { runnerId: string; userId: string | null; tokenExpiresAt: Date | null; createdAt: Date }) {
+  const { id, runnerId, userId, accessToken, tokenExpiresAt } = token;
+  if (adoptedTokens.has(id)) return true;
+  let adopted = false;
+  const stillMatches = await prisma.$transaction(async tx => {
+    // Only a replacement competes with a renewal. The initial token must leave
+    // the seat account available until checkout takes its own locks in order.
+    const older = { runnerId, userId, isRevoked: false, createdAt: { lt: token.createdAt } };
+    const replacing = await tx.appToken.findFirst({ where: older, select: { id: true } });
+    if (replacing && !(await tx.$queryRaw<unknown[]>`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`).length) return false;
+    const current = await tx.appToken.findUnique({
+      where: { id, runnerId, userId, accessToken, tokenExpiresAt, createdAt: token.createdAt, isRevoked: false },
+      select: { id: true },
     });
-  } catch {
-    // Authentication is not refused because a token it replaces could not be ended.
-    return;
+    if (!current) return false;
+    if (tokenExpiresAt && tokenExpiresAt < new Date()) return true;
+    try {
+      if (replacing) await tx.appToken.updateMany({
+        where: older,
+        data: { isRevoked: true, revokedAt: new Date() },
+      });
+      adopted = true;
+    } catch {
+      // Authentication is not refused because a token it replaces could not be ended.
+    }
+    return true;
+  });
+  if (adopted) {
+    if (adoptedTokens.size >= 1000) adoptedTokens.delete(adoptedTokens.keys().next().value!);
+    adoptedTokens.add(id);
   }
-  if (adoptedTokens.size >= 1000) adoptedTokens.delete(adoptedTokens.keys().next().value!);
-  adoptedTokens.add(token.id);
+  return stillMatches;
 }
 
 async function findInstallationByAccessToken(token: string) {
@@ -414,7 +432,7 @@ async function matchAccessToken(token: string, fingerprint: string, verified?: V
           continue;
         }
 
-        if (appToken.runnerId) await adoptRunnerToken({ ...appToken, runnerId: appToken.runnerId });
+        if (appToken.runnerId && !await adoptRunnerToken({ ...appToken, runnerId: appToken.runnerId })) continue;
 
         // Return virtual installation data for system app
         return {
