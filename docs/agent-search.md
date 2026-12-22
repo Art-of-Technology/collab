@@ -98,25 +98,33 @@ are excluded, even though activity records have no Issue foreign key.
 
 ## Semantic index
 
-Keyword search and vector indexing share the Note classification rules in
-`agent-search-scope.ts`. A Note must have scope `WORKSPACE`, `PROJECT` or
-`PUBLIC`, be explicitly unencrypted and have a type other than `ENV_VARS`,
-`API_KEYS` or `CREDENTIALS`. Keyword access still depends on the caller.
-Vector writers and maintenance counts exclude restricted and expired Notes,
-Notes in trashed folders and Notes without a direct workspace match. Any
-linked project must belong to that workspace.
+`agent-search-scope.ts` applies the [access matrix](#access-matrix) rules for
+Note scope, type and encryption to both keyword search and vector indexing.
+Keyword access depends on the caller. Vector writers reject incompletely
+classified Notes. Both writers and maintenance counts exclude restricted and
+expired Notes, Notes in trashed folders and Notes without a direct workspace
+match. Any linked project must belong to that workspace.
 
 The legacy bulk API applies the same PostgreSQL filters to the `GET` count
-(`postgresql.contexts`) and to `POST` before fetching Note bodies. On create
-and update, handlers look up the current row using the event's Note ID and
-workspace. Note writers recheck eligibility and the source version before
-embedding and before each upsert attempt. They check again after the write
-completes to remove points revoked in flight. Note pages use creation time
-and ID so earlier revocations do not shift the next page.
+(`postgresql.contexts`) and to `POST` before fetching Note bodies. `POST`
+reads Notes in ascending `(createdAt, id)` order and resumes after the last
+pair on each page. Making an earlier Note private cannot shift the next page.
 
-Sync matches the existing point ID and the stored workspace so that a stale
-event cannot delete a point in another workspace. It requests removal on a
-deletion, an update with no eligible row or a loss of eligibility during sync.
+On create and update, handlers look up the current row using the event's
+Note ID and workspace. Single and bulk writers recheck eligibility and the
+source version before embedding, before each upsert attempt and after Qdrant
+confirms the write. If the Note is then ineligible, the writer requests
+removal of the revision it just wrote.
+
+On a deletion event, or when an update or a pre-write check finds no eligible
+row, cleanup first reads the stored point's `updatedAt`. It stops if the point
+is missing or PostgreSQL now shows an eligible Note in that workspace.
+
+Each Note deletion uses one Qdrant filter matching the point ID, `workspaceId`
+and `updatedAt`. If the lookup found no `updatedAt`, the field must still be
+empty at deletion. Single writes retry transient failures during post-write
+cleanup. Bulk cleanup failures contribute to `stats.contexts.errors`.
+
 Moving a folder to Trash or reaching an expiry time emits no Note event, so
 neither change alone triggers cleanup. CLB-393 retires these legacy handlers
 and the bulk API before activation.
