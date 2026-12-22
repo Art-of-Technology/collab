@@ -1,5 +1,9 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  // Clean release builds type-check every file without keeping an incremental cache in the 3 GiB heap.
+  typescript: {
+    tsconfigPath: process.env.NODE_ENV === 'production' ? 'tsconfig.build.json' : 'tsconfig.json',
+  },
   // Enable standalone output for Docker optimization
   output: 'standalone',
   // Published docs are read from disk at run time (src/lib/docs.ts); standalone output ships only the files it traced.
