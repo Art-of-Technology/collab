@@ -68,6 +68,9 @@ function fixture(extra = []) {
     '@/lib/post-access': load('src/lib/post-access.ts', { '@/lib/prisma': { prisma: db } }),
     '@/lib/apps/auth-middleware': { withAppAuth: handler => handler }, 'date-fns': dates,
     '@/utils/teamSyncAnalyzer': load('src/utils/teamSyncAnalyzer.ts', {}, globals),
+    '@/lib/agent-search-scope': load('src/lib/agent-search-scope.ts', {
+      '@/lib/issue-finder': {}, '@/lib/secrets/access': {}, '@/lib/oauth-scopes': {}, './agent-search-query': {},
+    }),
     '@/lib/qdrant-sync': {
       getCollectionInfo: async () => ({ status: 'green' }),
       batchSyncIssuesToQdrant: async rows => ({ synced: rows.length, errors: 0 }),

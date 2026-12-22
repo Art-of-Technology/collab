@@ -1,12 +1,15 @@
 import crypto from 'crypto';
+import type { Prisma } from '@prisma/client';
+import { authErrorDiagnostics } from '@/lib/auth-error-diagnostics';
+import type { vectorNotes } from './agent-search-scope';
 import { qdrantClient, withQdrantRetry } from './qdrant-client';
 import { createEmbeddingService, type EmbeddingService } from './embedding';
 
 /**
  * Qdrant vector sync pipeline for Collab.
  *
- * Embeds and stores issues, issue activities, and context documents (notes)
- * in Qdrant to enable semantic search for Coclaw agents.
+ * See docs/agent-search.md § Semantic index for Note eligibility and
+ * the payload restrictions on single and bulk writes.
  *
  * Environment variables:
  *   QDRANT_COLLECTION — Collection name (default: collab_context)
@@ -104,13 +107,8 @@ export async function syncIssueToQdrant(issue: {
           payload: {
             type: 'issue',
             source_id: issue.id,
-            embeddingModel: embeddingService?.model || null,
-            title: issue.title,
-            content: issue.description || '',
             issueKey: issue.issueKey || '',
-            issueType: issue.type || '',
-            priority: issue.priority || '',
-            status: issue.status || '',
+            embeddingModel: embeddingService?.model || null,
             statusId: issue.statusId || '',
             projectId: issue.projectId || '',
             workspaceId: issue.workspaceId,
@@ -129,55 +127,203 @@ export async function syncIssueToQdrant(issue: {
 // Context / Note sync
 // ---------------------------------------------------------------------------
 
-export async function syncContextToQdrant(context: {
-  id: string;
-  title: string;
-  content: string;
-  type?: string;
-  scope?: string;
-  isAiContext?: boolean;
-  aiContextPriority?: number;
-  projectId?: string | null;
-  workspaceId?: string;
-  authorId?: string;
-  createdAt?: Date | string;
-  updatedAt?: Date | string;
-}): Promise<void> {
-  await ensureCollection();
+type VectorNote = Prisma.NoteGetPayload<ReturnType<typeof vectorNotes>>;
+type EmbeddedNote = VectorNote & { vector: number[] };
 
-  const text = [context.title, context.content].filter(Boolean).join('\n\n');
-  if (!text.trim()) return;
+async function withCurrentNotes<T extends VectorNote, R>(
+  notes: T[],
+  send: (current: T[]) => Promise<R>,
+  { writeIds, onRemovalError }: { writeIds?: string[]; onRemovalError?: (error: unknown) => void } = {},
+) {
+  const { prisma } = await import('./prisma');
+  const { canEmbedNote, vectorNotes } = await import('./agent-search-scope');
+  const workspaces = new Set(notes.map(note => note.workspaceId));
+  const scopes = [...workspaces].flatMap(id => id ? [vectorNotes(id)] : []);
+  const rows = scopes.length ? await prisma.note.findMany({
+    where: { OR: scopes.map(({ where }) => ({
+      ...where,
+      id: { in: notes.filter(note => note.workspaceId === where.workspaceId).map(note => note.id) },
+    })) },
+    select: scopes[0].select,
+  }) : [];
+  const current = new Map(rows.map(row => [row.id, row]));
+  const removals: Promise<void>[] = [];
+  const eligible: T[] = [];
+  for (const note of notes) {
+    const row = current.get(note.id);
+    const allowed = row && canEmbedNote(row);
+    if (allowed && canEmbedNote(note) && note.workspaceId === row.workspaceId
+      && note.version === row.version && note.updatedAt.getTime() === row.updatedAt.getTime()
+      && note.title === row.title && note.content === row.content) {
+      eligible.push({ ...note, ...row });
+    } else if (note.workspaceId && (!allowed || writeIds || note.updatedAt < row.updatedAt)) {
+      const written = writeIds ? { writeIds, updatedAt: note.updatedAt } : undefined;
+      removals.push(removeFromQdrant(note.id, note.workspaceId, written));
+    }
+  }
+  const [result, ...deleted] = await Promise.allSettled([send(eligible), ...removals]);
+  for (const deletion of deleted) {
+    if (deletion.status === 'fulfilled') continue;
+    if (!onRemovalError) throw deletion.reason;
+    onRemovalError(deletion.reason);
+  }
+  if (result.status === 'rejected') throw result.reason;
+  return result.value;
+}
 
-  const vector = embeddingService
-    ? await embeddingService.embed(text)
-    : new Array(DEFAULT_DIMENSIONS).fill(0);
+function sameWrite(writeId: unknown) {
+  return typeof writeId === 'string' ? { key: 'writeId', match: { value: writeId } } : { is_empty: { key: 'writeId' } };
+}
 
-  await withQdrantRetry(() =>
-    qdrantClient.upsert(COLLECTION_NAME, {
-      points: [
-        {
-          id: cuidToUuid(context.id),
-          vector,
+async function storedNotes(notes: EmbeddedNote[]) {
+  const points = await qdrantClient.retrieve(COLLECTION_NAME, {
+    ids: notes.map(note => cuidToUuid(note.id)),
+    with_payload: ['source_id', 'workspaceId', 'updatedAt', 'writeId'], with_vector: false,
+  });
+  return new Map(points.map(point => [point.id, point.payload]));
+}
+
+async function upsertNotes(
+  notes: EmbeddedNote[],
+  onRemovalError: (error: unknown) => void,
+  onWriteError: (error: unknown, count: number, canRetry: boolean) => void,
+  publication?: { writeIds: string[]; checkingBeforeWrite: boolean },
+  retry = true,
+): Promise<number> {
+  let attempted = notes.length;
+  try {
+    if (publication) publication.checkingBeforeWrite = true;
+    // Read before the database recheck. Two different edits can share both version and millisecond.
+    const prior = await storedNotes(notes);
+    // An earlier write can land after retrieve. Match its ID atomically at deletion.
+    const writeIds = publication?.writeIds ?? [];
+    const writeId = crypto.randomUUID();
+    const remaining = await withCurrentNotes(notes, async current => {
+      if (publication) publication.checkingBeforeWrite = false;
+      attempted = current.length;
+      if (!attempted) return [];
+      writeIds.push(writeId);
+      const failure = await qdrantClient.upsert(COLLECTION_NAME, {
+        wait: true,
+        // Compare the stored revision atomically for each ID so a late write cannot replace a newer one.
+        update_filter: { should: current.map(note => ({
+          must: [{ has_id: [cuidToUuid(note.id)] }],
+          should: [
+            { key: 'updatedAt', range: { lt: note.updatedAt.toISOString() } },
+            {
+              must: [{ key: 'workspaceId', match: { value: note.workspaceId } }],
+              should: [
+                { must: [
+                  { key: 'updatedAt', match: { value: note.updatedAt.toISOString() } },
+                  sameWrite(prior.get(cuidToUuid(note.id))?.writeId),
+                ] },
+                // Legacy events could omit the date or store an empty string.
+                { key: 'updatedAt', match: { value: '' } },
+                { is_empty: { key: 'updatedAt' } },
+              ],
+            },
+          ],
+        })) },
+        points: current.map(note => ({
+          id: cuidToUuid(note.id),
+          vector: note.vector,
           payload: {
             type: 'context',
-            source_id: context.id,
+            writeId,
+            source_id: note.id,
             embeddingModel: embeddingService?.model || null,
-            title: context.title,
-            content: context.content,
-            contextType: context.type || 'GENERAL',
-            scope: context.scope || 'WORKSPACE',
-            isAiContext: context.isAiContext || false,
-            aiContextPriority: context.aiContextPriority || 0,
-            projectId: context.projectId || '',
-            workspaceId: context.workspaceId || '',
-            authorId: context.authorId || '',
-            createdAt: context.createdAt ? new Date(context.createdAt).toISOString() : '',
-            updatedAt: context.updatedAt ? new Date(context.updatedAt).toISOString() : '',
+            projectId: note.projectId || '',
+            workspaceId: note.workspaceId,
+            authorId: note.authorId,
+            createdAt: note.createdAt.toISOString(),
+            updatedAt: note.updatedAt.toISOString(),
           },
-        },
-      ],
-    })
-  );
+        })),
+      }).then(() => null, (error: unknown) => ({ error }));
+      // Qdrant can store the point even when its response never arrives.
+      let valid: EmbeddedNote[];
+      let readError: unknown;
+      try {
+        valid = await withQdrantRetry(() =>
+          withCurrentNotes(current, async rows => rows, { writeIds, onRemovalError })
+            .catch((error: unknown) => {
+              readError = error;
+              if (authErrorDiagnostics(error).transient) throw new Error('PostgreSQL fetch failed');
+              throw error;
+            }));
+      } catch {
+        // A failed retry may have left an earlier attempt as the stored point.
+        await Promise.all(current.map(note => note.workspaceId
+          ? removeFromQdrant(note.id, note.workspaceId, { writeIds, updatedAt: note.updatedAt })
+            .catch(onRemovalError)
+          : undefined));
+        onWriteError(failure ? failure.error : readError, current.length, false);
+        return [];
+      }
+      if (failure) {
+        if (valid.length) throw failure.error;
+        onWriteError(failure.error, current.length, false);
+      }
+      return valid;
+    }, { writeIds: writeIds.length ? writeIds : undefined, onRemovalError });
+    attempted = remaining.length;
+    if (!attempted) return 0;
+    const stored = await storedNotes(remaining);
+    let synced = 0;
+    const collisions: EmbeddedNote[] = [];
+    for (const note of remaining) {
+      const payload = stored.get(cuidToUuid(note.id));
+      if (!payload) collisions.push(note);
+      else if (payload.source_id === note.id && payload.workspaceId === note.workspaceId
+        && payload.updatedAt === note.updatedAt.toISOString()) {
+        if (payload.writeId === writeId) synced++;
+        else collisions.push(note);
+      }
+    }
+    // Recheck only a contested edit. A newer point or another workspace must stay untouched.
+    if (retry && collisions.length) synced += await upsertNotes(collisions, onRemovalError, onWriteError, publication, false);
+    return synced;
+  } catch (error) {
+    onWriteError(error, attempted, true);
+    return 0;
+  }
+}
+
+export async function syncContextToQdrant(context: VectorNote): Promise<void> {
+  await ensureCollection();
+  await withCurrentNotes([context], async ([note]) => {
+    if (!note) return;
+    const text = [note.title, note.content].filter(Boolean).join('\n\n');
+    if (!text.trim()) return;
+    const vector = embeddingService
+      ? await embeddingService.embed(text)
+      : new Array(DEFAULT_DIMENSIONS).fill(0);
+    let failedCleanup: { error: unknown } | undefined;
+    let failedWrite: { error: unknown } | undefined;
+    const publication = { writeIds: [] as string[], checkingBeforeWrite: false };
+    const onRemovalError = (error: unknown) => {
+      console.error('Qdrant Note cleanup failed');
+      failedCleanup ??= { error };
+    };
+    const synced = await withQdrantRetry(() => upsertNotes(
+      [{ ...note, vector }],
+      onRemovalError,
+      (error, _count, canRetry) => {
+        failedWrite ??= { error };
+        if (canRetry) throw error;
+      },
+      publication,
+    )).catch(async error => {
+      if (publication.checkingBeforeWrite && publication.writeIds.length && note.workspaceId) {
+        await removeFromQdrant(note.id, note.workspaceId, { writeIds: publication.writeIds, updatedAt: note.updatedAt })
+          .catch(onRemovalError);
+      }
+      throw failedWrite ? failedWrite.error : error;
+    });
+    // A retry that skipped a superseded Note did not confirm the failed write.
+    if (!synced && failedWrite) throw failedWrite.error;
+    if (failedCleanup) throw failedCleanup.error;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -220,12 +366,7 @@ export async function syncIssueActivityToQdrant(activity: {
             type: 'issue_activity',
             source_id: activity.id,
             embeddingModel: embeddingService?.model || null,
-            action: activity.action,
             itemId: activity.itemId,
-            fieldName: activity.fieldName || '',
-            oldValue: activity.oldValue || '',
-            newValue: activity.newValue || '',
-            details: activity.details || '',
             workspaceId: activity.workspaceId,
             projectId: activity.projectId || '',
             userId: activity.userId || '',
@@ -241,13 +382,44 @@ export async function syncIssueActivityToQdrant(activity: {
 // Deletion
 // ---------------------------------------------------------------------------
 
-export async function removeFromQdrant(id: string): Promise<void> {
+export async function removeFromQdrant(
+  id: string, noteWorkspaceId?: string, written?: { updatedAt: Date; writeIds: string[] },
+): Promise<void> {
   await ensureCollection();
-  try {
-    await qdrantClient.delete(COLLECTION_NAME, { points: [cuidToUuid(id)] });
-  } catch (error) {
-    console.error(`Failed to remove ${id} from Qdrant:`, error);
+  if (noteWorkspaceId === undefined) {
+    try {
+      await qdrantClient.delete(COLLECTION_NAME, { points: [cuidToUuid(id)] });
+    } catch (error) {
+      console.error(`Failed to remove ${id} from Qdrant:`, error);
+    }
+    return;
   }
+
+  const ids = [cuidToUuid(id)];
+  let revision: unknown = written?.updatedAt.toISOString();
+  let writeId: unknown;
+  if (!written) {
+    const [point] = await withQdrantRetry(() => qdrantClient.retrieve(COLLECTION_NAME, {
+      ids, with_payload: ['updatedAt', 'writeId'], with_vector: false,
+    }));
+    if (!point) return;
+    const { prisma } = await import('./prisma');
+    const { vectorNotes } = await import('./agent-search-scope');
+    const { where } = vectorNotes(noteWorkspaceId);
+    revision = point.payload?.updatedAt;
+    writeId = point.payload?.writeId;
+    const live = await prisma.note.findFirst({ where: { ...where, id }, select: { updatedAt: true } });
+    if (live && live.updatedAt.toISOString() === revision) return;
+  }
+  await withQdrantRetry(() => qdrantClient.delete(COLLECTION_NAME, {
+    wait: true,
+    filter: { must: [
+      { has_id: ids },
+      written ? { key: 'writeId', match: { any: written.writeIds } } : sameWrite(writeId),
+      { key: 'workspaceId', match: { value: noteWorkspaceId } },
+      typeof revision === 'string' ? { key: 'updatedAt', match: { value: revision } } : { is_empty: { key: 'updatedAt' } },
+    ] },
+  }));
 }
 
 // ---------------------------------------------------------------------------
@@ -310,13 +482,8 @@ export async function batchSyncIssuesToQdrant(
       payload: {
         type: 'issue' as const,
         source_id: issue.id,
-        embeddingModel: embeddingService?.model || null,
-        title: issue.title,
-        content: issue.description || '',
         issueKey: issue.issueKey || '',
-        issueType: issue.type || '',
-        priority: issue.priority || '',
-        status: issue.status || '',
+        embeddingModel: embeddingService?.model || null,
         statusId: issue.statusId || '',
         projectId: issue.projectId || '',
         workspaceId: issue.workspaceId,
@@ -344,72 +511,35 @@ export async function batchSyncIssuesToQdrant(
 }
 
 export async function batchSyncContextsToQdrant(
-  contexts: Array<{
-    id: string;
-    title: string;
-    content: string;
-    type?: string;
-    scope?: string;
-    isAiContext?: boolean;
-    aiContextPriority?: number;
-    projectId?: string | null;
-    workspaceId?: string;
-    authorId?: string;
-    createdAt?: Date | string;
-    updatedAt?: Date | string;
-  }>
+  contexts: VectorNote[]
 ): Promise<{ synced: number; errors: number }> {
   await ensureCollection();
   let synced = 0;
   let errors = 0;
+  const onError = (_error: unknown, count = 1) => {
+    console.error('Qdrant Note sync failed for %d records', count);
+    errors += count;
+  };
 
   for (let i = 0; i < contexts.length; i += EMBED_BATCH_SIZE) {
-    const batch = contexts.slice(i, i + EMBED_BATCH_SIZE);
-    const texts = batch.map((ctx) =>
-      [ctx.title, ctx.content].filter(Boolean).join('\n\n')
-    );
-
-    let vectors: number[][];
-    try {
-      vectors = embeddingService
-        ? await embeddingService.embedBatch(texts)
-        : texts.map(() => new Array(DEFAULT_DIMENSIONS).fill(0));
-    } catch (err) {
-      console.error(`Embedding batch failed at offset ${i}:`, err);
-      errors += batch.length;
-      continue;
-    }
-
-    const points = batch.map((ctx, j) => ({
-      id: cuidToUuid(ctx.id),
-      vector: vectors[j],
-      payload: {
-        type: 'context' as const,
-        source_id: ctx.id,
-        embeddingModel: embeddingService?.model || null,
-        title: ctx.title,
-        content: ctx.content,
-        contextType: ctx.type || 'GENERAL',
-        scope: ctx.scope || 'WORKSPACE',
-        isAiContext: ctx.isAiContext || false,
-        aiContextPriority: ctx.aiContextPriority || 0,
-        projectId: ctx.projectId || '',
-        workspaceId: ctx.workspaceId || '',
-        authorId: ctx.authorId || '',
-        createdAt: ctx.createdAt ? new Date(ctx.createdAt).toISOString() : '',
-        updatedAt: ctx.updatedAt ? new Date(ctx.updatedAt).toISOString() : '',
-      },
-    }));
-
-    for (let j = 0; j < points.length; j += BATCH_SIZE) {
-      const upsertBatch = points.slice(j, j + BATCH_SIZE);
+    const candidates = contexts.slice(i, i + EMBED_BATCH_SIZE);
+    const embedded = await withCurrentNotes(candidates, async batch => {
+      if (!batch.length) return [];
+      const texts = batch.map(note => [note.title, note.content].filter(Boolean).join('\n\n'));
       try {
-        await qdrantClient.upsert(COLLECTION_NAME, { points: upsertBatch });
-        synced += upsertBatch.length;
+        const vectors = embeddingService
+          ? await embeddingService.embedBatch(texts)
+          : texts.map(() => new Array(DEFAULT_DIMENSIONS).fill(0));
+        return batch.map((note, index) => ({ ...note, vector: vectors[index] }));
       } catch (err) {
-        console.error(`Qdrant upsert failed at offset ${i + j}:`, err);
-        errors += upsertBatch.length;
+        console.error(`Embedding batch failed at offset ${i}:`, err);
+        errors += batch.length;
+        return [];
       }
+    }, { onRemovalError: onError });
+
+    for (let j = 0; j < embedded.length; j += BATCH_SIZE) {
+      synced += await upsertNotes(embedded.slice(j, j + BATCH_SIZE), onError, onError);
     }
   }
 
@@ -464,12 +594,7 @@ export async function batchSyncActivitiesToQdrant(
         type: 'issue_activity' as const,
         source_id: act.id,
         embeddingModel: embeddingService?.model || null,
-        action: act.action,
         itemId: act.itemId,
-        fieldName: act.fieldName || '',
-        oldValue: act.oldValue || '',
-        newValue: act.newValue || '',
-        details: act.details || '',
         workspaceId: act.workspaceId,
         projectId: act.projectId || '',
         userId: act.userId || '',

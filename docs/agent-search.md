@@ -96,6 +96,109 @@ scope Notes are excluded from this collection endpoint. Project-only Notes use
 their project's workspace. Deleted, inaccessible and mismatched activity parents
 are excluded, even though activity records have no Issue foreign key.
 
+## Semantic index
+
+`agent-search-scope.ts` applies the [access matrix](#access-matrix) rules for
+Note scope, type and encryption to both keyword search and vector indexing.
+Keyword access depends on the caller. Vector writers reject incompletely
+classified Notes. Both writers and maintenance counts exclude restricted and
+expired Notes, Notes in trashed folders and Notes without a direct workspace
+match. Any linked project must belong to that workspace.
+
+The legacy bulk API applies the same PostgreSQL filters to the `GET` count
+(`postgresql.contexts`) and to `POST` before fetching Note bodies. `POST`
+reads Notes in ascending `(createdAt, id)` order and resumes after the last
+pair on each page. Making an earlier Note private cannot shift the next page.
+
+On create and update, handlers look up the current row using the event's
+Note ID and workspace. Single and bulk writers recheck eligibility and
+compare the workspace, version, `updatedAt`, title and content with PostgreSQL
+before embedding and before and after each upsert attempt. Writers skip
+Notes that fail either check before the write.
+
+Qdrant can store a point even if the reply never arrives. The writer runs
+the same post-write check and scoped cleanup before retrying or reporting
+an error. If this PostgreSQL check times out or returns a recognized
+transient Prisma error, the writer retries only the read, retaining all
+attempted write IDs for up to three read attempts in total. If the Note is
+stale or ineligible, or the check cannot finish, the writer attempts
+cleanup without resending the Note.
+
+Qdrant skips a Note write if the point with the same ID has a later ISO
+`updatedAt` timestamp, even in another workspace. Refreshing a legacy point
+with a missing or empty `updatedAt` requires a workspace match.
+
+Two edits can share a version and a timestamp. The point ID stays the same,
+but each upsert request gets a random `writeId` independent of the text.
+Before each upsert, the writer reads the stored identifiers and dates,
+then rechecks the Note in PostgreSQL. Replacing a point with the same
+timestamp requires both the same workspace and the observed write ID.
+
+After Qdrant acknowledges an upsert, the writer reads back only identifiers
+and dates for Notes that pass the post-write check. If a point is missing
+or only its write ID differs, the writer rechecks the Note. If it is still
+current, the writer retries once without embedding it again.
+A failed Qdrant readback alone does not trigger deletion.
+
+Bulk sync counts fetched Notes in `stats.contexts.total`. A Note counts
+toward `stats.contexts.synced` only if the stored point ID, source ID,
+workspace, update time and write ID match. Even a zero vector can count
+as synced. Search checks [semantic readiness](#semantic-readiness) separately.
+A skipped conditional write adds no error. A failed embedding or Qdrant
+read adds one error to `stats.contexts.errors` per Note in that request.
+If an upsert fails or its post-write check cannot complete, bulk sync
+counts one error per submitted Note even when both fail. Each failed
+removal adds one error separately.
+
+On a deletion event or an update with no eligible row, cleanup reads the
+stored `updatedAt` and `writeId`. Before an initial write, a missing eligible
+row or a later `updatedAt` in PostgreSQL triggers the same check. Cleanup
+stops if the point is missing or the Note is eligible in that workspace
+at the stored timestamp.
+
+Each Note deletion matches the point ID, `workspaceId`, `updatedAt` and
+`writeId`. Fields missing on a legacy point must still be empty at deletion.
+
+A single Note sync reuses its embedding and records each `writeId` at dispatch,
+including contested retries. If the writer cannot read the point or recheck
+the Note before a retry, it leaves the point in place while retries remain.
+If it gives up at that step, it cleans up its unverified attempts.
+
+For a stale, ineligible or unverified Note, single-write cleanup can
+match any ID the call attempted, even if its last retry never reached Qdrant.
+Bulk cleanup after a write matches only that upsert's `writeId`.
+
+Qdrant checks the IDs at deletion even if the retry saw no point. This
+can catch an earlier attempt that arrives between the read and the delete.
+An independent replacement survives even if an edit during backoff kept
+the same version and timestamp.
+
+Removing an unverified point can leave an eligible Note out of semantic
+results until the next sync. A failed deletion or a write that arrives
+after the final deletion can leave an unverified point in the index.
+The foreground sync schedules no background cleanup.
+
+Skipping a stale Note succeeds if no request failed. After a single write
+fails, a skipped retry preserves the original error. Only a retry that
+confirms a current point clears it. If the post-write check cannot finish,
+the single writer reports the original write error, or the read error if
+no write failed. Cleanup retries a temporary deletion failure without
+repeating the write. If cleanup also fails, the single writer preserves
+the original error and logs `Qdrant Note cleanup failed` without Note data
+or the provider's error message.
+
+Moving a folder to Trash or reaching an expiry time emits no Note event, so
+neither change alone triggers cleanup. CLB-393 retires these legacy handlers
+and the bulk API before activation.
+
+Single and bulk writes for issues, Notes and issue activity include only
+identifiers (including issue keys), record type, embedding model and dates
+in Qdrant point payloads. Eligible titles, descriptions, Note bodies and
+activity details go to the configured embedding service and never enter the
+payload. This change activates no services and runs no backfill. Historical
+points may retain source text until a writer replaces or deletes them.
+Agent search checks current access in PostgreSQL before returning a result.
+
 ## Semantic readiness
 
 Both `QDRANT_URL` and `EMBEDDING_API_URL` must be configured. The existing optional

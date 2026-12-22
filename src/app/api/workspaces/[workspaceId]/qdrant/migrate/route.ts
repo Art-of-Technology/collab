@@ -1,8 +1,8 @@
 /**
  * POST /api/workspaces/[workspaceId]/qdrant/migrate
  *
- * Bulk-indexes all issues, issue activities, and context (notes)
- * from PostgreSQL into Qdrant for semantic search.
+ * Bulk-indexes workspace issues, their activity and eligible Notes.
+ * See docs/agent-search.md § Semantic index for Note eligibility.
  *
  * GET/POST access policy: docs/security/2026-09-23-hardening.md,
  * "Qdrant maintenance auth boundary".
@@ -14,6 +14,7 @@ import { getServerSession } from '@/lib/request-session';
 import { authOptions } from '@/lib/auth-options';
 import { authMode } from '@/lib/gateway-identity';
 import { prisma } from '@/lib/prisma';
+import { vectorNotes } from '@/lib/agent-search-scope';
 import {
   batchSyncIssuesToQdrant,
   batchSyncContextsToQdrant,
@@ -212,30 +213,19 @@ export async function POST(
     // -----------------------------------------------------------------------
     console.log(`[qdrant-migrate] Starting context migration for workspace ${workspaceId}...`);
 
-    let contextOffset = 0;
+    let after: { createdAt: Date; id: string } | undefined;
     while (true) {
+      const { where, select } = vectorNotes(workspaceId);
       const contexts = await prisma.note.findMany({
         where: {
-          workspaceId,
-          // Skip encrypted secret notes — their content is meaningless for embeddings
-          isEncrypted: false,
+          ...where,
+          ...(after && { OR: [
+            { createdAt: { gt: after.createdAt } },
+            { createdAt: after.createdAt, id: { gt: after.id } },
+          ] }),
         },
-        select: {
-          id: true,
-          title: true,
-          content: true,
-          type: true,
-          scope: true,
-          isAiContext: true,
-          aiContextPriority: true,
-          projectId: true,
-          workspaceId: true,
-          authorId: true,
-          createdAt: true,
-          updatedAt: true,
-        },
-        orderBy: { createdAt: 'asc' },
-        skip: contextOffset,
+        select,
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         take: DB_PAGE_SIZE,
       });
 
@@ -243,19 +233,11 @@ export async function POST(
 
       stats.contexts.total += contexts.length;
 
-      const result = await batchSyncContextsToQdrant(
-        contexts.map((c) => ({
-          ...c,
-          type: c.type ?? undefined,
-          scope: c.scope ?? undefined,
-          projectId: c.projectId ?? undefined,
-          workspaceId: c.workspaceId ?? undefined,
-        }))
-      );
+      const result = await batchSyncContextsToQdrant(contexts);
 
       stats.contexts.synced += result.synced;
       stats.contexts.errors += result.errors;
-      contextOffset += contexts.length;
+      after = contexts[contexts.length - 1];
 
       console.log(
         `[qdrant-migrate] Contexts: ${stats.contexts.synced}/${stats.contexts.total} synced (${stats.contexts.errors} errors)`
@@ -304,7 +286,8 @@ export async function POST(
 /**
  * GET /api/workspaces/[workspaceId]/qdrant/migrate
  *
- * Returns current Qdrant collection status (point count, health).
+ * Returns Qdrant collection status and workspace counts for the same
+ * PostgreSQL selection used by POST.
  */
 export async function GET(
   request: NextRequest,
@@ -350,7 +333,7 @@ export async function GET(
     const [issueCount, activityCount, contextCount] = await Promise.all([
       prisma.issue.count({ where: { workspaceId } }),
       prisma.issueActivity.count({ where: { workspaceId, itemId: { in: visibleIssues.map(issue => issue.id) } } }),
-      prisma.note.count({ where: { workspaceId, isEncrypted: false } }),
+      prisma.note.count({ where: vectorNotes(workspaceId).where }),
     ]);
 
     return NextResponse.json({

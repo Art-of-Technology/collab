@@ -14,7 +14,13 @@ function fixture(mode = 'nextauth') {
   const adapter = load('src/lib/request-session.ts', { 'server-only': {}, 'next-auth': nextAuth, './gateway-identity': identity, '@/lib/prisma': { prisma }, 'next/headers': { headers: () => { state.headers++; throw Error('unexpected header lookup'); } } }, globals);
   const provider = { getCollectionInfo: async () => { state.provider++; return { exists: true, status: 'green', points_count: 12 }; } };
   for (const name of ['batchSyncIssuesToQdrant', 'batchSyncActivitiesToQdrant', 'batchSyncContextsToQdrant']) provider[name] = async () => { state.provider++; throw Error('unexpected batch'); };
-  const route = load('src/app/api/workspaces/[workspaceId]/qdrant/migrate/route.ts', { 'next/server': { NextResponse: Response }, 'next-auth': nextAuth, '@/lib/auth-options': { authOptions: config }, '@/lib/prisma': { prisma }, '@/lib/qdrant-sync': provider, '@/lib/request-session': adapter, '@/lib/gateway-identity': identity }, globals);
+  const route = load('src/app/api/workspaces/[workspaceId]/qdrant/migrate/route.ts', {
+    'next/server': { NextResponse: Response }, 'next-auth': nextAuth, '@/lib/auth-options': { authOptions: config },
+    '@/lib/prisma': { prisma }, '@/lib/qdrant-sync': provider, '@/lib/request-session': adapter, '@/lib/gateway-identity': identity,
+    '@/lib/agent-search-scope': load('src/lib/agent-search-scope.ts', {
+      '@/lib/issue-finder': {}, '@/lib/secrets/access': {}, '@/lib/oauth-scopes': {}, './agent-search-query': {},
+    }),
+  }, globals);
   return { state, env, invoke: (method, internal = false) => route[method](new Request('https://example.test', { method, headers: internal ? { 'x-internal-key': env.env.NEXTAUTH_SECRET } : {} }), { params: Promise.resolve({ workspaceId: 'workspace' }) }) };
 }
 for (const method of ['GET', 'POST']) {

@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import type { Note, Prisma } from '@prisma/client';
 import type { AppAuthContext } from '@/lib/apps/auth-middleware';
 import type { prisma } from '@/lib/prisma';
 import { issueAccessWhere, tokenIssueReadWhere } from '@/lib/issue-finder';
@@ -53,7 +53,41 @@ export type SearchScope = {
 /** The only scopes that open a search type. A type or caller missing here is denied. */
 const SCOPE_OF: Record<SearchType, string> = { issue: 'issues:read', note: 'context:read', activity: 'issues:read' };
 const PUBLIC_TYPE: Record<SearchSourceKind, SearchType> = { issue: 'issue', note: 'note', activity: 'activity', comment: 'activity', reply: 'activity', exitNote: 'activity' };
-const SECRET_NOTE_TYPES = ['ENV_VARS', 'API_KEYS', 'CREDENTIALS'] as const;
+/** Shared by keyword selection and vector producers. Access checks still apply on every read. */
+const searchableNoteFields = {
+  scope: { in: ['WORKSPACE', 'PROJECT', 'PUBLIC'] },
+  type: { notIn: ['ENV_VARS', 'API_KEYS', 'CREDENTIALS'] },
+  isEncrypted: false,
+} satisfies Prisma.NoteWhereInput;
+
+/** Events may omit fields. Never infer that an unclassified Note is suitable for an external provider. */
+export function canEmbedNote(note: Pick<Note, 'scope' | 'type' | 'isEncrypted' | 'isRestricted' | 'expiresAt'>) {
+  return note.isEncrypted === searchableNoteFields.isEncrypted
+    && note.isRestricted === false
+    && (note.expiresAt === null || note.expiresAt > new Date())
+    && searchableNoteFields.scope.in.some(scope => scope === note.scope)
+    && typeof note.type === 'string' && note.type.length > 0
+    && !searchableNoteFields.type.notIn.some(type => type === note.type);
+}
+
+export function vectorNotes(workspaceId: string) {
+  return {
+    where: {
+      workspaceId, ...searchableNoteFields, isRestricted: false,
+      AND: [
+        { OR: [{ projectId: null }, { project: { workspaceId } }] },
+        { OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+      ],
+      NOT: { folder: { deletedAt: { not: null } } },
+    },
+    select: {
+      id: true, title: true, content: true, scope: true, type: true, isEncrypted: true,
+      isRestricted: true, expiresAt: true, version: true,
+      workspaceId: true, projectId: true, authorId: true, createdAt: true, updatedAt: true,
+    },
+  } satisfies Prisma.NoteFindManyArgs;
+}
+
 const NONE = { id: { in: [] as string[] } };
 
 export function searchCallerFromAppContext(context: Pick<AppAuthContext, 'user' | 'workspace' | 'token'>): SearchCaller {
@@ -112,7 +146,7 @@ function predicates(caller: SearchCaller, types: SearchType[], filters: SearchSc
     parent: hasActivity ? parent : null,
     note: types.includes('note') ? { AND: [
       noteWorkspaceWhere(workspaceId), { OR: [{ projectId: null }, { project: { workspaceId } }] }, noteAccessWhere(userId),
-      { scope: { in: ['WORKSPACE', 'PROJECT', 'PUBLIC'] }, type: { notIn: [...SECRET_NOTE_TYPES] }, isEncrypted: false, updatedAt: dates },
+      { ...searchableNoteFields, updatedAt: dates },
       ...projects,
     ] } : null,
     comment: hasActivity ? { AND: [{ issue: parent }, { updatedAt: dates }, { OR: [{ parentId: null }, { parent: { issue: parent } }] },
