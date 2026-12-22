@@ -98,17 +98,30 @@ are excluded, even though activity records have no Issue foreign key.
 
 ## Semantic index
 
-Keyword search and vector indexing share the same Note eligibility rules in
-`agent-search-scope.ts`. An eligible Note has scope `WORKSPACE`, `PROJECT` or
-`PUBLIC`, is explicitly unencrypted and has a type other than `ENV_VARS`,
-`API_KEYS` or `CREDENTIALS`. Bulk reads filter in PostgreSQL before fetching
-content. Event handlers look up the current row by ID and workspace. When an
-indexed Note loses eligibility, sync requests deletion of its point.
+Keyword search and vector indexing share the Note classification rules in
+`agent-search-scope.ts`. A Note must have scope `WORKSPACE`, `PROJECT` or
+`PUBLIC`, be explicitly unencrypted and have a type other than `ENV_VARS`,
+`API_KEYS` or `CREDENTIALS`. Keyword access still depends on the caller.
+Vector writers and maintenance counts exclude restricted and expired Notes,
+Notes in trashed folders and Notes without a direct workspace match. Any
+linked project must belong to that workspace.
 
-A point's payload contains only identifiers, record type, embedding model and
-dates. Titles, descriptions, Note bodies and activity details stay out of the
-payload. Eligible text goes to the configured embedding service. Search checks
-current access in PostgreSQL before returning a result.
+Bulk reads apply these filters in PostgreSQL before fetching content. On create
+and update, handlers look up the current row using the event's Note ID and
+workspace. Writers recheck eligibility and the source version before embedding
+and before each upsert attempt.
+
+Sync requests deletion by the existing point ID when it receives a Note
+deletion, an update finds no eligible row, or a writer detects lost eligibility.
+Moving a folder to Trash or reaching an expiry time emits no Note event, so
+neither change alone triggers cleanup. CLB-393 retires these legacy handlers
+and the bulk API before activation.
+
+A point's payload contains only identifiers (including issue keys), record
+type, embedding model and dates. Titles, descriptions, Note bodies and
+activity details stay out of the payload. Eligible text goes to the configured
+embedding service. Search checks current access in PostgreSQL before returning
+a result.
 
 ## Semantic readiness
 

@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import type { Note, Prisma } from '@prisma/client';
 import type { AppAuthContext } from '@/lib/apps/auth-middleware';
 import type { prisma } from '@/lib/prisma';
 import { issueAccessWhere, tokenIssueReadWhere } from '@/lib/issue-finder';
@@ -54,15 +54,17 @@ export type SearchScope = {
 const SCOPE_OF: Record<SearchType, string> = { issue: 'issues:read', note: 'context:read', activity: 'issues:read' };
 const PUBLIC_TYPE: Record<SearchSourceKind, SearchType> = { issue: 'issue', note: 'note', activity: 'activity', comment: 'activity', reply: 'activity', exitNote: 'activity' };
 /** Shared by keyword selection and vector producers. Access checks still apply on every read. */
-export const searchableNoteFields = {
+const searchableNoteFields = {
   scope: { in: ['WORKSPACE', 'PROJECT', 'PUBLIC'] },
   type: { notIn: ['ENV_VARS', 'API_KEYS', 'CREDENTIALS'] },
   isEncrypted: false,
 } satisfies Prisma.NoteWhereInput;
 
 /** Events may omit fields. Never infer that an unclassified Note is suitable for an external provider. */
-export function canEmbedNote(note: { scope?: string; type?: string; isEncrypted?: boolean }) {
+export function canEmbedNote(note: Pick<Note, 'scope' | 'type' | 'isEncrypted' | 'isRestricted' | 'expiresAt'>) {
   return note.isEncrypted === searchableNoteFields.isEncrypted
+    && note.isRestricted === false
+    && (note.expiresAt === null || note.expiresAt > new Date())
     && searchableNoteFields.scope.in.some(scope => scope === note.scope)
     && typeof note.type === 'string' && note.type.length > 0
     && !searchableNoteFields.type.notIn.some(type => type === note.type);
@@ -71,12 +73,16 @@ export function canEmbedNote(note: { scope?: string; type?: string; isEncrypted?
 export function vectorNotes(workspaceId: string) {
   return {
     where: {
-      workspaceId, ...searchableNoteFields,
-      OR: [{ projectId: null }, { project: { workspaceId } }],
+      workspaceId, ...searchableNoteFields, isRestricted: false,
+      AND: [
+        { OR: [{ projectId: null }, { project: { workspaceId } }] },
+        { OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+      ],
       NOT: { folder: { deletedAt: { not: null } } },
     },
     select: {
       id: true, title: true, content: true, scope: true, type: true, isEncrypted: true,
+      isRestricted: true, expiresAt: true, version: true,
       workspaceId: true, projectId: true, authorId: true, createdAt: true, updatedAt: true,
     },
   } satisfies Prisma.NoteFindManyArgs;

@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import type { Prisma } from '@prisma/client';
+import type { vectorNotes } from './agent-search-scope';
 import { qdrantClient, withQdrantRetry } from './qdrant-client';
 import { createEmbeddingService, type EmbeddingService } from './embedding';
 
@@ -104,6 +106,7 @@ export async function syncIssueToQdrant(issue: {
           payload: {
             type: 'issue',
             source_id: issue.id,
+            issueKey: issue.issueKey || '',
             embeddingModel: embeddingService?.model || null,
             statusId: issue.statusId || '',
             projectId: issue.projectId || '',
@@ -123,52 +126,69 @@ export async function syncIssueToQdrant(issue: {
 // Context / Note sync
 // ---------------------------------------------------------------------------
 
-export async function syncContextToQdrant(context: {
-  id: string;
-  title: string;
-  content: string;
-  type?: string;
-  scope?: string;
-  isEncrypted?: boolean;
-  isAiContext?: boolean;
-  aiContextPriority?: number;
-  projectId?: string | null;
-  workspaceId?: string;
-  authorId?: string;
-  createdAt?: Date | string;
-  updatedAt?: Date | string;
-}): Promise<void> {
-  await ensureCollection();
+type VectorNote = Prisma.NoteGetPayload<ReturnType<typeof vectorNotes>>;
+type EmbeddedNote = VectorNote & { vector: number[] };
 
-  const { canEmbedNote } = await import('./agent-search-scope');
-  if (!canEmbedNote(context)) return removeFromQdrant(context.id);
-  const text = [context.title, context.content].filter(Boolean).join('\n\n');
-  if (!text.trim()) return;
+async function withCurrentNotes<T extends VectorNote, R>(notes: T[], send: (current: T[]) => Promise<R>) {
+  const { prisma } = await import('./prisma');
+  const { canEmbedNote, vectorNotes } = await import('./agent-search-scope');
+  const workspaces = new Set(notes.map(note => note.workspaceId));
+  const scopes = [...workspaces].flatMap(id => id ? [vectorNotes(id)] : []);
+  const rows = scopes.length ? await prisma.note.findMany({
+    where: { id: { in: notes.map(note => note.id) }, OR: scopes.map(scope => scope.where) },
+    select: scopes[0].select,
+  }) : [];
+  const current = new Map(rows.map(row => [row.id, row]));
+  const revoked: string[] = [];
+  const eligible: T[] = [];
+  for (const note of notes) {
+    const row = current.get(note.id);
+    if (!row || !canEmbedNote(row)) {
+      revoked.push(note.id);
+    } else if (canEmbedNote(note) && note.workspaceId === row.workspaceId
+      && note.version === row.version && note.updatedAt.getTime() === row.updatedAt.getTime()
+      && note.title === row.title && note.content === row.content) {
+      eligible.push({ ...note, ...row });
+    }
+  }
+  const [result] = await Promise.all([send(eligible), ...revoked.map(removeFromQdrant)]);
+  return result;
+}
 
-  const vector = embeddingService
-    ? await embeddingService.embed(text)
-    : new Array(DEFAULT_DIMENSIONS).fill(0);
-
-  await withQdrantRetry(() =>
-    qdrantClient.upsert(COLLECTION_NAME, {
-      points: [
-        {
-          id: cuidToUuid(context.id),
-          vector,
-          payload: {
-            type: 'context',
-            source_id: context.id,
-            embeddingModel: embeddingService?.model || null,
-            projectId: context.projectId || '',
-            workspaceId: context.workspaceId || '',
-            authorId: context.authorId || '',
-            createdAt: context.createdAt ? new Date(context.createdAt).toISOString() : '',
-            updatedAt: context.updatedAt ? new Date(context.updatedAt).toISOString() : '',
-          },
+function upsertNotes(notes: EmbeddedNote[]) {
+  return withCurrentNotes(notes, async current => {
+    if (!current.length) return 0;
+    await qdrantClient.upsert(COLLECTION_NAME, {
+      points: current.map(note => ({
+        id: cuidToUuid(note.id),
+        vector: note.vector,
+        payload: {
+          type: 'context',
+          source_id: note.id,
+          embeddingModel: embeddingService?.model || null,
+          projectId: note.projectId || '',
+          workspaceId: note.workspaceId,
+          authorId: note.authorId,
+          createdAt: note.createdAt.toISOString(),
+          updatedAt: note.updatedAt.toISOString(),
         },
-      ],
-    })
-  );
+      })),
+    });
+    return current.length;
+  });
+}
+
+export async function syncContextToQdrant(context: VectorNote): Promise<void> {
+  await ensureCollection();
+  await withCurrentNotes([context], async ([note]) => {
+    if (!note) return;
+    const text = [note.title, note.content].filter(Boolean).join('\n\n');
+    if (!text.trim()) return;
+    const vector = embeddingService
+      ? await embeddingService.embed(text)
+      : new Array(DEFAULT_DIMENSIONS).fill(0);
+    await withQdrantRetry(() => upsertNotes([{ ...note, vector }]));
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -296,6 +316,7 @@ export async function batchSyncIssuesToQdrant(
       payload: {
         type: 'issue' as const,
         source_id: issue.id,
+        issueKey: issue.issueKey || '',
         embeddingModel: embeddingService?.model || null,
         statusId: issue.statusId || '',
         projectId: issue.projectId || '',
@@ -324,69 +345,33 @@ export async function batchSyncIssuesToQdrant(
 }
 
 export async function batchSyncContextsToQdrant(
-  contexts: Array<{
-    id: string;
-    title: string;
-    content: string;
-    type?: string;
-    scope?: string;
-    isEncrypted?: boolean;
-    isAiContext?: boolean;
-    aiContextPriority?: number;
-    projectId?: string | null;
-    workspaceId?: string;
-    authorId?: string;
-    createdAt?: Date | string;
-    updatedAt?: Date | string;
-  }>
+  contexts: VectorNote[]
 ): Promise<{ synced: number; errors: number }> {
   await ensureCollection();
   let synced = 0;
   let errors = 0;
 
-  const { canEmbedNote } = await import('./agent-search-scope');
   for (let i = 0; i < contexts.length; i += EMBED_BATCH_SIZE) {
-    const batch = [];
-    for (const note of contexts.slice(i, i + EMBED_BATCH_SIZE)) {
-      if (canEmbedNote(note)) batch.push(note);
-      else await removeFromQdrant(note.id);
-    }
-    if (!batch.length) continue;
-    const texts = batch.map((ctx) =>
-      [ctx.title, ctx.content].filter(Boolean).join('\n\n')
-    );
-
-    let vectors: number[][];
-    try {
-      vectors = embeddingService
-        ? await embeddingService.embedBatch(texts)
-        : texts.map(() => new Array(DEFAULT_DIMENSIONS).fill(0));
-    } catch (err) {
-      console.error(`Embedding batch failed at offset ${i}:`, err);
-      errors += batch.length;
-      continue;
-    }
-
-    const points = batch.map((ctx, j) => ({
-      id: cuidToUuid(ctx.id),
-      vector: vectors[j],
-      payload: {
-        type: 'context' as const,
-        source_id: ctx.id,
-        embeddingModel: embeddingService?.model || null,
-        projectId: ctx.projectId || '',
-        workspaceId: ctx.workspaceId || '',
-        authorId: ctx.authorId || '',
-        createdAt: ctx.createdAt ? new Date(ctx.createdAt).toISOString() : '',
-        updatedAt: ctx.updatedAt ? new Date(ctx.updatedAt).toISOString() : '',
-      },
-    }));
-
-    for (let j = 0; j < points.length; j += BATCH_SIZE) {
-      const upsertBatch = points.slice(j, j + BATCH_SIZE);
+    const candidates = contexts.slice(i, i + EMBED_BATCH_SIZE);
+    const embedded = await withCurrentNotes(candidates, async batch => {
+      if (!batch.length) return [];
+      const texts = batch.map(note => [note.title, note.content].filter(Boolean).join('\n\n'));
       try {
-        await qdrantClient.upsert(COLLECTION_NAME, { points: upsertBatch });
-        synced += upsertBatch.length;
+        const vectors = embeddingService
+          ? await embeddingService.embedBatch(texts)
+          : texts.map(() => new Array(DEFAULT_DIMENSIONS).fill(0));
+        return batch.map((note, index) => ({ ...note, vector: vectors[index] }));
+      } catch (err) {
+        console.error(`Embedding batch failed at offset ${i}:`, err);
+        errors += batch.length;
+        return [];
+      }
+    });
+
+    for (let j = 0; j < embedded.length; j += BATCH_SIZE) {
+      const upsertBatch = embedded.slice(j, j + BATCH_SIZE);
+      try {
+        synced += await upsertNotes(upsertBatch);
       } catch (err) {
         console.error(`Qdrant upsert failed at offset ${i + j}:`, err);
         errors += upsertBatch.length;

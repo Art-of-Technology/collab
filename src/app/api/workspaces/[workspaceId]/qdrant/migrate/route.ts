@@ -226,15 +226,7 @@ export async function POST(
 
       stats.contexts.total += contexts.length;
 
-      const result = await batchSyncContextsToQdrant(
-        contexts.map((c) => ({
-          ...c,
-          type: c.type ?? undefined,
-          scope: c.scope ?? undefined,
-          projectId: c.projectId ?? undefined,
-          workspaceId: c.workspaceId ?? undefined,
-        }))
-      );
+      const result = await batchSyncContextsToQdrant(contexts);
 
       stats.contexts.synced += result.synced;
       stats.contexts.errors += result.errors;

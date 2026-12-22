@@ -4,46 +4,59 @@ const crypto = require('node:crypto');
 const note = {
   id: 'n', title: 'Private fixture title', content: 'Private fixture content',
   type: 'GENERAL', scope: 'WORKSPACE', isEncrypted: false, workspaceId: 'w', projectId: 'p',
+  isRestricted: false, expiresAt: null, version: 1, updatedAt: new Date('2026-01-01'),
+  createdAt: new Date('2025-12-01'), authorId: 'owner',
 };
 const excluded = [
   ...['ENV_VARS', 'API_KEYS', 'CREDENTIALS'].map(type => ({ type })),
   { isEncrypted: true }, { scope: 'PERSONAL' }, { scope: 'SHARED' },
+  { isRestricted: true }, { expiresAt: new Date('2020-01-01') },
+];
+const incomplete = [
   { scope: undefined }, { type: undefined }, { isEncrypted: undefined },
+  { isRestricted: undefined }, { expiresAt: undefined },
 ];
 function fixture(database) {
   const vectors = new Map(), sent = [], writes = [], listeners = {};
   const lookups = [];
-  let current = null;
+  let current = note;
+  const prisma = database || { note: {
+    findFirst: async args => { lookups.push(args); return current; },
+    findMany: async () => current ? [current] : [],
+  } };
   const embed = async text => { sent.push(text); return [1, 0, 0]; };
+  const embedding = { dimensions: 3, model: 'fixture', embed, embedBatch: texts => Promise.all(texts.map(embed)) };
+  const qdrantClient = {
+    getCollections: async () => ({ collections: [{ name: 'collab_context' }] }),
+    upsert: async (_, { points }) => points.forEach(p => { writes.push(p); vectors.set(p.id, p); }),
+    delete: async (_, { points }) => points.forEach(id => vectors.delete(id)),
+  };
   const context = { process: { env: { QDRANT_URL: 'fixture' } }, console: { log() {}, error() {} } };
   const scope = load('src/lib/agent-search-scope.ts', {
     '@/lib/issue-finder': {}, '@/lib/secrets/access': {}, '@/lib/oauth-scopes': {}, './agent-search-query': {},
   });
+  const { withQdrantRetry } = load('src/lib/qdrant-client.ts', { '@qdrant/js-client-rest': {} }, {
+    ...context, global: { qdrantClient }, setTimeout: fn => fn(),
+  });
   const sync = load('src/lib/qdrant-sync.ts', {
-    crypto: { default: crypto }, './agent-search-scope': scope,
-    './embedding': { createEmbeddingService: () => ({
-      dimensions: 3, model: 'fixture', embed, embedBatch: texts => Promise.all(texts.map(embed)),
-    }) },
-    './qdrant-client': { withQdrantRetry: f => f(), qdrantClient: {
-      getCollections: async () => ({ collections: [{ name: 'collab_context' }] }),
-      upsert: async (_, { points }) => points.forEach(p => { writes.push(p); vectors.set(p.id, p); }),
-      delete: async (_, { points }) => points.forEach(id => vectors.delete(id)),
-    } },
+    crypto: { default: crypto }, './agent-search-scope': scope, './prisma': { prisma },
+    './embedding': { createEmbeddingService: () => embedding },
+    './qdrant-client': { withQdrantRetry, qdrantClient },
   }, context);
   load('src/lib/qdrant-event-listeners.ts', {
     './event-bus': { eventBus: { on: (key, fn) => { listeners[key] = fn; } } },
     './qdrant-sync': sync, './agent-search-scope': scope,
-    './prisma': { prisma: database || { note: { findFirst: async args => { lookups.push(args); return current; } } } },
+    './prisma': { prisma },
   }, context).registerQdrantListeners();
   const event = (kind, context, record = null) => {
     current = record;
     return listeners[kind]({ type: kind, data: { context }, workspace: { id: 'w' } });
   };
-  return { scope, sync, vectors, sent, writes, event, context, lookups };
+  return { scope, sync, vectors, sent, writes, event, context, lookups, embedding, qdrantClient };
 }
 test('Sensitive, private or incompletely classified Notes never reach an embedding or upsert', async () => {
-  const { sync, event, sent, writes } = fixture();
-  for (const fields of excluded) {
+  const { sync, event, sent, writes } = fixture({ note: { findFirst: async () => null, findMany: async () => [note] } });
+  for (const fields of [...excluded, ...incomplete]) {
     const candidate = { ...note, ...fields };
     await sync.syncContextToQdrant(candidate);
     await sync.batchSyncContextsToQdrant([candidate]);
@@ -78,9 +91,50 @@ test('Note events re-read the current eligible row and never send stale event te
   assert.equal(lookups.length, 2);
   assert.equal(sent.length, 1);
 });
+test('A revocation during embedding cannot be undone by the older Note event', async () => {
+  const { event, embedding, vectors, writes } = fixture();
+  await event('context.created', { id: note.id }, note);
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  embedding.embed = async () => { started.resolve(); return resume.promise; };
+  const pending = event('context.updated', { id: note.id }, note);
+  await started.promise;
+  await event('context.updated', { id: note.id }, null);
+  assert.equal(vectors.size, 0);
+  resume.resolve([0, 1, 0]);
+  await pending;
+  assert.equal(writes.length, 1);
+  assert.equal(vectors.size, 0);
+});
+test('An existing upsert retry rechecks the Note after access changes', async () => {
+  const { event, sync, qdrantClient, sent } = fixture();
+  let attempts = 0;
+  qdrantClient.upsert = async () => {
+    attempts++;
+    await event('context.updated', { id: note.id }, null);
+    throw new Error('fetch failed');
+  };
+  await sync.syncContextToQdrant(note);
+  assert.equal(attempts, 1);
+  assert.equal(sent.length, 1);
+});
+test('An older eligible version cannot overwrite or remove the newer point', async () => {
+  const { sync, event, embedding, writes, sent, vectors } = fixture();
+  const newer = { ...note, updatedAt: new Date('2026-02-01') };
+  const embed = embedding.embed;
+  embedding.embed = async text => {
+    embedding.embed = embed;
+    await event('context.updated', { id: note.id }, newer);
+    return embed(text);
+  };
+  await sync.syncContextToQdrant(note);
+  await sync.batchSyncContextsToQdrant([{ ...newer, content: 'Outdated body' }]);
+  assert.equal(sent.length, 2);
+  assert.equal(writes.length, 1);
+  assert.equal(vectors.get(sync.cuidToUuid(note.id)).payload.updatedAt, newer.updatedAt.toISOString());
+});
 test('Single and bulk producers retain identifiers and dates without source text', async () => {
   const { sync, writes } = fixture();
-  const issue = { id: 'i', workspaceId: 'w', title: 'Private fixture', description: 'Private fixture' };
+  const issue = { id: 'i', issueKey: 'CLB-1758', workspaceId: 'w', title: 'Private fixture', description: 'Private fixture' };
   const activity = { id: 'a', workspaceId: 'w', itemId: 'i', action: 'UPDATED', fieldName: 'Private fixture',
     details: 'Private fixture', oldValue: 'Private fixture', newValue: 'Private fixture' };
   await sync.syncIssueToQdrant(issue);
@@ -90,6 +144,7 @@ test('Single and bulk producers retain identifiers and dates without source text
   await sync.syncContextToQdrant(note);
   await sync.batchSyncContextsToQdrant([note, { ...note, id: 'bad', type: 'CREDENTIALS' }]);
   assert.equal(writes.length, 6);
+  assert.deepEqual(writes.filter(p => p.payload.type === 'issue').map(p => p.payload.issueKey), ['CLB-1758', 'CLB-1758']);
   for (const { payload } of writes) {
     assert.ok(['i', 'a', 'n'].includes(payload.source_id));
     assert.equal(payload.workspaceId, 'w');
@@ -97,8 +152,15 @@ test('Single and bulk producers retain identifiers and dates without source text
     for (const prop of ['title', 'content', 'description', 'details', 'oldValue', 'newValue']) assert.ok(!(prop in payload));
   }
 });
+function migration(prisma, { scope, context, sync }) {
+  const route = load('src/app/api/workspaces/[workspaceId]/qdrant/migrate/route.ts', {
+    'next/server': { NextResponse: Response }, '@/lib/request-session': { getServerSession: async () => ({ user: { id: 'owner' } }) },
+    '@/lib/auth-options': {}, '@/lib/gateway-identity': { authMode: () => 'nextauth' }, '@/lib/prisma': { prisma },
+    '@/lib/agent-search-scope': scope, '@/lib/qdrant-sync': { ...sync, getCollectionInfo: async () => ({ status: 'green' }) },
+  }, context);
+  return method => route[method](new Request('https://example.test', { method }), { params: Promise.resolve({ workspaceId: 'w' }) });
+}
 test('The authorized bulk operation constrains Note eligibility before it fetches bodies', async () => {
-  const { scope, context } = fixture();
   let read;
   const prisma = {
     issue: { findMany: async () => [] }, issueActivity: { findMany: async () => [] },
@@ -106,18 +168,15 @@ test('The authorized bulk operation constrains Note eligibility before it fetche
     workspace: { findFirst: async () => ({ ownerId: 'owner' }) },
     workspaceMember: { findFirst: async () => null },
   };
-  const { POST } = load('src/app/api/workspaces/[workspaceId]/qdrant/migrate/route.ts', {
-    'next/server': { NextResponse: Response }, '@/lib/request-session': { getServerSession: async () => ({ user: { id: 'owner' } }) },
-    '@/lib/auth-options': {}, '@/lib/gateway-identity': { authMode: () => 'nextauth' }, '@/lib/prisma': { prisma },
-    '@/lib/agent-search-scope': scope, '@/lib/qdrant-sync': { getCollectionInfo: async () => ({ status: 'green' }) },
-  }, context);
-  const response = await POST(new Request('https://example.test', { method: 'POST' }), { params: Promise.resolve({ workspaceId: 'w' }) });
+  const response = await migration(prisma, fixture(prisma))('POST');
   assert.equal(response.status, 200);
   assert.equal(read.where.workspaceId, 'w');
   assert.equal(read.where.isEncrypted, false);
   assert.deepEqual([...read.where.scope.in].sort(), ['PROJECT', 'PUBLIC', 'WORKSPACE']);
   assert.deepEqual([...read.where.type.notIn].sort(), ['API_KEYS', 'CREDENTIALS', 'ENV_VARS']);
   assert.equal(read.select.isEncrypted, true);
+  assert.equal(read.where.isRestricted, false);
+  assert.equal(read.select.expiresAt, true);
 });
 
 test('PostgreSQL excludes secret, foreign, trashed and revoked rows before returning Note content', async t => {
@@ -129,11 +188,16 @@ test('PostgreSQL excludes secret, foreign, trashed and revoked rows before retur
   await workspace.createMany({ data: ['w','other'].map(id => ({ id, slug: id, name: id, ownerId: 'owner' })) });
   await project.create({ data: { id: 'foreign', name: 'Foreign', slug: 'foreign', issuePrefix: 'FR', workspaceId: 'other' } });
   await contextFolder.create({ data: { id: 'trash', name: 'T', workspaceId: 'w', createdById: 'owner', deletedAt: new Date() } });
-  const row = { ...note, projectId: null, authorId: 'owner' };
-  const hidden = [...excluded.slice(0,6), { folderId: 'trash' }, { workspaceId: 'other' }, { projectId: 'foreign' }];
+  const row = { ...note, projectId: null };
+  const hidden = [...excluded, { folderId: 'trash' }, { workspaceId: 'other' }, { projectId: 'foreign' }];
   await notes.createMany({ data: [row, ...hidden.map((extra,i) => ({ ...row, ...extra, id: 'hidden'+i, content: 'excluded' }))] });
-  const { scope, event, sent, vectors } = fixture(db.prisma);
+  const writers = fixture(db.prisma);
+  const { scope, event, sent, vectors } = writers;
+  const migrate = migration(db.prisma, writers);
   assert.deepEqual((await notes.findMany(scope.vectorNotes('w'))).map(n => n.id), ['n']);
+  const status = await migrate('GET');
+  assert.equal(status.status, 200);
+  assert.equal((await status.json()).postgresql.contexts, 1);
   for (const id of ['n', ...hidden.map((_,i) => 'hidden'+i)]) await event('context.created', { id });
   assert.deepEqual(sent, [note.title+'\n\n'+note.content]);
   assert.equal(vectors.size, 1);
@@ -141,4 +205,39 @@ test('PostgreSQL excludes secret, foreign, trashed and revoked rows before retur
   await event('context.updated', note);
   assert.equal(vectors.size, 0);
   assert.equal(sent.length, 1);
+
+  await t.test('Bulk sync rechecks each embedding and write batch without shifting surviving vectors', async () => {
+    await contextFolder.create({ data: { id: 'active', name: 'A', workspaceId: 'w', createdById: 'owner' } });
+    await notes.createMany({ data: Array.from({ length: 129 }, (_, i) => ({
+      ...row, id: 'bulk'+i, title: 'Note '+i, content: 'Body '+i, createdAt: new Date(2025, 0, 1, 0, 0, i),
+      folderId: i === 2 ? 'active' : null, expiresAt: new Date('2099-01-01'),
+    })) });
+    const bulk = fixture(db.prisma);
+    const oldPoint = bulk.sync.cuidToUuid('bulk2');
+    bulk.vectors.set(oldPoint, { id: oldPoint });
+    bulk.embedding.embedBatch = async texts => {
+      bulk.sent.push(...texts);
+      await notes.update({ where: { id: 'bulk128' }, data: { scope: 'PERSONAL' } });
+      await bulk.event('context.updated', { id: 'bulk128' });
+      await contextFolder.update({ where: { id: 'active' }, data: { deletedAt: new Date() } });
+      return texts.map(text => [Number(text.split(' ').at(-1)), 1, 0]);
+    };
+    const upsert = bulk.qdrantClient.upsert;
+    bulk.qdrantClient.upsert = async (...args) => {
+      bulk.qdrantClient.upsert = upsert;
+      await upsert(...args);
+      await notes.update({ where: { id: 'bulk100' }, data: { isRestricted: true } });
+    };
+    const response = await migration(db.prisma, bulk)('POST');
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).stats.contexts, { total: 129, synced: 126, errors: 0 });
+    assert.equal(bulk.sent.length, 128);
+    assert.ok(!bulk.sent.includes('Note 128\n\nBody 128'));
+    assert.equal(bulk.vectors.has(oldPoint), false);
+    assert.equal(bulk.writes.length, 126);
+    for (const point of bulk.writes) {
+      assert.ok(!['bulk2', 'bulk100', 'bulk128'].includes(point.payload.source_id));
+      assert.equal(point.payload.source_id, 'bulk'+point.vector[0]);
+    }
+  });
 });

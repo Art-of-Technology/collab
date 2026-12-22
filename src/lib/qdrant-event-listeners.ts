@@ -66,7 +66,7 @@ export function registerQdrantListeners(): void {
       // Events can be stale and omit isEncrypted. Only send content from a fresh, eligible row.
       const { where, select } = vectorNotes(event.workspace.id);
       const note = await prisma.note.findFirst({ where: { ...where, id }, select });
-      if (note) await syncContextToQdrant({ ...note, workspaceId: event.workspace.id });
+      if (note) await syncContextToQdrant(note);
       else if (event.type === 'context.updated') await removeFromQdrant(id);
     } catch {
       console.error('Failed to sync Note to Qdrant', id);
