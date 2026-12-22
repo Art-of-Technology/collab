@@ -21,7 +21,7 @@ test('bootstrap contract matches the actual schema and complete migration histor
 test('the bootstrap recipe pins the new migration', () => {
   const sha = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   const contract = JSON.parse(fs.readFileSync(path.join(root, 'prisma/bootstrap-contract.json'), 'utf8'));
-  for (const name of ['20261125000200_manage_agents_permission', '20261125000300_manage_agents_rows', '20261214000100_workspace_search', '20261221000100_hosted_pages', '20261222000100_note_body_words', '20261222000200_search_index']) {
+  for (const name of ['20261125000200_manage_agents_permission', '20261125000300_manage_agents_rows', '20261214000100_workspace_search', '20261221000100_hosted_pages', '20261222000100_note_body_words']) {
     assert.equal(contract.migrations.find(row => row.name === name)?.sha256, sha(path.join(root, 'prisma/migrations', name, 'migration.sql')), name);
   }
 });
@@ -140,13 +140,10 @@ test('Empty database bootstrap includes the Note word migration', async t => {
   assert.deepEqual(actual, await catalog(migrated));
 });
 
-test('Empty database bootstrap includes the search index migration with identical columns, constraints and indexes', async t => {
-  const fresh = await freshRunnerDatabase(t);
-  t.after(fresh.stop);
-  const migrated = await databaseFromSchema(({ psql }) =>
-    psql(fs.readFileSync(path.join(root, 'prisma/migrations/20261222000200_search_index/migration.sql'), 'utf8')));
-  t.after(migrated.stop);
-  const catalog = db => db.prisma.$queryRaw`
+test('Search index upgrade preserves existing rows and matches the empty bootstrap catalog', async t => {
+  const { prisma, psql, stop } = await freshRunnerDatabase(t);
+  t.after(stop);
+  const catalog = () => prisma.$queryRaw`
     SELECT table_name::text AS name, column_name::text AS field, ordinal_position AS position,
       data_type AS type, character_maximum_length AS length, datetime_precision AS precision,
       is_nullable::text AS nullable, column_default AS definition
@@ -159,9 +156,20 @@ test('Empty database bootstrap includes the search index migration with identica
     FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
     WHERE t.relnamespace = 'public'::regnamespace AND t.relname LIKE 'Search%'
     ORDER BY 1, 2, 4`;
-  const expected = await catalog(migrated);
-  assert.equal(new Set(expected.map(row => row.name)).size, 4);
-  assert.deepEqual(await catalog(fresh), expected);
+  const fresh = await catalog();
+  assert.equal(new Set(fresh.map(row => row.name)).size, 4);
+
+  psql('DROP TABLE "SearchIndexItem", "SearchIndexWorkspace", "SearchIndexCollection", "SearchEmbeddingUsage";');
+  await prisma.user.create({ data: { id: 'owner' } });
+  await prisma.workspace.create({ data: { id: 'w', name: 'Workspace', slug: 'w', ownerId: 'owner' } });
+  await prisma.project.create({ data: { id: 'p', workspaceId: 'w', name: 'Project', slug: 'p', issuePrefix: 'P' } });
+  await prisma.issue.create({ data: { issueKey: 'P-1', workspaceId: 'w', projectId: 'p', title: 'Existing issue' } });
+  const rows = () => prisma.workspace.findMany({ include: { owner: true, projects: true, issues: true } });
+  const before = await rows();
+
+  psql(fs.readFileSync(path.join(root, 'prisma/migrations/20261222000200_search_index/migration.sql'), 'utf8'));
+  assert.deepEqual(await rows(), before);
+  assert.deepEqual(await catalog(), fresh);
 });
 
 test('empty install matches the migration chain', async t => {

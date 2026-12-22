@@ -1,5 +1,5 @@
--- Grant SELECT, INSERT, UPDATE, DELETE on these four tables to the application role in the window.
--- Rollback after reverting the app and stopping the worker discards index state and usage.
+-- After rehearsal and backup verification, Release may grant SELECT, INSERT, UPDATE, DELETE on these four tables to the application role in the approved stopped-app window.
+-- For rollback, revert the app and stop the worker. If search was activated, Release must save and verify a separate copy of "SearchEmbeddingUsage" before dropping the tables.
 -- DROP TABLE "SearchIndexItem", "SearchIndexWorkspace", "SearchIndexCollection", "SearchEmbeddingUsage";
 BEGIN;
 SET LOCAL lock_timeout = '2s';
