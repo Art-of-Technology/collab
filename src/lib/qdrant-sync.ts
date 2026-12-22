@@ -194,9 +194,8 @@ async function upsertNotes(
   try {
     // Read before the database recheck. Two different edits can share both version and millisecond.
     const prior = await storedNotes(notes);
-    // A same-time edit can arrive during backoff. Only this call's earlier writes are ours to remove.
-    const storedId = singleWrites?.size ? prior.get(cuidToUuid(notes[0].id))?.writeId : undefined;
-    const previous = typeof storedId === 'string' && singleWrites?.has(storedId) ? [storedId] : undefined;
+    // An earlier write can land after retrieve. Match its ID atomically at deletion.
+    const previous = singleWrites?.size ? [...singleWrites] : undefined;
     const writeId = crypto.randomUUID();
     const remaining = await withCurrentNotes(notes, async current => {
       attempted = current.length;
@@ -252,15 +251,18 @@ async function upsertNotes(
               throw error;
             }));
       } catch {
-        // If we cannot verify access, discard only points stamped by this attempt.
+        // A failed retry may have left an earlier attempt as the stored point.
         await Promise.all(current.map(note => note.workspaceId
-          ? removeFromQdrant(note.id, note.workspaceId, { writeIds: [writeId], updatedAt: note.updatedAt })
+          ? removeFromQdrant(note.id, note.workspaceId, { writeIds, updatedAt: note.updatedAt })
             .catch(onRemovalError)
           : undefined));
         onWriteError(failure ? failure.error : readError, current.length, false);
         return [];
       }
-      if (failure) throw failure.error;
+      if (failure) {
+        if (valid.length) throw failure.error;
+        onWriteError(failure.error, current.length, false);
+      }
       return valid;
     }, { writeIds: previous, onRemovalError });
     attempted = remaining.length;

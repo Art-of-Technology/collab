@@ -535,8 +535,10 @@ test('A lost single reply needs a confirmed retry to clear the original error', 
   }
 });
 test('Edits during backoff remove only the pending write, even after a contested retry', async () => {
-  for (const stage of ['first', 'second', 'contested']) for (const replaced of [false, true]) {
-    let row = note, calls = 0, failures = 0;
+  const stages = ['first', 'second', 'contested', 'delayed', 'contested delayed'];
+  for (const stage of stages) for (const replaced of [false, true]) {
+    let row = note, calls = 0, failures = 0, delayed;
+    const contested = stage.startsWith('contested');
     const { sync, qdrantClient, writes, sent, vectors } = fixture({ note: {
       findMany: async () => [row],
       findFirst: async () => row,
@@ -544,12 +546,20 @@ test('Edits during backoff remove only the pending write, even after a contested
     const save = qdrantClient.upsert, read = qdrantClient.retrieve;
     const id = sync.cuidToUuid(note.id);
     qdrantClient.upsert = async (...args) => {
-      if (++calls === 1 && stage === 'contested') return;
-      if (!failures++) await save(...args);
+      if (++calls === 1 && contested) return;
+      if (!failures++) {
+        if (stage.endsWith('delayed')) delayed = args;
+        else await save(...args);
+      }
       throw new Error('fetch failed');
     };
     qdrantClient.retrieve = async (...args) => {
       const prior = await read(...args);
+      if (delayed) {
+        assert.equal(prior.length, 0);
+        await save(...delayed);
+        delayed = undefined;
+      }
       if (failures === (stage === 'second' ? 2 : 1)) {
         row = { ...note, title: 'Same timestamp edit' };
         if (replaced) {
@@ -563,22 +573,25 @@ test('Edits during backoff remove only the pending write, even after a contested
     assert.equal(vectors.get(id)?.payload.writeId, replaced ? 'replacement' : undefined);
     assert.equal(sent.length, 1);
     assert.equal(writes.length, 1);
-    assert.equal(calls, stage === 'first' ? 1 : 2);
+    assert.equal(calls, contested || stage === 'second' ? 2 : 1);
   }
 });
-test('An unapplied final retry removes an earlier verified write only after confirming supersession', async () => {
-  for (const contested of [false, true]) for (const outcome of ['pending', 'replaced', 'unverified']) {
+test('An unapplied retry removes only this sync’s writes when access changes or cannot be verified', async () => {
+  for (const contested of [false, true]) for (const outcome of ['pending', 'replaced', 'unverified', 'unverified replacement']) {
+    const replaced = outcome === 'replaced' || outcome === 'unverified replacement';
+    const unverified = outcome.startsWith('unverified');
     const lost = new Error('fetch failed');
     const finalAttempt = contested ? 4 : 3;
     let attempts = 0, reads = 0;
     const { sync, qdrantClient, vectors, sent, writes } = fixture({ note: {
       findMany: async () => {
         if (attempts < finalAttempt) return [note];
-        if (++reads === 1 || outcome === 'unverified') throw new Error('PostgreSQL timeout');
-        if (outcome === 'replaced') {
+        if (++reads === 1) throw new Error('PostgreSQL timeout');
+        if (reads === 2 && replaced) {
           const point = vectors.get(id);
           vectors.set(id, { ...point, vector: [0, 1, 0], payload: { ...point.payload, writeId: 'replacement' } });
         }
+        if (unverified) throw new Error('PostgreSQL timeout');
         return [{ ...note, title: 'Same timestamp edit' }];
       },
     } });
@@ -589,11 +602,10 @@ test('An unapplied final retry removes an earlier verified write only after conf
       throw new Error('fetch failed');
     };
     await assert.rejects(sync.syncContextToQdrant(note), error => error === lost);
-    if (outcome === 'unverified') assert.equal(vectors.get(id), writes[0]);
-    else if (outcome === 'replaced') assert.equal(vectors.get(id)?.payload.writeId, 'replacement');
+    if (replaced) assert.equal(vectors.get(id)?.payload.writeId, 'replacement');
     else assert.equal(vectors.has(id), false);
     assert.equal(attempts, finalAttempt);
-    assert.equal(reads, outcome === 'unverified' ? 3 : 2);
+    assert.equal(reads, unverified ? 3 : 2);
     assert.equal(writes.length, 1);
     assert.equal(sent.length, 1);
   }

@@ -121,10 +121,11 @@ the same post-write check and scoped cleanup before retrying or reporting
 an error. If this PostgreSQL check times out or returns a recognized
 transient Prisma error, the writer retries only the read, keeping the
 original `writeId` for up to three read attempts in total. If the check
-cannot complete, cleanup targets only that upsert's `writeId`. A valid
-Note can then be missing until the next sync. If deletion also fails,
-the unverified point may remain. The single writer reports the original
-write error, or the read error if no write failed.
+cannot complete, the single writer targets all IDs attempted in this
+sync and the bulk writer targets only that upsert's ID. A valid Note can
+then be missing until the next sync. If deletion also fails, the unverified
+point may remain. The single writer reports the original write error, or
+the read error if no write failed.
 
 Qdrant skips a Note write if the point with the same ID has a later ISO
 `updatedAt` timestamp, even in another workspace. Refreshing a legacy point
@@ -163,13 +164,16 @@ Each Note deletion matches the point ID, `workspaceId`, `updatedAt` and
 A single write reuses its embedding and records each `writeId` at dispatch,
 including contested retries. If an eligible Note's text changes during
 backoff but its version and timestamp stay the same, the retry can remove
-the point only if its stored `writeId` belongs to this call.
+the point only if its stored `writeId` belongs to this call. Qdrant checks
+the ID at deletion, so cleanup can catch an earlier write that arrived
+after the retry read the stored point.
 
 When the post-write check confirms that a Note is stale or ineligible,
 bulk cleanup matches only that upsert's `writeId`. Single-write cleanup can
 match any ID the call attempted, even if its last retry never reached Qdrant.
 A replacement from another writer survives even at the same timestamp.
 
+A failed upsert stops if the check finds no current candidate.
 Skipping a stale Note succeeds if no request failed. After a single write
 fails, a skipped retry preserves the original error. Only a retry that
 confirms a current point clears it. Cleanup retries a temporary deletion
