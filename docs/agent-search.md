@@ -106,10 +106,11 @@ Vector writers and maintenance counts exclude restricted and expired Notes,
 Notes in trashed folders and Notes without a direct workspace match. Any
 linked project must belong to that workspace.
 
-Bulk reads apply these filters in PostgreSQL before fetching content. On create
+The legacy bulk API applies the same PostgreSQL filters to the `GET` count
+(`postgresql.contexts`) and to `POST` before fetching Note bodies. On create
 and update, handlers look up the current row using the event's Note ID and
-workspace. Writers recheck eligibility and the source version before embedding
-and before each upsert attempt.
+workspace. Note writers recheck eligibility and the source version before
+embedding and before each upsert attempt.
 
 Sync requests deletion by the existing point ID when it receives a Note
 deletion, an update finds no eligible row, or a writer detects lost eligibility.
@@ -117,11 +118,13 @@ Moving a folder to Trash or reaching an expiry time emits no Note event, so
 neither change alone triggers cleanup. CLB-393 retires these legacy handlers
 and the bulk API before activation.
 
-A point's payload contains only identifiers (including issue keys), record
-type, embedding model and dates. Titles, descriptions, Note bodies and
-activity details stay out of the payload. Eligible text goes to the configured
-embedding service. Search checks current access in PostgreSQL before returning
-a result.
+Single and bulk writes for issues, Notes and issue activity include only
+identifiers (including issue keys), record type, embedding model and dates
+in Qdrant point payloads. Eligible titles, descriptions, Note bodies and
+activity details go to the configured embedding service and never enter the
+payload. This guard does not activate services or rewrite historical points,
+which may still contain source text. Agent search checks current access in
+PostgreSQL before returning a result.
 
 ## Semantic readiness
 

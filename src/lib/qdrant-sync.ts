@@ -7,8 +7,8 @@ import { createEmbeddingService, type EmbeddingService } from './embedding';
 /**
  * Qdrant vector sync pipeline for Collab.
  *
- * Embeds and stores issues, issue activities, and context documents (notes)
- * in Qdrant to enable semantic search for Coclaw agents.
+ * See docs/agent-search.md § Semantic index for Note eligibility and
+ * the payload restrictions on single and bulk writes.
  *
  * Environment variables:
  *   QDRANT_COLLECTION — Collection name (default: collab_context)

@@ -1,8 +1,8 @@
 /**
  * POST /api/workspaces/[workspaceId]/qdrant/migrate
  *
- * Bulk-indexes all issues, issue activities, and context (notes)
- * from PostgreSQL into Qdrant for semantic search.
+ * Bulk-indexes workspace issues, their activity and eligible Notes.
+ * See docs/agent-search.md § Semantic index for Note eligibility.
  *
  * GET/POST access policy: docs/security/2026-09-23-hardening.md,
  * "Qdrant maintenance auth boundary".
@@ -279,7 +279,8 @@ export async function POST(
 /**
  * GET /api/workspaces/[workspaceId]/qdrant/migrate
  *
- * Returns current Qdrant collection status (point count, health).
+ * Returns Qdrant collection status and workspace counts for the same
+ * PostgreSQL selection used by POST.
  */
 export async function GET(
   request: NextRequest,
