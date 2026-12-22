@@ -346,7 +346,7 @@ export type RankedNoteLink = { id: string; projectId: string | null; title: stri
 // Run context supplies individual words joined by OR. Count whole-word hits with the
 // same title/body weights without building vectors or positioning unrelated words in
 // very long Notes. Keep websearch syntax and complete identifiers on the full path.
-function relatedWordMatches(query: SearchQuery, scope: SearchScope) {
+function relatedWordMatches(query: SearchQuery, scope: SearchScope, preferredProjectId?: string) {
   const text = query.query;
   if (!/^[\p{L}\p{N}]{4,}(?: or [\p{L}\p{N}]{4,})*$/u.test(text) || identifierPattern(text)) return null;
   // \m and \M need a word character at the edge, and under LC_CTYPE=C non-ASCII letters
@@ -363,16 +363,24 @@ function relatedWordMatches(query: SearchQuery, scope: SearchScope) {
       SELECT d.id FROM "Note" d WHERE ${s.eligible} AND ${s.where}
         AND wssearch_note_words(d.content) && (ARRAY['!overflow'] || ${words.map(word => word.toLowerCase())}::text[])
     ))` : Prisma.empty;
-  return sql`WITH visible AS MATERIALIZED (
-    SELECT d.id, d.title, d.content FROM "Note" d WHERE ${s.eligible} AND ${s.where} ${candidates}
-  ), scored AS MATERIALIZED (
+  const visible = sql`SELECT d.id, d.title, d.content, d."projectId" FROM "Note" d
+    WHERE ${s.eligible} AND ${s.where} ${candidates}`;
+  const matches = (where: Prisma.Sql) => sql`WITH scored AS MATERIALIZED (
     SELECT id, lower(id) = lower(${text}) AS "exactIdentifier",
       regexp_count(title, ${pattern}, 1, 'i') + 0.4::float *
       -- Stripping tags replaces non-word boundaries with spaces. A miss in the raw
       -- text cannot become a hit, so skip markup processing for those bodies.
       CASE WHEN d.content ~* ${pattern} THEN regexp_count(${s.body}, ${pattern}, 1, 'i') ELSE 0 END AS score
-    FROM visible d
+    FROM visible d ${where}
   ) SELECT * FROM scored WHERE "exactIdentifier" OR score > 0`;
+  if (!preferredProjectId) return sql`WITH visible AS MATERIALIZED (${visible}) SELECT * FROM (${matches(Prisma.empty)}) hits`;
+  // Project preference precedes every other sort key. Only confirmed matches
+  // count toward the limit: overflow candidates can still score zero.
+  return sql`WITH visible AS MATERIALIZED (${visible}),
+    preferred AS MATERIALIZED (${matches(sql`WHERE d."projectId" = ${preferredProjectId}`)})
+    SELECT * FROM preferred
+    UNION ALL SELECT * FROM (${matches(sql`WHERE d."projectId" IS DISTINCT FROM ${preferredProjectId}
+      AND (SELECT count(*) FROM preferred) < ${query.limit}`)}) others`;
 }
 
 /** Where the ranking leaves its IDs for `noteLinksRecheckQuery`: a transaction-local setting, gone at commit. */
@@ -383,7 +391,7 @@ const RANKED_NOTES = 'collab.ranked_notes';
  * IDs are also kept in the transaction, so a later statement of the same batch can check them again (CLB-1716).
  */
 export function rankedNoteLinksQuery(query: SearchQuery, scope: SearchScope, preferredProjectId?: string): Prisma.Sql {
-  const matches = relatedWordMatches(query, scope) ?? lexicalQuery(query, scope, 0, null, 'noteLinks');
+  const matches = relatedWordMatches(query, scope, preferredProjectId) ?? lexicalQuery(query, scope, 0, null, 'noteLinks');
   return sql`WITH links AS MATERIALIZED (
     SELECT id, n."projectId", n.title, score FROM (${matches}) ranked JOIN "Note" n USING (id)
     ORDER BY (n."projectId" = ${preferredProjectId ?? null}) IS TRUE DESC, "exactIdentifier" DESC, score DESC, id
