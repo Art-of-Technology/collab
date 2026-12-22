@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import type { Prisma } from '@prisma/client';
+import { authErrorDiagnostics } from '@/lib/auth-error-diagnostics';
 import type { vectorNotes } from './agent-search-scope';
 import { qdrantClient, withQdrantRetry } from './qdrant-client';
 import { createEmbeddingService, type EmbeddingService } from './embedding';
@@ -235,11 +236,17 @@ async function upsertNotes(
       }).then(() => null, (error: unknown) => ({ error }));
       // Qdrant can store the point even when its response never arrives.
       let valid: EmbeddedNote[];
+      let readError: unknown;
       try {
         valid = await withQdrantRetry(() =>
-          withCurrentNotes(current, async rows => rows, { writeId, onRemovalError: onCleanupError }));
-      } catch (error) {
-        onCleanupError(failure ? failure.error : error, current.length);
+          withCurrentNotes(current, async rows => rows, { writeId, onRemovalError: onCleanupError })
+            .catch((error: unknown) => {
+              readError = error;
+              if (authErrorDiagnostics(error).transient) throw new Error('PostgreSQL fetch failed');
+              throw error;
+            }));
+      } catch {
+        onCleanupError(failure ? failure.error : readError, current.length);
         return [];
       }
       if (failure) throw failure.error;

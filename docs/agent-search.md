@@ -117,8 +117,9 @@ before embedding and before and after each upsert attempt. Writers skip
 Notes that fail either check before the write. Qdrant can store a point
 even if the reply never arrives. A failed attempt therefore uses the same
 post-write check and scoped cleanup before retrying or reporting the error.
-If the PostgreSQL check times out, the writer retries the check with the
-original write ID, up to three attempts in total. If the check still fails,
+If the PostgreSQL check times out or Prisma reports a transient database
+error, the writer retries the check with the original write ID, up to
+three attempts in total. If the check still fails,
 the writer stops and reports the original upsert error, or the read error
 if Qdrant acknowledged the write.
 

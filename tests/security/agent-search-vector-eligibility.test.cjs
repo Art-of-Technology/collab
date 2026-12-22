@@ -356,10 +356,15 @@ test('A current bulk edit retries a conditional write overtaken in the same mill
 });
 for (const bulk of [false, true]) {
   const kind = bulk ? 'bulk' : 'single';
-  for (const [scenario, lost, timeout] of [
-    [`A lost ${kind} write response`, true, false],
-    [`A lost ${kind} write response followed by a read timeout`, true, true],
-    [`An acknowledged ${kind} write followed by a read timeout`, false, true],
+  const timeout = new Error('PostgreSQL timeout');
+  for (const [scenario, lost, readError] of [
+    [`A lost ${kind} write response`, true],
+    [`A lost ${kind} write response followed by a read timeout`, true, timeout],
+    [`An acknowledged ${kind} write followed by a read timeout`, false, timeout],
+    [`A lost ${kind} write response followed by a Prisma disconnect`, true,
+      Object.assign(new Error('Server has closed the connection'), { code: 'P1017' })],
+    [`An acknowledged ${kind} write followed by a Prisma connection failure`, false,
+      Object.assign(new Error('Cannot reach database server'), { errorCode: 'P1001' })],
   ]) {
     test(`${scenario} still cleans up a superseded Note`, async () => {
       for (const state of ['private', 'pending', 'republished']) {
@@ -368,7 +373,7 @@ for (const bulk of [false, true]) {
           findMany: async () => {
             if (failRead) {
               failRead = false;
-              throw new Error('PostgreSQL timeout');
+              throw readError;
             }
             return row ? [row] : [];
           },
@@ -385,7 +390,7 @@ for (const bulk of [false, true]) {
           row = state === 'private' ? null : { ...note, title: 'Revised' };
           qdrantClient.upsert = save;
           if (state === 'republished') await sync.syncContextToQdrant(row);
-          failRead = timeout;
+          failRead = Boolean(readError);
           if (lost) throw new Error('fetch failed');
         };
         if (bulk) assert.deepEqual({ ...await sync.batchSyncContextsToQdrant([note]) }, { synced: 0, errors: lost ? 1 : 0 });
@@ -424,6 +429,23 @@ for (const bulk of [false, true]) {
     assert.equal(sent.length, rows.length);
   });
 }
+test('An acknowledged write reports the Prisma read error after only the permitted attempts', async () => {
+  for (const [code, attempts] of [['P1017', 3], ['P2025', 1]]) {
+    const failure = Object.assign(new Error('PostgreSQL read error'), { code });
+    let reads = 0;
+    const { sync, writes, sent } = fixture({ note: {
+      findMany: async () => {
+        if (!writes.length) return [note];
+        reads++;
+        throw failure;
+      },
+    } });
+    await assert.rejects(sync.syncContextToQdrant(note), error => error === failure);
+    assert.equal(reads, attempts);
+    assert.equal(writes.length, 1);
+    assert.equal(sent.length, 1);
+  }
+});
 test('A failed bulk write counts only failed operations after successful cleanup', async () => {
   let rows = [note, { ...note, id: 'other' }];
   const { sync, embedding, qdrantClient, vectors } = fixture({ note: {
