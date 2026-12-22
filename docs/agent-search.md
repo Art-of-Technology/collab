@@ -114,15 +114,20 @@ On create and update, handlers look up the current row using the event's
 Note ID and workspace. Single and bulk writers recheck eligibility and the
 source version before embedding, before each upsert attempt and after Qdrant
 processes the request. If the Note is now ineligible or a newer revision exists,
-the writer requests removal of the superseded revision.
+the writer requests removal of the old revision without waiting for a
+replacement.
 
-Qdrant compares each point's ID and update time before replacing it. An
-older write cannot overwrite a newer point. A retry with the same timestamp
-or a refresh of an undated legacy point must also match the workspace.
-Bulk sync reads back each batch and counts a Note in `stats.contexts.synced`
-only if the stored point ID, source ID, workspace and update time match the
-current Note. A skipped conditional write adds no error. If the read fails,
-each remaining Note in that batch adds one error.
+Qdrant skips a Note write if the point with the same ID has a later ISO
+`updatedAt` timestamp, even in another workspace. A retry with the same
+timestamp or a refresh of a legacy point with a missing or empty `updatedAt`
+requires a workspace match.
+
+Bulk sync reads back the points for Notes that pass the post-write check.
+`stats.contexts.synced` counts a Note only if the stored point ID, source ID,
+workspace and update time match the current Note. A skipped conditional
+write adds no error. A failed upsert or read adds one error to
+`stats.contexts.errors` per Note in that request. Each failed removal adds
+one error separately.
 
 On a deletion event, or when an update or a pre-write check finds no eligible
 row, cleanup first reads the stored point's `updatedAt`. It stops if the point
@@ -131,9 +136,8 @@ in that workspace.
 
 Each Note deletion uses one Qdrant filter matching the point ID, `workspaceId`
 and `updatedAt`. If the lookup found no `updatedAt`, the field must still be
-empty at deletion. Single writes retry transient failures during post-write
-cleanup. Bulk sync counts failed writes and failed removals separately in
-`stats.contexts.errors`.
+empty at deletion. Single writes retry transient upsert and post-write
+cleanup failures.
 
 Moving a folder to Trash or reaching an expiry time emits no Note event, so
 neither change alone triggers cleanup. CLB-393 retires these legacy handlers
@@ -143,9 +147,9 @@ Single and bulk writes for issues, Notes and issue activity include only
 identifiers (including issue keys), record type, embedding model and dates
 in Qdrant point payloads. Eligible titles, descriptions, Note bodies and
 activity details go to the configured embedding service and never enter the
-payload. This guard does not activate services or rewrite historical points,
-which may still contain source text. Agent search checks current access in
-PostgreSQL before returning a result.
+payload. This change activates no services and runs no backfill. Historical
+points may retain source text until a writer replaces or deletes them.
+Agent search checks current access in PostgreSQL before returning a result.
 
 ## Semantic readiness
 
