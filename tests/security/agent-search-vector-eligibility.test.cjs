@@ -394,6 +394,7 @@ for (const bulk of [false, true]) {
           if (lost) throw new Error('fetch failed');
         };
         if (bulk) assert.deepEqual({ ...await sync.batchSyncContextsToQdrant([note]) }, { synced: 0, errors: lost ? 1 : 0 });
+        else if (lost) await assert.rejects(sync.syncContextToQdrant(note), /fetch failed/);
         else await sync.syncContextToQdrant(note);
         assert.deepEqual(deleted, [writes[0].payload.writeId]);
         if (state === 'republished') {
@@ -410,7 +411,7 @@ for (const bulk of [false, true]) {
   test(`A ${kind} write reports the original failure when post-write reads keep timing out`, async () => {
     const rows = bulk ? [note, { ...note, id: 'other' }] : [note];
     let attempts = 0;
-    const { sync, qdrantClient, writes, sent } = fixture({ note: {
+    const { sync, qdrantClient, writes, sent, vectors } = fixture({ note: {
       findMany: async () => {
         if (!writes.length) return rows;
         attempts++;
@@ -425,6 +426,7 @@ for (const bulk of [false, true]) {
     if (bulk) assert.deepEqual({ ...await sync.batchSyncContextsToQdrant(rows) }, { synced: 0, errors: 2 });
     else await assert.rejects(sync.syncContextToQdrant(note), /fetch failed/);
     assert.equal(attempts, 3);
+    assert.equal(vectors.size, 0);
     assert.equal(writes.length, rows.length);
     assert.equal(sent.length, rows.length);
   });
@@ -433,7 +435,7 @@ test('An acknowledged write reports the Prisma read error after only the permitt
   for (const [code, attempts] of [['P1017', 3], ['P2025', 1]]) {
     const failure = Object.assign(new Error('PostgreSQL read error'), { code });
     let reads = 0;
-    const { sync, writes, sent } = fixture({ note: {
+    const { sync, writes, sent, vectors } = fixture({ note: {
       findMany: async () => {
         if (!writes.length) return [note];
         reads++;
@@ -442,8 +444,100 @@ test('An acknowledged write reports the Prisma read error after only the permitt
     } });
     await assert.rejects(sync.syncContextToQdrant(note), error => error === failure);
     assert.equal(reads, attempts);
+    assert.equal(vectors.size, 0);
     assert.equal(writes.length, 1);
     assert.equal(sent.length, 1);
+  }
+});
+for (const lost of [false, true]) {
+  test(`Unverified ${lost ? 'unacknowledged' : 'acknowledged'} Note writes remove only their own points`, async () => {
+    const rows = [note, { ...note, id: 'replaced' }, { ...note, id: 'blocked' }];
+    let reads = 0;
+    const { sync, qdrantClient, writes, sent, vectors } = fixture({ note: {
+      findMany: async () => {
+        if (!writes.length) return rows;
+        reads++;
+        throw new Error('PostgreSQL timeout');
+      },
+    } });
+    const save = qdrantClient.upsert, remove = qdrantClient.delete;
+    const replaced = sync.cuidToUuid('replaced'), blocked = sync.cuidToUuid('blocked');
+    qdrantClient.upsert = async (...args) => {
+      await save(...args);
+      const old = vectors.get(replaced);
+      vectors.set(replaced, { ...old, payload: { ...old.payload, writeId: 'new-write' } });
+      if (lost) throw new Error('fetch failed');
+    };
+    qdrantClient.delete = async (collection, request) => {
+      if (request.filter.must.some(c => c.has_id?.includes(blocked))) throw new Error('delete rejected');
+      await remove(collection, request);
+    };
+    assert.deepEqual({ ...await sync.batchSyncContextsToQdrant(rows) }, { synced: 0, errors: 4 });
+    assert.equal(vectors.has(sync.cuidToUuid(note.id)), false);
+    assert.equal(vectors.get(replaced)?.payload.writeId, 'new-write');
+    assert.equal(vectors.has(blocked), true);
+    assert.equal(reads, 3);
+    assert.equal(sent.length, rows.length);
+    assert.equal(writes.length, rows.length);
+  });
+}
+test('A lost single reply needs a confirmed retry to clear the original error', async () => {
+  for (const result of ['published', 'revoked on retry', 'cleanup failed']) {
+    let row = note;
+    const { sync, qdrantClient, writes, sent, vectors } = fixture({ note: {
+      findMany: async () => row ? [row] : [],
+      findFirst: async () => row,
+    } });
+    const lost = new Error('fetch failed');
+    const save = qdrantClient.upsert, read = qdrantClient.retrieve;
+    qdrantClient.upsert = async (...args) => {
+      await save(...args);
+      if (writes.length > 1) return;
+      if (result === 'cleanup failed') row = { ...note, title: 'Revised' };
+      throw lost;
+    };
+    qdrantClient.retrieve = async (...args) => {
+      if (writes.length && result === 'revoked on retry') row = null;
+      return read(...args);
+    };
+    if (result === 'cleanup failed') qdrantClient.delete = async () => { throw new Error('delete rejected'); };
+    if (result === 'published') await sync.syncContextToQdrant(note);
+    else await assert.rejects(sync.syncContextToQdrant(note), error => error === lost);
+    assert.equal(sent.length, 1);
+    assert.equal(writes.length, result === 'published' ? 2 : 1);
+    assert.equal(vectors.size, result === 'revoked on retry' ? 0 : 1);
+  }
+});
+test('Edits during backoff remove only the pending write, even after a contested retry', async () => {
+  for (const stage of ['first', 'second', 'contested']) for (const replaced of [false, true]) {
+    let row = note, calls = 0, failures = 0;
+    const { sync, qdrantClient, writes, sent, vectors } = fixture({ note: {
+      findMany: async () => [row],
+      findFirst: async () => row,
+    } });
+    const save = qdrantClient.upsert, read = qdrantClient.retrieve;
+    const id = sync.cuidToUuid(note.id);
+    qdrantClient.upsert = async (...args) => {
+      if (++calls === 1 && stage === 'contested') return;
+      if (!failures++) await save(...args);
+      throw new Error('fetch failed');
+    };
+    qdrantClient.retrieve = async (...args) => {
+      const prior = await read(...args);
+      if (failures === (stage === 'second' ? 2 : 1)) {
+        row = { ...note, title: 'Same timestamp edit' };
+        if (replaced) {
+          const point = vectors.get(id);
+          vectors.set(id, { ...point, payload: { ...point.payload, writeId: 'replacement' } });
+        }
+      }
+      return prior;
+    };
+    await assert.rejects(sync.syncContextToQdrant(note), /fetch failed/);
+    assert.equal(vectors.get(id)?.payload.writeId, replaced ? 'replacement' : undefined);
+    assert.equal(sent.length, 1);
+    assert.equal(writes.length, 1);
+    assert.equal(calls, stage === 'first' ? 1 : 2);
   }
 });
 test('A failed bulk write counts only failed operations after successful cleanup', async () => {
@@ -539,7 +633,7 @@ test('An existing upsert retry rechecks the Note after access changes', async ()
     await event('context.updated', { id: note.id }, null);
     throw new Error('fetch failed');
   };
-  await sync.syncContextToQdrant(note);
+  await assert.rejects(sync.syncContextToQdrant(note), /fetch failed/);
   assert.equal(attempts, 1);
   assert.equal(sent.length, 1);
 });

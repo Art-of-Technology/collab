@@ -121,8 +121,10 @@ the same post-write check and scoped cleanup before retrying or reporting
 an error. If this PostgreSQL check times out or returns a recognized
 transient Prisma error, the writer retries only the read, keeping the
 original `writeId` for up to three attempts in total. If the check cannot
-complete, a single write reports the original upsert error, or the read
-error if Qdrant acknowledged the write.
+complete, the writer tries to remove only that attempt's unverified
+points. A valid Note can then be missing until the next sync. A single
+write reports the original upsert error, or the read error if Qdrant
+acknowledged the write.
 
 Qdrant skips a Note write if the point with the same ID has a later ISO
 `updatedAt` timestamp, even in another workspace. Refreshing a legacy point
@@ -159,7 +161,13 @@ Each Note deletion matches the point ID, `workspaceId`, `updatedAt` and
 `writeId`. Fields missing on a legacy point must still be empty at deletion.
 If the post-write check finds a stale or ineligible Note, cleanup targets
 that attempt's write ID so a replacement with the same timestamp survives.
-Single writes reuse the embedding when retrying a transient upsert failure.
+
+Single writes reuse the embedding and remember their write IDs across
+retries. If the Note changes during the wait, cleanup can remove a previous
+attempt even when both edits share a timestamp. A replacement from another
+writer stays intact. A single write clears a previous failure only after a
+retry confirms a current point. A skipped retry or a failed cleanup
+preserves the original write error.
 If a Note deletion fails temporarily, cleanup retries the same deletion
 without repeating the write.
 

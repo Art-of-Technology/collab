@@ -187,12 +187,16 @@ async function upsertNotes(
   notes: EmbeddedNote[],
   onCleanupError: (error: unknown, count?: number) => void,
   onWriteError?: (error: unknown, count: number) => void,
+  singleWrites?: Set<string>,
   retry = true,
 ): Promise<number> {
   let attempted = notes.length;
   try {
     // Read before the database recheck. Two different edits can share both version and millisecond.
     const prior = await storedNotes(notes);
+    // A same-time edit can arrive during backoff. Only this call's earlier writes are ours to remove.
+    const storedId = singleWrites?.size ? prior.get(cuidToUuid(notes[0].id))?.writeId : undefined;
+    const previous = typeof storedId === 'string' && singleWrites?.has(storedId) ? storedId : undefined;
     const writeId = crypto.randomUUID();
     const remaining = await withCurrentNotes(notes, async current => {
       attempted = current.length;
@@ -246,12 +250,18 @@ async function upsertNotes(
               throw error;
             }));
       } catch {
+        // If we cannot verify access, discard only points stamped by this attempt.
+        await Promise.all(current.map(note => note.workspaceId
+          ? removeFromQdrant(note.id, note.workspaceId, { writeId, updatedAt: note.updatedAt })
+            .catch(reason => onCleanupError(reason))
+          : undefined));
         onCleanupError(failure ? failure.error : readError, current.length);
         return [];
       }
+      if (valid.length) singleWrites?.add(writeId);
       if (failure) throw failure.error;
       return valid;
-    }, { onRemovalError: onCleanupError });
+    }, { writeId: previous, onRemovalError: onCleanupError });
     attempted = remaining.length;
     if (!attempted) return 0;
     const stored = await storedNotes(remaining);
@@ -267,7 +277,7 @@ async function upsertNotes(
       }
     }
     // Recheck only a contested edit. A newer point or another workspace must stay untouched.
-    if (retry && collisions.length) synced += await upsertNotes(collisions, onCleanupError, onWriteError, false);
+    if (retry && collisions.length) synced += await upsertNotes(collisions, onCleanupError, onWriteError, singleWrites, false);
     return synced;
   } catch (error) {
     if (!onWriteError) throw error;
@@ -286,7 +296,16 @@ export async function syncContextToQdrant(context: VectorNote): Promise<void> {
       ? await embeddingService.embed(text)
       : new Array(DEFAULT_DIMENSIONS).fill(0);
     let failedCleanup: { error: unknown } | undefined;
-    await withQdrantRetry(() => upsertNotes([{ ...note, vector }], error => { failedCleanup = { error }; }));
+    let failedWrite: { error: unknown } | undefined;
+    const singleWrites = new Set<string>();
+    const synced = await withQdrantRetry(() => upsertNotes(
+      [{ ...note, vector }],
+      error => { failedCleanup = { error }; },
+      error => { failedWrite ??= { error }; throw error; },
+      singleWrites,
+    )).catch(error => { throw failedWrite ? failedWrite.error : error; });
+    // A retry that skipped a superseded Note did not confirm the failed write.
+    if (!synced && failedWrite) throw failedWrite.error;
     if (failedCleanup) throw failedCleanup.error;
   });
 }
