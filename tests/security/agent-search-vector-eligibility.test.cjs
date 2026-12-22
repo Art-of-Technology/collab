@@ -355,31 +355,73 @@ test('A current bulk edit retries a conditional write overtaken in the same mill
   assert.deepEqual(vectors.get(sync.cuidToUuid(note.id))?.vector, [0, 1, 0]);
 });
 for (const bulk of [false, true]) {
-  test(`A lost ${bulk ? 'bulk' : 'single'} write response still cleans up a superseded Note`, async () => {
-    for (const state of ['private', 'pending', 'republished']) {
-      let row = note;
-      const { sync, vectors, qdrantClient, writes, sent } = fixture({ note: {
-        findMany: async () => row ? [row] : [], findFirst: async () => row,
-      } });
-      const save = qdrantClient.upsert;
-      qdrantClient.upsert = async (...args) => {
-        await save(...args);
-        row = state === 'private' ? null : { ...note, title: 'Revised' };
-        qdrantClient.upsert = save;
-        if (state === 'republished') await sync.syncContextToQdrant(row);
-        throw new Error('fetch failed');
-      };
-      if (bulk) assert.deepEqual({ ...await sync.batchSyncContextsToQdrant([note]) }, { synced: 0, errors: 1 });
-      else await sync.syncContextToQdrant(note);
-      if (state === 'republished') {
-        assert.equal(writes.length, 2);
-        assert.equal(vectors.get(sync.cuidToUuid(note.id))?.payload.writeId, writes[1].payload.writeId);
-      } else {
-        assert.equal(writes.length, 1);
-        assert.equal(vectors.size, 0);
+  const kind = bulk ? 'bulk' : 'single';
+  for (const [scenario, lost, timeout] of [
+    [`A lost ${kind} write response`, true, false],
+    [`A lost ${kind} write response followed by a read timeout`, true, true],
+    [`An acknowledged ${kind} write followed by a read timeout`, false, true],
+  ]) {
+    test(`${scenario} still cleans up a superseded Note`, async () => {
+      for (const state of ['private', 'pending', 'republished']) {
+        let row = note, failRead = false;
+        const { sync, vectors, qdrantClient, writes, sent } = fixture({ note: {
+          findMany: async () => {
+            if (failRead) {
+              failRead = false;
+              throw new Error('PostgreSQL timeout');
+            }
+            return row ? [row] : [];
+          },
+          findFirst: async () => row,
+        } });
+        const save = qdrantClient.upsert, remove = qdrantClient.delete;
+        const deleted = [];
+        qdrantClient.delete = async (collection, request) => {
+          deleted.push(request.filter.must.find(c => c.key === 'writeId')?.match.value);
+          return remove(collection, request);
+        };
+        qdrantClient.upsert = async (...args) => {
+          await save(...args);
+          row = state === 'private' ? null : { ...note, title: 'Revised' };
+          qdrantClient.upsert = save;
+          if (state === 'republished') await sync.syncContextToQdrant(row);
+          failRead = timeout;
+          if (lost) throw new Error('fetch failed');
+        };
+        if (bulk) assert.deepEqual({ ...await sync.batchSyncContextsToQdrant([note]) }, { synced: 0, errors: lost ? 1 : 0 });
+        else await sync.syncContextToQdrant(note);
+        assert.deepEqual(deleted, [writes[0].payload.writeId]);
+        if (state === 'republished') {
+          assert.equal(writes.length, 2);
+          assert.equal(vectors.get(sync.cuidToUuid(note.id))?.payload.writeId, writes[1].payload.writeId);
+        } else {
+          assert.equal(writes.length, 1);
+          assert.equal(vectors.size, 0);
+        }
+        assert.equal(sent.length, writes.length);
       }
-      assert.equal(sent.length, writes.length);
-    }
+    });
+  }
+  test(`A ${kind} write reports the original failure when post-write reads keep timing out`, async () => {
+    const rows = bulk ? [note, { ...note, id: 'other' }] : [note];
+    let attempts = 0;
+    const { sync, qdrantClient, writes, sent } = fixture({ note: {
+      findMany: async () => {
+        if (!writes.length) return rows;
+        attempts++;
+        throw new Error('PostgreSQL timeout');
+      },
+    } });
+    const save = qdrantClient.upsert;
+    qdrantClient.upsert = async (...args) => {
+      await save(...args);
+      throw new Error('fetch failed');
+    };
+    if (bulk) assert.deepEqual({ ...await sync.batchSyncContextsToQdrant(rows) }, { synced: 0, errors: 2 });
+    else await assert.rejects(sync.syncContextToQdrant(note), /fetch failed/);
+    assert.equal(attempts, 3);
+    assert.equal(writes.length, rows.length);
+    assert.equal(sent.length, rows.length);
   });
 }
 test('A failed bulk write counts only failed operations after successful cleanup', async () => {

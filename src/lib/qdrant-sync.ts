@@ -184,7 +184,7 @@ async function storedNotes(notes: EmbeddedNote[]) {
 
 async function upsertNotes(
   notes: EmbeddedNote[],
-  onRemovalError: (error: unknown) => void,
+  onCleanupError: (error: unknown, count?: number) => void,
   onWriteError?: (error: unknown, count: number) => void,
   retry = true,
 ): Promise<number> {
@@ -234,10 +234,17 @@ async function upsertNotes(
         })),
       }).then(() => null, (error: unknown) => ({ error }));
       // Qdrant can store the point even when its response never arrives.
-      const valid = await withCurrentNotes(current, async rows => rows, { writeId, onRemovalError });
+      let valid: EmbeddedNote[];
+      try {
+        valid = await withQdrantRetry(() =>
+          withCurrentNotes(current, async rows => rows, { writeId, onRemovalError: onCleanupError }));
+      } catch (error) {
+        onCleanupError(failure ? failure.error : error, current.length);
+        return [];
+      }
       if (failure) throw failure.error;
       return valid;
-    }, { onRemovalError });
+    }, { onRemovalError: onCleanupError });
     attempted = remaining.length;
     if (!attempted) return 0;
     const stored = await storedNotes(remaining);
@@ -253,7 +260,7 @@ async function upsertNotes(
       }
     }
     // Recheck only a contested edit. A newer point or another workspace must stay untouched.
-    if (retry && collisions.length) synced += await upsertNotes(collisions, onRemovalError, onWriteError, false);
+    if (retry && collisions.length) synced += await upsertNotes(collisions, onCleanupError, onWriteError, false);
     return synced;
   } catch (error) {
     if (!onWriteError) throw error;
@@ -271,9 +278,9 @@ export async function syncContextToQdrant(context: VectorNote): Promise<void> {
     const vector = embeddingService
       ? await embeddingService.embed(text)
       : new Array(DEFAULT_DIMENSIONS).fill(0);
-    let failedRemoval: { error: unknown } | undefined;
-    await withQdrantRetry(() => upsertNotes([{ ...note, vector }], error => { failedRemoval = { error }; }));
-    if (failedRemoval) throw failedRemoval.error;
+    let failedCleanup: { error: unknown } | undefined;
+    await withQdrantRetry(() => upsertNotes([{ ...note, vector }], error => { failedCleanup = { error }; }));
+    if (failedCleanup) throw failedCleanup.error;
   });
 }
 
