@@ -354,6 +354,34 @@ test('A current bulk edit retries a conditional write overtaken in the same mill
   assert.deepEqual({ ...result }, { synced: 1, errors: 0 });
   assert.deepEqual(vectors.get(sync.cuidToUuid(note.id))?.vector, [0, 1, 0]);
 });
+for (const bulk of [false, true]) {
+  test(`A lost ${bulk ? 'bulk' : 'single'} write response still cleans up a superseded Note`, async () => {
+    for (const state of ['private', 'pending', 'republished']) {
+      let row = note;
+      const { sync, vectors, qdrantClient, writes, sent } = fixture({ note: {
+        findMany: async () => row ? [row] : [], findFirst: async () => row,
+      } });
+      const save = qdrantClient.upsert;
+      qdrantClient.upsert = async (...args) => {
+        await save(...args);
+        row = state === 'private' ? null : { ...note, title: 'Revised' };
+        qdrantClient.upsert = save;
+        if (state === 'republished') await sync.syncContextToQdrant(row);
+        throw new Error('fetch failed');
+      };
+      if (bulk) assert.deepEqual({ ...await sync.batchSyncContextsToQdrant([note]) }, { synced: 0, errors: 1 });
+      else await sync.syncContextToQdrant(note);
+      if (state === 'republished') {
+        assert.equal(writes.length, 2);
+        assert.equal(vectors.get(sync.cuidToUuid(note.id))?.payload.writeId, writes[1].payload.writeId);
+      } else {
+        assert.equal(writes.length, 1);
+        assert.equal(vectors.size, 0);
+      }
+      assert.equal(sent.length, writes.length);
+    }
+  });
+}
 test('A failed bulk write counts only failed operations after successful cleanup', async () => {
   let rows = [note, { ...note, id: 'other' }];
   const { sync, embedding, qdrantClient, vectors } = fixture({ note: {

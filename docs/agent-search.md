@@ -113,8 +113,10 @@ pair on each page. Making an earlier Note private cannot shift the next page.
 On create and update, handlers look up the current row using the event's
 Note ID and workspace. Single and bulk writers recheck eligibility and
 compare the workspace, version, `updatedAt`, title and content with PostgreSQL
-before embedding, before each upsert and after Qdrant acknowledges it.
-Writers skip Notes that fail either check before the write.
+before embedding and before and after each upsert attempt. Writers skip
+Notes that fail either check before the write. Qdrant can store a point
+even if the reply never arrives. A failed attempt therefore uses the same
+post-write check and scoped cleanup before retrying or reporting the error.
 
 Qdrant skips a Note write if the point with the same ID has a later ISO
 `updatedAt` timestamp, even in another workspace. Refreshing a legacy point

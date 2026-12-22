@@ -196,7 +196,7 @@ async function upsertNotes(
     const remaining = await withCurrentNotes(notes, async current => {
       attempted = current.length;
       if (!attempted) return [];
-      await qdrantClient.upsert(COLLECTION_NAME, {
+      const failure = await qdrantClient.upsert(COLLECTION_NAME, {
         wait: true,
         // Compare the stored revision atomically for each ID so a late write cannot replace a newer one.
         update_filter: { should: current.map(note => ({
@@ -232,9 +232,11 @@ async function upsertNotes(
             updatedAt: note.updatedAt.toISOString(),
           },
         })),
-      });
-      // A revocation can finish deleting the point while this write is in flight.
-      return withCurrentNotes(current, async rows => rows, { writeId, onRemovalError });
+      }).then(() => null, (error: unknown) => ({ error }));
+      // Qdrant can store the point even when its response never arrives.
+      const valid = await withCurrentNotes(current, async rows => rows, { writeId, onRemovalError });
+      if (failure) throw failure.error;
+      return valid;
     }, { onRemovalError });
     attempted = remaining.length;
     if (!attempted) return 0;
