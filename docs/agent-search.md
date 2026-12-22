@@ -159,17 +159,17 @@ stored timestamp.
 
 Each Note deletion matches the point ID, `workspaceId`, `updatedAt` and
 `writeId`. Fields missing on a legacy point must still be empty at deletion.
-If the post-write check finds a stale or ineligible Note, cleanup targets
-that attempt's write ID so a replacement with the same timestamp survives.
+If the post-write check finds a stale or ineligible Note, bulk cleanup
+matches that upsert's write ID. A single write reuses its embedding and
+records each write ID at dispatch, including contested retries. Cleanup
+can then match an earlier attempt if the last retry never reached Qdrant.
+A replacement from another writer survives even at the same timestamp.
 
-Single writes reuse the embedding and remember their write IDs across
-retries. If the Note changes during the wait, cleanup can remove a previous
-attempt even when both edits share a timestamp. A replacement from another
-writer stays intact. A single write clears a previous failure only after a
-retry confirms a current point. A skipped retry or a failed cleanup
-preserves the original write error.
-If a Note deletion fails temporarily, cleanup retries the same deletion
-without repeating the write.
+A single write clears a previous failure only after a retry confirms a
+current point. A skipped retry or failed cleanup preserves the original
+write error. Cleanup retries a temporary deletion failure without repeating
+the write. If cleanup also fails, the single writer logs
+`Qdrant Note cleanup failed` without Note data or the provider's error message.
 
 Moving a folder to Trash or reaching an expiry time emits no Note event, so
 neither change alone triggers cleanup. CLB-393 retires these legacy handlers

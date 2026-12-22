@@ -133,7 +133,7 @@ type EmbeddedNote = VectorNote & { vector: number[] };
 async function withCurrentNotes<T extends VectorNote, R>(
   notes: T[],
   send: (current: T[]) => Promise<R>,
-  { writeId, onRemovalError }: { writeId?: string; onRemovalError?: (error: unknown) => void } = {},
+  { writeIds, onRemovalError }: { writeIds?: string[]; onRemovalError?: (error: unknown) => void } = {},
 ) {
   const { prisma } = await import('./prisma');
   const { canEmbedNote, vectorNotes } = await import('./agent-search-scope');
@@ -156,8 +156,8 @@ async function withCurrentNotes<T extends VectorNote, R>(
       && note.version === row.version && note.updatedAt.getTime() === row.updatedAt.getTime()
       && note.title === row.title && note.content === row.content) {
       eligible.push({ ...note, ...row });
-    } else if (note.workspaceId && (!allowed || writeId || note.updatedAt < row.updatedAt)) {
-      const written = writeId ? { writeId, updatedAt: note.updatedAt } : undefined;
+    } else if (note.workspaceId && (!allowed || writeIds || note.updatedAt < row.updatedAt)) {
+      const written = writeIds ? { writeIds, updatedAt: note.updatedAt } : undefined;
       removals.push(removeFromQdrant(note.id, note.workspaceId, written));
     }
   }
@@ -185,8 +185,8 @@ async function storedNotes(notes: EmbeddedNote[]) {
 
 async function upsertNotes(
   notes: EmbeddedNote[],
-  onCleanupError: (error: unknown, count?: number) => void,
-  onWriteError?: (error: unknown, count: number) => void,
+  onRemovalError: (error: unknown) => void,
+  onWriteError: (error: unknown, count: number, canRetry: boolean) => void,
   singleWrites?: Set<string>,
   retry = true,
 ): Promise<number> {
@@ -196,11 +196,12 @@ async function upsertNotes(
     const prior = await storedNotes(notes);
     // A same-time edit can arrive during backoff. Only this call's earlier writes are ours to remove.
     const storedId = singleWrites?.size ? prior.get(cuidToUuid(notes[0].id))?.writeId : undefined;
-    const previous = typeof storedId === 'string' && singleWrites?.has(storedId) ? storedId : undefined;
+    const previous = typeof storedId === 'string' && singleWrites?.has(storedId) ? [storedId] : undefined;
     const writeId = crypto.randomUUID();
     const remaining = await withCurrentNotes(notes, async current => {
       attempted = current.length;
       if (!attempted) return [];
+      singleWrites?.add(writeId);
       const failure = await qdrantClient.upsert(COLLECTION_NAME, {
         wait: true,
         // Compare the stored revision atomically for each ID so a late write cannot replace a newer one.
@@ -239,11 +240,12 @@ async function upsertNotes(
         })),
       }).then(() => null, (error: unknown) => ({ error }));
       // Qdrant can store the point even when its response never arrives.
+      const writeIds = singleWrites ? [...singleWrites] : [writeId];
       let valid: EmbeddedNote[];
       let readError: unknown;
       try {
         valid = await withQdrantRetry(() =>
-          withCurrentNotes(current, async rows => rows, { writeId, onRemovalError: onCleanupError })
+          withCurrentNotes(current, async rows => rows, { writeIds, onRemovalError })
             .catch((error: unknown) => {
               readError = error;
               if (authErrorDiagnostics(error).transient) throw new Error('PostgreSQL fetch failed');
@@ -252,16 +254,15 @@ async function upsertNotes(
       } catch {
         // If we cannot verify access, discard only points stamped by this attempt.
         await Promise.all(current.map(note => note.workspaceId
-          ? removeFromQdrant(note.id, note.workspaceId, { writeId, updatedAt: note.updatedAt })
-            .catch(reason => onCleanupError(reason))
+          ? removeFromQdrant(note.id, note.workspaceId, { writeIds: [writeId], updatedAt: note.updatedAt })
+            .catch(onRemovalError)
           : undefined));
-        onCleanupError(failure ? failure.error : readError, current.length);
+        onWriteError(failure ? failure.error : readError, current.length, false);
         return [];
       }
-      if (valid.length) singleWrites?.add(writeId);
       if (failure) throw failure.error;
       return valid;
-    }, { writeId: previous, onRemovalError: onCleanupError });
+    }, { writeIds: previous, onRemovalError });
     attempted = remaining.length;
     if (!attempted) return 0;
     const stored = await storedNotes(remaining);
@@ -277,11 +278,10 @@ async function upsertNotes(
       }
     }
     // Recheck only a contested edit. A newer point or another workspace must stay untouched.
-    if (retry && collisions.length) synced += await upsertNotes(collisions, onCleanupError, onWriteError, singleWrites, false);
+    if (retry && collisions.length) synced += await upsertNotes(collisions, onRemovalError, onWriteError, singleWrites, false);
     return synced;
   } catch (error) {
-    if (!onWriteError) throw error;
-    onWriteError(error, attempted);
+    onWriteError(error, attempted, true);
     return 0;
   }
 }
@@ -300,8 +300,14 @@ export async function syncContextToQdrant(context: VectorNote): Promise<void> {
     const singleWrites = new Set<string>();
     const synced = await withQdrantRetry(() => upsertNotes(
       [{ ...note, vector }],
-      error => { failedCleanup = { error }; },
-      error => { failedWrite ??= { error }; throw error; },
+      error => {
+        console.error('Qdrant Note cleanup failed');
+        failedCleanup ??= { error };
+      },
+      (error, _count, canRetry) => {
+        failedWrite ??= { error };
+        if (canRetry) throw error;
+      },
       singleWrites,
     )).catch(error => { throw failedWrite ? failedWrite.error : error; });
     // A retry that skipped a superseded Note did not confirm the failed write.
@@ -367,7 +373,7 @@ export async function syncIssueActivityToQdrant(activity: {
 // ---------------------------------------------------------------------------
 
 export async function removeFromQdrant(
-  id: string, noteWorkspaceId?: string, written?: { updatedAt: Date; writeId: string },
+  id: string, noteWorkspaceId?: string, written?: { updatedAt: Date; writeIds: string[] },
 ): Promise<void> {
   await ensureCollection();
   if (noteWorkspaceId === undefined) {
@@ -381,7 +387,7 @@ export async function removeFromQdrant(
 
   const ids = [cuidToUuid(id)];
   let revision: unknown = written?.updatedAt.toISOString();
-  let writeId: unknown = written?.writeId;
+  let writeId: unknown;
   if (!written) {
     const [point] = await withQdrantRetry(() => qdrantClient.retrieve(COLLECTION_NAME, {
       ids, with_payload: ['updatedAt', 'writeId'], with_vector: false,
@@ -399,7 +405,7 @@ export async function removeFromQdrant(
     wait: true,
     filter: { must: [
       { has_id: ids },
-      sameWrite(writeId),
+      written ? { key: 'writeId', match: { any: written.writeIds } } : sameWrite(writeId),
       { key: 'workspaceId', match: { value: noteWorkspaceId } },
       typeof revision === 'string' ? { key: 'updatedAt', match: { value: revision } } : { is_empty: { key: 'updatedAt' } },
     ] },
