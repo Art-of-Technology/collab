@@ -1,4 +1,7 @@
 import { eventBus } from './event-bus';
+import type { WebhookEvent } from './webhooks';
+import { prisma } from './prisma';
+import { vectorNotes } from './agent-search-scope';
 import { syncIssueToQdrant, syncContextToQdrant, removeFromQdrant } from './qdrant-sync';
 
 /**
@@ -56,31 +59,21 @@ export function registerQdrantListeners(): void {
 
   // ---- Context (note) events ----------------------------------------------
 
-  eventBus.on('context.created', async (event) => {
+  async function syncNote(event: WebhookEvent) {
+    const id = event.data.context?.id;
+    if (typeof id !== 'string' || !id || !event.workspace.id) return;
     try {
-      const { context } = event.data;
-      await syncContextToQdrant({
-        ...context,
-        workspaceId: event.workspace.id,
-      });
-      console.log(`🔄 Synced context to Qdrant: ${context.id}`);
-    } catch (error: any) {
-      console.error('Failed to sync context to Qdrant:', error.message);
+      // Events can be stale and omit isEncrypted. Only send content from a fresh, eligible row.
+      const { where, select } = vectorNotes(event.workspace.id);
+      const note = await prisma.note.findFirst({ where: { ...where, id }, select });
+      if (note) await syncContextToQdrant({ ...note, workspaceId: event.workspace.id });
+      else if (event.type === 'context.updated') await removeFromQdrant(id);
+    } catch {
+      console.error('Failed to sync Note to Qdrant', id);
     }
-  });
-
-  eventBus.on('context.updated', async (event) => {
-    try {
-      const { context } = event.data;
-      await syncContextToQdrant({
-        ...context,
-        workspaceId: event.workspace.id,
-      });
-      console.log(`🔄 Updated context in Qdrant: ${context.id}`);
-    } catch (error: any) {
-      console.error('Failed to update context in Qdrant:', error.message);
-    }
-  });
+  }
+  eventBus.on('context.created', syncNote);
+  eventBus.on('context.updated', syncNote);
 
   eventBus.on('context.deleted', async (event) => {
     try {

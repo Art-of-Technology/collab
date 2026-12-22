@@ -153,6 +153,9 @@ test('all six index producers stamp the actual embedding model, but zero-vector 
     const points = [];
     const model = 'configured-fixture-model';
     const sync = load('src/lib/qdrant-sync.ts', {
+      './agent-search-scope': load('src/lib/agent-search-scope.ts', {
+        '@/lib/issue-finder': {}, '@/lib/secrets/access': {}, '@/lib/oauth-scopes': {}, './agent-search-query': {},
+      }),
       crypto: { default: crypto }, './qdrant-client': {
         qdrantClient: { getCollections: async () => ({ collections: [{ name: 'collab_context' }] }),
           upsert: async (_, request) => points.push(...request.points) },
@@ -162,7 +165,8 @@ test('all six index producers stamp the actual embedding model, but zero-vector 
       } : null },
     }, { process: { env: { EMBEDDING_DIMENSIONS: '3' } }, console });
     const issue = { id: 'issue', title: 'Access issue', workspaceId: 'w', updatedAt: date };
-    const note = { id: 'note', title: 'Guide', content: 'Access instructions', workspaceId: 'w', updatedAt: date };
+    const note = { id: 'note', title: 'Guide', content: 'Access instructions', workspaceId: 'w', updatedAt: date,
+      type: 'GENERAL', scope: 'WORKSPACE', isEncrypted: false };
     const activity = { id: 'activity', action: 'UPDATED', itemId: 'issue', workspaceId: 'w', createdAt: date };
     await sync.syncIssueToQdrant(issue); await sync.syncContextToQdrant(note); await sync.syncIssueActivityToQdrant(activity);
     await sync.batchSyncIssuesToQdrant([issue]); await sync.batchSyncContextsToQdrant([note]); await sync.batchSyncActivitiesToQdrant([activity]);

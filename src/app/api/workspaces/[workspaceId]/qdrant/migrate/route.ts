@@ -14,6 +14,7 @@ import { getServerSession } from '@/lib/request-session';
 import { authOptions } from '@/lib/auth-options';
 import { authMode } from '@/lib/gateway-identity';
 import { prisma } from '@/lib/prisma';
+import { vectorNotes } from '@/lib/agent-search-scope';
 import {
   batchSyncIssuesToQdrant,
   batchSyncContextsToQdrant,
@@ -215,25 +216,7 @@ export async function POST(
     let contextOffset = 0;
     while (true) {
       const contexts = await prisma.note.findMany({
-        where: {
-          workspaceId,
-          // Skip encrypted secret notes — their content is meaningless for embeddings
-          isEncrypted: false,
-        },
-        select: {
-          id: true,
-          title: true,
-          content: true,
-          type: true,
-          scope: true,
-          isAiContext: true,
-          aiContextPriority: true,
-          projectId: true,
-          workspaceId: true,
-          authorId: true,
-          createdAt: true,
-          updatedAt: true,
-        },
+        ...vectorNotes(workspaceId),
         orderBy: { createdAt: 'asc' },
         skip: contextOffset,
         take: DB_PAGE_SIZE,
@@ -350,7 +333,7 @@ export async function GET(
     const [issueCount, activityCount, contextCount] = await Promise.all([
       prisma.issue.count({ where: { workspaceId } }),
       prisma.issueActivity.count({ where: { workspaceId, itemId: { in: visibleIssues.map(issue => issue.id) } } }),
-      prisma.note.count({ where: { workspaceId, isEncrypted: false } }),
+      prisma.note.count({ where: vectorNotes(workspaceId).where }),
     ]);
 
     return NextResponse.json({

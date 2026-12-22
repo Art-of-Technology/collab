@@ -96,6 +96,20 @@ scope Notes are excluded from this collection endpoint. Project-only Notes use
 their project's workspace. Deleted, inaccessible and mismatched activity parents
 are excluded, even though activity records have no Issue foreign key.
 
+## Semantic index
+
+Keyword search and vector indexing share the same Note eligibility rules in
+`agent-search-scope.ts`. An eligible Note has scope `WORKSPACE`, `PROJECT` or
+`PUBLIC`, is explicitly unencrypted and has a type other than `ENV_VARS`,
+`API_KEYS` or `CREDENTIALS`. Bulk reads filter in PostgreSQL before fetching
+content. Event handlers look up the current row by ID and workspace. When an
+indexed Note loses eligibility, sync requests deletion of its point.
+
+A point's payload contains only identifiers, record type, embedding model and
+dates. Titles, descriptions, Note bodies and activity details stay out of the
+payload. Eligible text goes to the configured embedding service. Search checks
+current access in PostgreSQL before returning a result.
+
 ## Semantic readiness
 
 Both `QDRANT_URL` and `EMBEDDING_API_URL` must be configured. The existing optional

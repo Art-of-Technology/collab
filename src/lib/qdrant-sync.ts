@@ -105,12 +105,6 @@ export async function syncIssueToQdrant(issue: {
             type: 'issue',
             source_id: issue.id,
             embeddingModel: embeddingService?.model || null,
-            title: issue.title,
-            content: issue.description || '',
-            issueKey: issue.issueKey || '',
-            issueType: issue.type || '',
-            priority: issue.priority || '',
-            status: issue.status || '',
             statusId: issue.statusId || '',
             projectId: issue.projectId || '',
             workspaceId: issue.workspaceId,
@@ -135,6 +129,7 @@ export async function syncContextToQdrant(context: {
   content: string;
   type?: string;
   scope?: string;
+  isEncrypted?: boolean;
   isAiContext?: boolean;
   aiContextPriority?: number;
   projectId?: string | null;
@@ -145,6 +140,8 @@ export async function syncContextToQdrant(context: {
 }): Promise<void> {
   await ensureCollection();
 
+  const { canEmbedNote } = await import('./agent-search-scope');
+  if (!canEmbedNote(context)) return removeFromQdrant(context.id);
   const text = [context.title, context.content].filter(Boolean).join('\n\n');
   if (!text.trim()) return;
 
@@ -162,12 +159,6 @@ export async function syncContextToQdrant(context: {
             type: 'context',
             source_id: context.id,
             embeddingModel: embeddingService?.model || null,
-            title: context.title,
-            content: context.content,
-            contextType: context.type || 'GENERAL',
-            scope: context.scope || 'WORKSPACE',
-            isAiContext: context.isAiContext || false,
-            aiContextPriority: context.aiContextPriority || 0,
             projectId: context.projectId || '',
             workspaceId: context.workspaceId || '',
             authorId: context.authorId || '',
@@ -220,12 +211,7 @@ export async function syncIssueActivityToQdrant(activity: {
             type: 'issue_activity',
             source_id: activity.id,
             embeddingModel: embeddingService?.model || null,
-            action: activity.action,
             itemId: activity.itemId,
-            fieldName: activity.fieldName || '',
-            oldValue: activity.oldValue || '',
-            newValue: activity.newValue || '',
-            details: activity.details || '',
             workspaceId: activity.workspaceId,
             projectId: activity.projectId || '',
             userId: activity.userId || '',
@@ -311,12 +297,6 @@ export async function batchSyncIssuesToQdrant(
         type: 'issue' as const,
         source_id: issue.id,
         embeddingModel: embeddingService?.model || null,
-        title: issue.title,
-        content: issue.description || '',
-        issueKey: issue.issueKey || '',
-        issueType: issue.type || '',
-        priority: issue.priority || '',
-        status: issue.status || '',
         statusId: issue.statusId || '',
         projectId: issue.projectId || '',
         workspaceId: issue.workspaceId,
@@ -350,6 +330,7 @@ export async function batchSyncContextsToQdrant(
     content: string;
     type?: string;
     scope?: string;
+    isEncrypted?: boolean;
     isAiContext?: boolean;
     aiContextPriority?: number;
     projectId?: string | null;
@@ -363,8 +344,14 @@ export async function batchSyncContextsToQdrant(
   let synced = 0;
   let errors = 0;
 
+  const { canEmbedNote } = await import('./agent-search-scope');
   for (let i = 0; i < contexts.length; i += EMBED_BATCH_SIZE) {
-    const batch = contexts.slice(i, i + EMBED_BATCH_SIZE);
+    const batch = [];
+    for (const note of contexts.slice(i, i + EMBED_BATCH_SIZE)) {
+      if (canEmbedNote(note)) batch.push(note);
+      else await removeFromQdrant(note.id);
+    }
+    if (!batch.length) continue;
     const texts = batch.map((ctx) =>
       [ctx.title, ctx.content].filter(Boolean).join('\n\n')
     );
@@ -387,12 +374,6 @@ export async function batchSyncContextsToQdrant(
         type: 'context' as const,
         source_id: ctx.id,
         embeddingModel: embeddingService?.model || null,
-        title: ctx.title,
-        content: ctx.content,
-        contextType: ctx.type || 'GENERAL',
-        scope: ctx.scope || 'WORKSPACE',
-        isAiContext: ctx.isAiContext || false,
-        aiContextPriority: ctx.aiContextPriority || 0,
         projectId: ctx.projectId || '',
         workspaceId: ctx.workspaceId || '',
         authorId: ctx.authorId || '',
@@ -464,12 +445,7 @@ export async function batchSyncActivitiesToQdrant(
         type: 'issue_activity' as const,
         source_id: act.id,
         embeddingModel: embeddingService?.model || null,
-        action: act.action,
         itemId: act.itemId,
-        fieldName: act.fieldName || '',
-        oldValue: act.oldValue || '',
-        newValue: act.newValue || '',
-        details: act.details || '',
         workspaceId: act.workspaceId,
         projectId: act.projectId || '',
         userId: act.userId || '',

@@ -53,7 +53,35 @@ export type SearchScope = {
 /** The only scopes that open a search type. A type or caller missing here is denied. */
 const SCOPE_OF: Record<SearchType, string> = { issue: 'issues:read', note: 'context:read', activity: 'issues:read' };
 const PUBLIC_TYPE: Record<SearchSourceKind, SearchType> = { issue: 'issue', note: 'note', activity: 'activity', comment: 'activity', reply: 'activity', exitNote: 'activity' };
-const SECRET_NOTE_TYPES = ['ENV_VARS', 'API_KEYS', 'CREDENTIALS'] as const;
+/** Shared by keyword selection and vector producers. Access checks still apply on every read. */
+export const searchableNoteFields = {
+  scope: { in: ['WORKSPACE', 'PROJECT', 'PUBLIC'] },
+  type: { notIn: ['ENV_VARS', 'API_KEYS', 'CREDENTIALS'] },
+  isEncrypted: false,
+} satisfies Prisma.NoteWhereInput;
+
+/** Events may omit fields. Never infer that an unclassified Note is suitable for an external provider. */
+export function canEmbedNote(note: { scope?: string; type?: string; isEncrypted?: boolean }) {
+  return note.isEncrypted === searchableNoteFields.isEncrypted
+    && searchableNoteFields.scope.in.some(scope => scope === note.scope)
+    && typeof note.type === 'string' && note.type.length > 0
+    && !searchableNoteFields.type.notIn.some(type => type === note.type);
+}
+
+export function vectorNotes(workspaceId: string) {
+  return {
+    where: {
+      workspaceId, ...searchableNoteFields,
+      OR: [{ projectId: null }, { project: { workspaceId } }],
+      NOT: { folder: { deletedAt: { not: null } } },
+    },
+    select: {
+      id: true, title: true, content: true, scope: true, type: true, isEncrypted: true,
+      workspaceId: true, projectId: true, authorId: true, createdAt: true, updatedAt: true,
+    },
+  } satisfies Prisma.NoteFindManyArgs;
+}
+
 const NONE = { id: { in: [] as string[] } };
 
 export function searchCallerFromAppContext(context: Pick<AppAuthContext, 'user' | 'workspace' | 'token'>): SearchCaller {
@@ -112,7 +140,7 @@ function predicates(caller: SearchCaller, types: SearchType[], filters: SearchSc
     parent: hasActivity ? parent : null,
     note: types.includes('note') ? { AND: [
       noteWorkspaceWhere(workspaceId), { OR: [{ projectId: null }, { project: { workspaceId } }] }, noteAccessWhere(userId),
-      { scope: { in: ['WORKSPACE', 'PROJECT', 'PUBLIC'] }, type: { notIn: [...SECRET_NOTE_TYPES] }, isEncrypted: false, updatedAt: dates },
+      { ...searchableNoteFields, updatedAt: dates },
       ...projects,
     ] } : null,
     comment: hasActivity ? { AND: [{ issue: parent }, { updatedAt: dates }, { OR: [{ parentId: null }, { parent: { issue: parent } }] },
