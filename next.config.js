@@ -1,9 +1,5 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  // Clean release builds type-check every file without keeping an incremental cache in the 3 GiB heap.
-  typescript: {
-    tsconfigPath: process.env.NODE_ENV === 'production' ? 'tsconfig.build.json' : 'tsconfig.json',
-  },
   // Enable standalone output for Docker optimization
   output: 'standalone',
   // Published docs are read from disk at run time (src/lib/docs.ts); standalone output ships only the files it traced.
@@ -73,7 +69,7 @@ const nextConfig = {
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { withSentryConfig } = require("@sentry/nextjs");
 
-module.exports = withSentryConfig(
+const config = withSentryConfig(
   nextConfig,
   {
     // For all available options, see:
@@ -112,3 +108,14 @@ module.exports = withSentryConfig(
     automaticVercelMonitors: true,
   }
 );
+
+module.exports = Object.assign(async (phase) => {
+  const { PHASE_PRODUCTION_BUILD } = await import('next/constants.js');
+  return {
+    ...config,
+    // Clean release builds type-check every file without keeping an incremental cache in the 3 GiB heap.
+    typescript: {
+      tsconfigPath: phase === PHASE_PRODUCTION_BUILD ? 'tsconfig.build.json' : 'tsconfig.json',
+    },
+  };
+}, config);
