@@ -91,6 +91,7 @@ test('actual bootstrap CLI emits one guarded schema transaction then ordered nat
     '20261214000100_workspace_search',
     '20261221000100_hosted_pages',
     '20261222000100_note_body_words',
+    '20261222000200_search_index',
   ];
   assert.deepEqual(contract.migrations.slice(-expectedMigrations.length).map(row => row.name), expectedMigrations);
   // The seat rules Prisma cannot model reach a fresh database as the migration's own statements.
@@ -137,6 +138,38 @@ test('Empty database bootstrap includes the Note word migration', async t => {
   assert.match(actual[0].indexdef, /fastupdate=off/);
   migrated.psql(fs.readFileSync(path.join(root, 'prisma/migrations/20261222000100_note_body_words/migration.sql'), 'utf8'));
   assert.deepEqual(actual, await catalog(migrated));
+});
+
+test('Search index upgrade preserves existing rows and matches the empty bootstrap catalog', async t => {
+  const { prisma, psql, stop } = await freshRunnerDatabase(t);
+  t.after(stop);
+  const catalog = () => prisma.$queryRaw`
+    SELECT table_name::text AS name, column_name::text AS field, ordinal_position AS position,
+      data_type AS type, character_maximum_length AS length, datetime_precision AS precision,
+      is_nullable::text AS nullable, column_default AS definition
+    FROM information_schema.columns WHERE table_schema = 'public' AND table_name LIKE 'Search%'
+    UNION ALL
+    SELECT tablename, indexname, NULL, 'index', NULL, NULL, NULL, indexdef
+    FROM pg_indexes WHERE schemaname = 'public' AND tablename LIKE 'Search%'
+    UNION ALL
+    SELECT t.relname, c.conname, NULL, 'constraint', NULL, NULL, NULL, pg_get_constraintdef(c.oid)
+    FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
+    WHERE t.relnamespace = 'public'::regnamespace AND t.relname LIKE 'Search%'
+    ORDER BY 1, 2, 4`;
+  const fresh = await catalog();
+  assert.equal(new Set(fresh.map(row => row.name)).size, 4);
+
+  psql('DROP TABLE "SearchIndexItem", "SearchIndexWorkspace", "SearchIndexCollection", "SearchEmbeddingUsage";');
+  await prisma.user.create({ data: { id: 'owner' } });
+  await prisma.workspace.create({ data: { id: 'w', name: 'Workspace', slug: 'w', ownerId: 'owner' } });
+  await prisma.project.create({ data: { id: 'p', workspaceId: 'w', name: 'Project', slug: 'p', issuePrefix: 'P' } });
+  await prisma.issue.create({ data: { issueKey: 'P-1', workspaceId: 'w', projectId: 'p', title: 'Existing issue' } });
+  const rows = () => prisma.workspace.findMany({ include: { owner: true, projects: true, issues: true } });
+  const before = await rows();
+
+  psql(fs.readFileSync(path.join(root, 'prisma/migrations/20261222000200_search_index/migration.sql'), 'utf8'));
+  assert.deepEqual(await rows(), before);
+  assert.deepEqual(await catalog(), fresh);
 });
 
 test('empty install matches the migration chain', async t => {

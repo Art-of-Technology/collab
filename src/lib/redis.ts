@@ -1,5 +1,8 @@
 import { createClient, type RedisClientType } from 'redis';
 
+// Match the Redis defaults to avoid expanding every possible extension during type checking.
+type Empty = Record<never, never>;
+
 let baseClient: RedisClientType | null = null;
 let connectPromise: Promise<RedisClientType | null> | null = null;
 
@@ -13,7 +16,7 @@ export async function getRedisClient(): Promise<RedisClientType | null> {
         }
         return null;
       }
-      baseClient = createClient({ url });
+      baseClient = createClient<Empty, Empty, Empty, 2, Empty>({ url });
       baseClient.on('error', (err) => console.error('Redis Client Error', err));
     }
     if (!baseClient.isOpen) {

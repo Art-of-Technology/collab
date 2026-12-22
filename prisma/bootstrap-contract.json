@@ -1,7 +1,7 @@
 {
   "format": "collab-empty-bootstrap-v1",
   "prismaVersion": "6.19.3",
-  "schemaSha256": "093fa82d663699ea51f8d6c26650900c11f1ab2abc705404289ade8350f942ae",
+  "schemaSha256": "b45fd6570832debcd7c33bcfc03a7283951f217943431e75a897d4b10303862d",
   "migrations": [
     {
       "name": "20250101000000_remove_task_relations_foreign_key",
@@ -214,6 +214,10 @@
     {
       "name": "20261222000100_note_body_words",
       "sha256": "4b2b04d0174b5a8bb7d40161d79bb5d89085f648d5dfd2c0b0b09535be433fca"
+    },
+    {
+      "name": "20261222000200_search_index",
+      "sha256": "829570e62a349241cf4d1dac13f1557f93e462e602d21dc9da38cbd294afc03b"
     }
   ],
   "unmodeledCatalog": {

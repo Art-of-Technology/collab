@@ -3451,3 +3451,69 @@ model HostedPageShare {
   @@unique([pageId, userId])
   @@index([userId])
 }
+
+// Search metadata survives source deletion so the worker can remove stale points.
+model SearchIndexCollection {
+  id          String                 @id @default(cuid())
+  name        String                 @unique
+  model       String
+  dimensions  Int
+  status      String
+  createdAt   DateTime               @default(now())
+  activatedAt DateTime?
+  retiredAt   DateTime?
+  items       SearchIndexItem[]
+  workspaces  SearchIndexWorkspace[]
+}
+
+model SearchIndexItem {
+  id                     String                @id @default(cuid())
+  collectionId           String
+  workspaceId            String
+  projectId              String?
+  sourceKind             String
+  sourceId               String
+  state                  String                @default("PENDING")
+  priority               Int                   @default(0)
+  sourceUpdatedAt        DateTime
+  indexedSourceUpdatedAt DateTime?
+  contentHash            String?               @db.VarChar(64)
+  parts                  Int                   @default(0)
+  attempts               Int                   @default(0)
+  nextAttemptAt          DateTime              @default(now())
+  lastErrorCode          String?               @db.VarChar(64)
+  indexedAt              DateTime?
+  createdAt              DateTime              @default(now())
+  updatedAt              DateTime              @updatedAt
+  collection             SearchIndexCollection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+
+  @@unique([collectionId, sourceKind, sourceId])
+  @@index([collectionId, state, priority, sourceUpdatedAt(sort: Desc)], map: "SearchIndexItem_claim_idx")
+  @@index([collectionId, workspaceId, sourceKind, state], map: "SearchIndexItem_counts_idx")
+}
+
+model SearchIndexWorkspace {
+  id               String                @id @default(cuid())
+  collectionId     String
+  workspaceId      String
+  sweptThrough     DateTime
+  fillRequestedAt  DateTime?
+  fillCompletedAt  DateTime?
+  createdAt        DateTime              @default(now())
+  updatedAt        DateTime              @updatedAt
+  collection       SearchIndexCollection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+
+  @@unique([collectionId, workspaceId])
+}
+
+model SearchEmbeddingUsage {
+  id        String   @id @default(cuid())
+  month     String
+  model     String
+  purpose   String
+  tokens    BigInt   @default(0)
+  requests  Int      @default(0)
+  updatedAt DateTime @updatedAt
+
+  @@unique([month, model, purpose])
+}
