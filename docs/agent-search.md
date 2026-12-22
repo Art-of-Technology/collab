@@ -119,13 +119,10 @@ Notes that fail either check before the write.
 Qdrant can store a point even if the reply never arrives. The writer runs
 the same post-write check and scoped cleanup before retrying or reporting
 an error. If this PostgreSQL check times out or returns a recognized
-transient Prisma error, the writer retries only the read, keeping the
-original `writeId` for up to three read attempts in total. If the check
-cannot complete, the single writer targets all IDs attempted in this
-sync and the bulk writer targets only that upsert's ID. A valid Note can
-then be missing until the next sync. If deletion also fails, the unverified
-point may remain. The single writer reports the original write error, or
-the read error if no write failed.
+transient Prisma error, the writer retries only the read, retaining all
+attempted write IDs for up to three read attempts in total. If the Note is
+stale or ineligible, or the check cannot finish, the writer attempts
+cleanup without resending the Note.
 
 Qdrant skips a Note write if the point with the same ID has a later ISO
 `updatedAt` timestamp, even in another workspace. Refreshing a legacy point
@@ -141,6 +138,7 @@ After Qdrant acknowledges an upsert, the writer reads back only identifiers
 and dates for Notes that pass the post-write check. If a point is missing
 or only its write ID differs, the writer rechecks the Note. If it is still
 current, the writer retries once without embedding it again.
+A failed Qdrant readback alone does not trigger deletion.
 
 Bulk sync counts fetched Notes in `stats.contexts.total`. A Note counts
 toward `stats.contexts.synced` only if the stored point ID, source ID,
@@ -161,27 +159,33 @@ at the stored timestamp.
 Each Note deletion matches the point ID, `workspaceId`, `updatedAt` and
 `writeId`. Fields missing on a legacy point must still be empty at deletion.
 
-A single write reuses its embedding and records each `writeId` at dispatch,
-including contested retries. If an eligible Note's text changes during
-backoff but its version and timestamp stay the same, the retry can remove
-the point only if its stored `writeId` belongs to this call. Qdrant checks
-the ID at deletion, so cleanup can catch an earlier write that arrived
-after the retry read the stored point. If the single writer gives up
-because it cannot read the point or recheck the Note before a retry,
-it uses the same scoped deletion for all IDs it attempted.
+A single Note sync reuses its embedding and records each `writeId` at dispatch,
+including contested retries. If the writer cannot read the point or recheck
+the Note before a retry, it leaves the point in place while retries remain.
+If it gives up at that step, it cleans up its unverified attempts.
 
-When the post-write check confirms that a Note is stale or ineligible,
-bulk cleanup matches only that upsert's `writeId`. Single-write cleanup can
+For a stale, ineligible or unverified Note, single-write cleanup can
 match any ID the call attempted, even if its last retry never reached Qdrant.
-A replacement from another writer survives even at the same timestamp.
+Bulk cleanup after a write matches only that upsert's `writeId`.
 
-A failed upsert stops if the check finds no current candidate.
+Qdrant checks the IDs at deletion even if the retry saw no point. This
+can catch an earlier attempt that arrives between the read and the delete.
+An independent replacement survives even if an edit during backoff kept
+the same version and timestamp.
+
+Removing an unverified point can leave an eligible Note out of semantic
+results until the next sync. A failed deletion or a write that arrives
+after the final deletion can leave an unverified point in the index.
+The foreground sync schedules no background cleanup.
+
 Skipping a stale Note succeeds if no request failed. After a single write
 fails, a skipped retry preserves the original error. Only a retry that
-confirms a current point clears it. Cleanup retries a temporary deletion
-failure without repeating the write. If cleanup also fails, the single
-writer preserves the original error and logs
-`Qdrant Note cleanup failed` without Note data or the provider's error message.
+confirms a current point clears it. If the post-write check cannot finish,
+the single writer reports the original write error, or the read error if
+no write failed. Cleanup retries a temporary deletion failure without
+repeating the write. If cleanup also fails, the single writer preserves
+the original error and logs `Qdrant Note cleanup failed` without Note data
+or the provider's error message.
 
 Moving a folder to Trash or reaching an expiry time emits no Note event, so
 neither change alone triggers cleanup. CLB-393 retires these legacy handlers
