@@ -1,4 +1,5 @@
 const { test, after } = require('node:test');
+const { readFileSync } = require('node:fs');
 const assert = require('node:assert/strict');
 const { Prisma } = require('@prisma/client');
 const { load } = require('../security/helpers.cjs');
@@ -30,6 +31,7 @@ test('run context: what a fresh session needs to work an issue, in one read', as
         scopes: { create: [...scopes, 'context:read'].map(scope => ({ scope })) } } });
     }
   });
+  db.psql(readFileSync('prisma/migrations/20261222000100_note_body_words/migration.sql', 'utf8'));
   // The application's client, so Trash is hidden here as it is in production.
   const raw = db.prisma;
   const prisma = raw.$extends(load('src/lib/issue-visibility.ts').issueVisibilityExtension(Prisma.dmmf.datamodel.models));
