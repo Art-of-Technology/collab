@@ -166,7 +166,9 @@ including contested retries. If an eligible Note's text changes during
 backoff but its version and timestamp stay the same, the retry can remove
 the point only if its stored `writeId` belongs to this call. Qdrant checks
 the ID at deletion, so cleanup can catch an earlier write that arrived
-after the retry read the stored point.
+after the retry read the stored point. If the single writer gives up
+because it cannot read the point or recheck the Note before a retry,
+it uses the same scoped deletion for all IDs it attempted.
 
 When the post-write check confirms that a Note is stale or ineligible,
 bulk cleanup matches only that upsert's `writeId`. Single-write cleanup can

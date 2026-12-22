@@ -576,6 +576,79 @@ test('Edits during backoff remove only the pending write, even after a contested
     assert.equal(calls, contested || stage === 'second' ? 2 : 1);
   }
 });
+for (const stage of ['retrieve', 'eligibility']) {
+  test(`A failed ${stage} check before retry removes only this sync’s unverified point`, async () => {
+    for (const contested of [false, true]) for (const outcome of ['pending', 'replaced', 'blocked']) {
+      const lost = new Error('fetch failed'), timeout = new Error('read timeout');
+      let attempts = 0, failing = false, failures = 0;
+      const { sync, qdrantClient, vectors, sent, diagnostics } = fixture({ note: {
+        findMany: async () => {
+          if (failing) throw timeout;
+          if (attempts === 1 && !contested) failing = true;
+          return [note];
+        },
+      } });
+      const id = sync.cuidToUuid(note.id), save = qdrantClient.upsert, read = qdrantClient.retrieve;
+      qdrantClient.upsert = async (...args) => {
+        if (++attempts === 1) { await save(...args); throw lost; }
+        if (attempts === 2) throw new Error('fetch failed');
+      };
+      qdrantClient.retrieve = async (...args) => {
+        if (failing) {
+          failures++;
+          if (failures === 1 && outcome === 'replaced') {
+            const point = vectors.get(id);
+            vectors.set(id, { ...point, vector: [0, 1, 0], payload: { ...point.payload, writeId: 'replacement' } });
+          }
+          if (stage === 'retrieve') throw timeout;
+        }
+        if (contested && attempts === 3) failing = true;
+        return read(...args);
+      };
+      if (outcome === 'blocked') qdrantClient.delete = async () => { throw new Error(note.content); };
+      await assert.rejects(sync.syncContextToQdrant(note), error => error === lost);
+      assert.equal(failures, contested ? 1 : 2);
+      assert.equal(attempts, contested ? 3 : 1);
+      assert.equal(sent.length, 1);
+      assert.deepEqual(diagnostics, outcome === 'blocked' ? [['Qdrant Note cleanup failed']] : []);
+      if (outcome === 'replaced') assert.equal(vectors.get(id)?.payload.writeId, 'replacement');
+      else assert.equal(vectors.has(id), outcome === 'blocked');
+    }
+  });
+}
+test('A temporary pre-write timeout leaves the point in place until a confirmed retry', async () => {
+  const { sync, qdrantClient, vectors, sent, writes } = fixture();
+  const save = qdrantClient.upsert, read = qdrantClient.retrieve;
+  let timedOut = false;
+  qdrantClient.upsert = async (...args) => {
+    await save(...args);
+    if (writes.length === 1) throw new Error('fetch failed');
+  };
+  qdrantClient.retrieve = async (...args) => {
+    if (writes.length === 1 && !timedOut) {
+      timedOut = true;
+      throw new Error('read timeout');
+    }
+    return read(...args);
+  };
+  qdrantClient.delete = async () => assert.fail('premature cleanup');
+  await sync.syncContextToQdrant(note);
+  assert.equal(sent.length, 1);
+  assert.equal(writes.length, 2);
+  assert.equal(vectors.get(sync.cuidToUuid(note.id)), writes[1]);
+});
+test('A failed readback preserves a Note that passed the post-write eligibility check', async () => {
+  const { sync, qdrantClient, vectors, sent, writes } = fixture();
+  const read = qdrantClient.retrieve, failure = new Error('read rejected');
+  qdrantClient.retrieve = async (...args) => {
+    if (writes.length) throw failure;
+    return read(...args);
+  };
+  await assert.rejects(sync.syncContextToQdrant(note), error => error === failure);
+  assert.equal(sent.length, 1);
+  assert.equal(writes.length, 1);
+  assert.equal(vectors.get(sync.cuidToUuid(note.id)), writes[0]);
+});
 test('An unapplied retry removes only this sync’s writes when access changes or cannot be verified', async () => {
   for (const contested of [false, true]) for (const outcome of ['pending', 'replaced', 'unverified', 'unverified replacement']) {
     const replaced = outcome === 'replaced' || outcome === 'unverified replacement';
