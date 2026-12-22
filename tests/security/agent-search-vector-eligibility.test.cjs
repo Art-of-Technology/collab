@@ -29,7 +29,14 @@ function fixture(database) {
   const qdrantClient = {
     getCollections: async () => ({ collections: [{ name: 'collab_context' }] }),
     upsert: async (_, { points }) => points.forEach(p => { writes.push(p); vectors.set(p.id, p); }),
-    delete: async (_, { points }) => points.forEach(id => vectors.delete(id)),
+    delete: async (_, { points, filter }) => {
+      if (points) return points.forEach(id => vectors.delete(id));
+      const [ids, workspace] = filter.must;
+      assert.equal(workspace.key, 'workspaceId');
+      for (const id of ids.has_id) {
+        if (vectors.get(id)?.payload.workspaceId === workspace.match.value) vectors.delete(id);
+      }
+    },
   };
   const context = { process: { env: { QDRANT_URL: 'fixture' } }, console: { log() {}, error() {} } };
   const scope = load('src/lib/agent-search-scope.ts', {
@@ -103,6 +110,33 @@ test('A revocation during embedding cannot be undone by the older Note event', a
   resume.resolve([0, 1, 0]);
   await pending;
   assert.equal(writes.length, 1);
+  assert.equal(vectors.size, 0);
+});
+for (const bulk of [false, true]) test('Revocation during a ' + (bulk ? 'bulk' : 'single') + ' write leaves no point', async () => {
+  const { event, sync, qdrantClient, writes, vectors } = fixture();
+  const upsert = qdrantClient.upsert;
+  qdrantClient.upsert = async (...args) => {
+    await event('context.updated', { id: note.id }, null);
+    await upsert(...args);
+  };
+  if (bulk) assert.equal((await sync.batchSyncContextsToQdrant([note])).synced, 0);
+  else await sync.syncContextToQdrant(note);
+  assert.equal(writes.length, 1);
+  assert.equal(vectors.size, 0);
+});
+test('A stale event or batch cannot remove the current point in another workspace', async () => {
+  const { sync, vectors, sent, event } = fixture();
+  const pointId = sync.cuidToUuid(note.id);
+  vectors.set(pointId, { id: pointId, payload: { workspaceId: 'other' } });
+  await event('context.updated', { id: note.id });
+  assert.ok(vectors.has(pointId));
+  await sync.batchSyncContextsToQdrant([note]);
+  assert.ok(vectors.has(pointId));
+  await event('context.deleted', { id: note.id });
+  assert.ok(vectors.has(pointId));
+  assert.equal(sent.length, 0);
+  vectors.set(pointId, { id: pointId, payload: { workspaceId: 'w' } });
+  await event('context.deleted', { id: note.id });
   assert.equal(vectors.size, 0);
 });
 test('An existing upsert retry rechecks the Note after access changes', async () => {
@@ -206,20 +240,22 @@ test('PostgreSQL excludes secret, foreign, trashed and revoked rows before retur
   assert.equal(vectors.size, 0);
   assert.equal(sent.length, 1);
 
-  await t.test('Bulk sync rechecks each embedding and write batch without shifting surviving vectors', async () => {
+  await t.test('Bulk sync rechecks each batch and keeps the next page when earlier Notes become private', async () => {
     await contextFolder.create({ data: { id: 'active', name: 'A', workspaceId: 'w', createdById: 'owner' } });
-    await notes.createMany({ data: Array.from({ length: 129 }, (_, i) => ({
-      ...row, id: 'bulk'+i, title: 'Note '+i, content: 'Body '+i, createdAt: new Date(2025, 0, 1, 0, 0, i),
+    await notes.createMany({ data: Array.from({ length: 501 }, (_, i) => ({
+      ...row, id: 'bulk'+i, title: 'Note '+i, content: 'Body '+i, createdAt: new Date(2025, 0, 1, 0, 0, Math.min(i, 499)),
       folderId: i === 2 ? 'active' : null, expiresAt: new Date('2099-01-01'),
     })) });
     const bulk = fixture(db.prisma);
     const oldPoint = bulk.sync.cuidToUuid('bulk2');
-    bulk.vectors.set(oldPoint, { id: oldPoint });
+    bulk.vectors.set(oldPoint, { id: oldPoint, payload: { workspaceId: 'w' } });
     bulk.embedding.embedBatch = async texts => {
       bulk.sent.push(...texts);
-      await notes.update({ where: { id: 'bulk128' }, data: { scope: 'PERSONAL' } });
-      await bulk.event('context.updated', { id: 'bulk128' });
-      await contextFolder.update({ where: { id: 'active' }, data: { deletedAt: new Date() } });
+      if (bulk.sent.length === 128) {
+        await notes.update({ where: { id: 'bulk128' }, data: { scope: 'PERSONAL' } });
+        await bulk.event('context.updated', { id: 'bulk128' });
+        await contextFolder.update({ where: { id: 'active' }, data: { deletedAt: new Date() } });
+      }
       return texts.map(text => [Number(text.split(' ').at(-1)), 1, 0]);
     };
     const upsert = bulk.qdrantClient.upsert;
@@ -230,11 +266,13 @@ test('PostgreSQL excludes secret, foreign, trashed and revoked rows before retur
     };
     const response = await migration(db.prisma, bulk)('POST');
     assert.equal(response.status, 200);
-    assert.deepEqual((await response.json()).stats.contexts, { total: 129, synced: 126, errors: 0 });
-    assert.equal(bulk.sent.length, 128);
+    assert.deepEqual((await response.json()).stats.contexts, { total: 501, synced: 498, errors: 0 });
+    assert.equal(bulk.sent.length, 500);
     assert.ok(!bulk.sent.includes('Note 128\n\nBody 128'));
     assert.equal(bulk.vectors.has(oldPoint), false);
-    assert.equal(bulk.writes.length, 126);
+    assert.equal(bulk.writes.length, 498);
+    assert.equal(bulk.vectors.size, 498);
+    assert.ok(bulk.vectors.has(bulk.sync.cuidToUuid('bulk500')));
     for (const point of bulk.writes) {
       assert.ok(!['bulk2', 'bulk100', 'bulk128'].includes(point.payload.source_id));
       assert.equal(point.payload.source_id, 'bulk'+point.vector[0]);

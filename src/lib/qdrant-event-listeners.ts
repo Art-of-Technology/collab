@@ -63,27 +63,22 @@ export function registerQdrantListeners(): void {
     const id = event.data.context?.id;
     if (typeof id !== 'string' || !id || !event.workspace.id) return;
     try {
+      if (event.type === 'context.deleted') {
+        await removeFromQdrant(id, event.workspace.id);
+        return;
+      }
       // Events can be stale and omit isEncrypted. Only send content from a fresh, eligible row.
       const { where, select } = vectorNotes(event.workspace.id);
       const note = await prisma.note.findFirst({ where: { ...where, id }, select });
       if (note) await syncContextToQdrant(note);
-      else if (event.type === 'context.updated') await removeFromQdrant(id);
+      else if (event.type === 'context.updated') await removeFromQdrant(id, event.workspace.id);
     } catch {
       console.error('Failed to sync Note to Qdrant', id);
     }
   }
   eventBus.on('context.created', syncNote);
   eventBus.on('context.updated', syncNote);
-
-  eventBus.on('context.deleted', async (event) => {
-    try {
-      const { context } = event.data;
-      await removeFromQdrant(context.id);
-      console.log(`🗑️ Removed context from Qdrant: ${context.id}`);
-    } catch (error: any) {
-      console.error('Failed to remove context from Qdrant:', error.message);
-    }
-  });
+  eventBus.on('context.deleted', syncNote);
 
   console.log('✅ Qdrant sync listeners registered');
 }

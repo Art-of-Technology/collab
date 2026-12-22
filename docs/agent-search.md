@@ -110,10 +110,13 @@ The legacy bulk API applies the same PostgreSQL filters to the `GET` count
 (`postgresql.contexts`) and to `POST` before fetching Note bodies. On create
 and update, handlers look up the current row using the event's Note ID and
 workspace. Note writers recheck eligibility and the source version before
-embedding and before each upsert attempt.
+embedding and before each upsert attempt. They check again after the write
+completes to remove points revoked in flight. Note pages use creation time
+and ID so earlier revocations do not shift the next page.
 
-Sync requests deletion by the existing point ID when it receives a Note
-deletion, an update finds no eligible row, or a writer detects lost eligibility.
+Sync matches the existing point ID and the stored workspace so that a stale
+event cannot delete a point in another workspace. It requests removal on a
+deletion, an update with no eligible row or a loss of eligibility during sync.
 Moving a folder to Trash or reaching an expiry time emits no Note event, so
 neither change alone triggers cleanup. CLB-393 retires these legacy handlers
 and the bulk API before activation.

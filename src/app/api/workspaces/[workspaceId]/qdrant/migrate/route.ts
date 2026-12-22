@@ -213,12 +213,19 @@ export async function POST(
     // -----------------------------------------------------------------------
     console.log(`[qdrant-migrate] Starting context migration for workspace ${workspaceId}...`);
 
-    let contextOffset = 0;
+    let after: { createdAt: Date; id: string } | undefined;
     while (true) {
+      const { where, select } = vectorNotes(workspaceId);
       const contexts = await prisma.note.findMany({
-        ...vectorNotes(workspaceId),
-        orderBy: { createdAt: 'asc' },
-        skip: contextOffset,
+        where: {
+          ...where,
+          ...(after && { OR: [
+            { createdAt: { gt: after.createdAt } },
+            { createdAt: after.createdAt, id: { gt: after.id } },
+          ] }),
+        },
+        select,
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         take: DB_PAGE_SIZE,
       });
 
@@ -230,7 +237,7 @@ export async function POST(
 
       stats.contexts.synced += result.synced;
       stats.contexts.errors += result.errors;
-      contextOffset += contexts.length;
+      after = contexts[contexts.length - 1];
 
       console.log(
         `[qdrant-migrate] Contexts: ${stats.contexts.synced}/${stats.contexts.total} synced (${stats.contexts.errors} errors)`

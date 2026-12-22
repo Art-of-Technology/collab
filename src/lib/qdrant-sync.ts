@@ -135,23 +135,26 @@ async function withCurrentNotes<T extends VectorNote, R>(notes: T[], send: (curr
   const workspaces = new Set(notes.map(note => note.workspaceId));
   const scopes = [...workspaces].flatMap(id => id ? [vectorNotes(id)] : []);
   const rows = scopes.length ? await prisma.note.findMany({
-    where: { id: { in: notes.map(note => note.id) }, OR: scopes.map(scope => scope.where) },
+    where: { OR: scopes.map(({ where }) => ({
+      ...where,
+      id: { in: notes.filter(note => note.workspaceId === where.workspaceId).map(note => note.id) },
+    })) },
     select: scopes[0].select,
   }) : [];
   const current = new Map(rows.map(row => [row.id, row]));
-  const revoked: string[] = [];
+  const removals: Promise<void>[] = [];
   const eligible: T[] = [];
   for (const note of notes) {
     const row = current.get(note.id);
     if (!row || !canEmbedNote(row)) {
-      revoked.push(note.id);
+      if (note.workspaceId) removals.push(removeFromQdrant(note.id, note.workspaceId));
     } else if (canEmbedNote(note) && note.workspaceId === row.workspaceId
       && note.version === row.version && note.updatedAt.getTime() === row.updatedAt.getTime()
       && note.title === row.title && note.content === row.content) {
       eligible.push({ ...note, ...row });
     }
   }
-  const [result] = await Promise.all([send(eligible), ...revoked.map(removeFromQdrant)]);
+  const [result] = await Promise.all([send(eligible), ...removals]);
   return result;
 }
 
@@ -159,6 +162,7 @@ function upsertNotes(notes: EmbeddedNote[]) {
   return withCurrentNotes(notes, async current => {
     if (!current.length) return 0;
     await qdrantClient.upsert(COLLECTION_NAME, {
+      wait: true,
       points: current.map(note => ({
         id: cuidToUuid(note.id),
         vector: note.vector,
@@ -174,7 +178,8 @@ function upsertNotes(notes: EmbeddedNote[]) {
         },
       })),
     });
-    return current.length;
+    // A revocation can finish deleting the point while this write is in flight.
+    return withCurrentNotes(current, async remaining => remaining.length);
   });
 }
 
@@ -247,10 +252,15 @@ export async function syncIssueActivityToQdrant(activity: {
 // Deletion
 // ---------------------------------------------------------------------------
 
-export async function removeFromQdrant(id: string): Promise<void> {
+export async function removeFromQdrant(id: string, noteWorkspaceId?: string): Promise<void> {
   await ensureCollection();
   try {
-    await qdrantClient.delete(COLLECTION_NAME, { points: [cuidToUuid(id)] });
+    const points = [cuidToUuid(id)];
+    // Match the stored workspace at deletion time, even if the Note has moved since the event.
+    await qdrantClient.delete(COLLECTION_NAME, noteWorkspaceId ? {
+      wait: true,
+      filter: { must: [{ has_id: points }, { key: 'workspaceId', match: { value: noteWorkspaceId } }] },
+    } : { points });
   } catch (error) {
     console.error(`Failed to remove ${id} from Qdrant:`, error);
   }
