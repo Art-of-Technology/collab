@@ -93,6 +93,10 @@ try {
   const wordsStart = words.indexOf('CREATE FUNCTION wssearch_note_words(');
   if (wordsStart < 0 || !words.endsWith('COMMIT;\n')) throw new Error('Note word supplements need review.');
   const wordSupplements = words.slice(wordsStart, -'COMMIT;\n'.length);
+  const indexSql = rows.find(row => row.name === '20261222000200_search_index')?.sql ?? '';
+  const indexStart = indexSql.indexOf('CREATE UNIQUE INDEX "SearchIndexCollection_one_active"');
+  if (indexStart < 0 || !indexSql.endsWith('COMMIT;\n')) throw new Error('Search index supplements need review.');
+  const indexRules = indexSql.slice(indexStart, -'COMMIT;\n'.length);
   // Reuse the exact unmodeled SQL contracts; fail closed if their format changes.
   const stateCheck = ready.match(/^  CONSTRAINT "ForgeExecutionAttempt_state_check" CHECK .+$/m)?.[0].trim();
   const activeIndex = ready.match(/^CREATE UNIQUE INDEX "ForgeExecutionAttempt_active_issue_key"[\s\S]*?;/m)?.[0];
@@ -128,6 +132,7 @@ ${tokenHashSupplements}
 ${finishSupplements}
 ${searchSupplements}
 ${wordSupplements}
+${indexRules}
 COMMIT;
 `;
   // Keep credentials out of command arguments, logs and generated files.

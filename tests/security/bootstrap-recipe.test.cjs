@@ -21,7 +21,7 @@ test('bootstrap contract matches the actual schema and complete migration histor
 test('the bootstrap recipe pins the new migration', () => {
   const sha = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   const contract = JSON.parse(fs.readFileSync(path.join(root, 'prisma/bootstrap-contract.json'), 'utf8'));
-  for (const name of ['20261125000200_manage_agents_permission', '20261125000300_manage_agents_rows', '20261214000100_workspace_search', '20261221000100_hosted_pages', '20261222000100_note_body_words']) {
+  for (const name of ['20261125000200_manage_agents_permission', '20261125000300_manage_agents_rows', '20261214000100_workspace_search', '20261221000100_hosted_pages', '20261222000100_note_body_words', '20261222000200_search_index']) {
     assert.equal(contract.migrations.find(row => row.name === name)?.sha256, sha(path.join(root, 'prisma/migrations', name, 'migration.sql')), name);
   }
 });
@@ -91,6 +91,7 @@ test('actual bootstrap CLI emits one guarded schema transaction then ordered nat
     '20261214000100_workspace_search',
     '20261221000100_hosted_pages',
     '20261222000100_note_body_words',
+    '20261222000200_search_index',
   ];
   assert.deepEqual(contract.migrations.slice(-expectedMigrations.length).map(row => row.name), expectedMigrations);
   // The seat rules Prisma cannot model reach a fresh database as the migration's own statements.
@@ -137,6 +138,30 @@ test('Empty database bootstrap includes the Note word migration', async t => {
   assert.match(actual[0].indexdef, /fastupdate=off/);
   migrated.psql(fs.readFileSync(path.join(root, 'prisma/migrations/20261222000100_note_body_words/migration.sql'), 'utf8'));
   assert.deepEqual(actual, await catalog(migrated));
+});
+
+test('Empty database bootstrap includes the search index migration with identical columns, constraints and indexes', async t => {
+  const fresh = await freshRunnerDatabase(t);
+  t.after(fresh.stop);
+  const migrated = await databaseFromSchema(({ psql }) =>
+    psql(fs.readFileSync(path.join(root, 'prisma/migrations/20261222000200_search_index/migration.sql'), 'utf8')));
+  t.after(migrated.stop);
+  const catalog = db => db.prisma.$queryRaw`
+    SELECT table_name::text AS name, column_name::text AS field, ordinal_position AS position,
+      data_type AS type, character_maximum_length AS length, datetime_precision AS precision,
+      is_nullable::text AS nullable, column_default AS definition
+    FROM information_schema.columns WHERE table_schema = 'public' AND table_name LIKE 'Search%'
+    UNION ALL
+    SELECT tablename, indexname, NULL, 'index', NULL, NULL, NULL, indexdef
+    FROM pg_indexes WHERE schemaname = 'public' AND tablename LIKE 'Search%'
+    UNION ALL
+    SELECT t.relname, c.conname, NULL, 'constraint', NULL, NULL, NULL, pg_get_constraintdef(c.oid)
+    FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
+    WHERE t.relnamespace = 'public'::regnamespace AND t.relname LIKE 'Search%'
+    ORDER BY 1, 2, 4`;
+  const expected = await catalog(migrated);
+  assert.equal(new Set(expected.map(row => row.name)).size, 4);
+  assert.deepEqual(await catalog(fresh), expected);
 });
 
 test('empty install matches the migration chain', async t => {
