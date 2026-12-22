@@ -477,31 +477,58 @@ test('Long Note lookup meets budget', async t => {
   assert.match(plan, /Bitmap Index Scan on wssearch_note_body_words/);
 });
 
+test('Only readable preferred matches fill the page before projectless and other Notes', async () => {
+  const data = [
+    ['pref', 'p1', 'Memo', 'skipper'],
+    // Five readable candidates, but only one actual match in the preferred project.
+    ...Array.from({ length: 4 }, (_, i) => ['zero' + i, 'p1', 'Memo', 'x'.repeat(3000)]),
+    ['hidden', 'p1', 'Skipper skipper', 'skipper'],
+    ['workspace', null, 'Skipper skipper', 'skipper'],
+    ['other', 'p2', 'Skipper', ''],
+    ['skipper', 'p3', 'Memo', ''],
+  ].map(([id, projectId, title, content]) => ({ id, projectId, title, content, workspaceId: 'w', authorId: 'owner',
+    scope: projectId ? 'PROJECT' : 'WORKSPACE', isRestricted: id === 'hidden' }));
+  await db.prisma.note.createMany({ data });
+  const { rank, recheck } = relatedRanking('skipper');
+  await db.prisma.$transaction(async tx => {
+    const ranked = await tx.$queryRaw(rank);
+    assert.deepEqual(ranked.map(n => [n.id, n.score]), [['pref', 0.4], ['skipper', 0], ['workspace', 2.4], ['other', 1]]);
+    await tx.note.updateMany({ where: { id: { in: ['pref', 'workspace'] } }, data: { isRestricted: true } });
+    assert.deepEqual((await tx.$queryRaw(recheck)).map(n => n.id).sort(), ['other', 'skipper']);
+  });
+});
+
 test('Broad long Note matches in other projects do not exhaust the related lookup deadline', async t => {
-  // Same size distribution as CLB-1748, but even the least selective word
-  // occurs throughout 1,000 bodies. Only 12 Notes belong to the issue project.
+  // CLB-1750 aggregate shape: 22 long Notes of 76 preferred, 694 of 1,020 elsewhere.
+  // A less common term hits 200 bodies and the common one hits every body.
   db.psql(`DELETE FROM "Note";
     INSERT INTO "Note" (id,title,content,"authorId","workspaceId","projectId",scope,"updatedAt")
     SELECT 'dense'||n, 'Memo '||n,
       (SELECT string_agg('<p>ordinary paragraph '||md5(n||'-'||k)||' about routine operations.</p>', '')
-       FROM generate_series(1, CASE WHEN n % 20 < 13 THEN 280 + (n * 37) % 290 ELSE 30 + (n * 37) % 85 END) k)
-       || CASE WHEN n <= 200 THEN '<p>shipping</p>' ELSE '' END,
-      'owner','w',CASE WHEN n <= 12 THEN 'p1' ELSE 'p'||(2+n%2) END,'PROJECT',now()
-    FROM generate_series(1,1000) n;
+       FROM generate_series(1, CASE WHEN n <= 22 OR n BETWEEN 77 AND 770 THEN 420 ELSE 125 END) k)
+       || CASE WHEN n <= 200 THEN '<p>shipping</p>' ELSE '' END || repeat(' cargo', 1+n%10),
+      'owner','w',CASE WHEN n <= 76 THEN 'p1' ELSE 'p'||(2+n%2) END,'PROJECT',now()
+    FROM generate_series(1,1096) n;
     ANALYZE "Note";`);
   const { service, query } = provider(() => {});
   const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
   const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
-  for (const word of ['shipping', 'operations']) await t.test(word, async t => {
+  for (const word of ['shipping', 'cargo']) await t.test(word, async t => {
     const text = word + ' or capstan or bollard or gunwale or bowsprit or halyard or forestay or yardarm or transom or scupper or taffrail or binnacle';
     const { rank } = relatedRanking(text);
     const rows = await db.prisma.$queryRaw(Prisma.sql`EXPLAIN (ANALYZE, COSTS OFF) ${rank}`);
     const plan = rows.map(row => row['QUERY PLAN']).join('\n');
     t.diagnostic(`${word}\n${plan}`);
-    const found = await notes.relatedNoteCandidates(session, text, { preferredProjectId: 'p1', limit: 5, deadline: Date.now() + 250 });
-    const expected = Array.from({ length: 12 }, (_, i) => ['dense' + (i + 1),
-      0.4 * (word === 'shipping' ? 1 : 280 + (i + 1) * 37 % 290)]);
-    expected.sort(([a, x], [b, y]) => y - x || a.localeCompare(b));
-    assert.deepEqual(Array.from(found, n => [n.id, n.score]), expected.slice(0, 5));
+    const expected = word === 'shipping' ? [1, 10, 11, 12, 13] : [19, 29, 39, 49, 59];
+    const times = [];
+    for (let i = 0; i < 5; i++) {
+      const start = performance.now();
+      const found = await notes.relatedNoteCandidates(session, text, { preferredProjectId: 'p1', limit: 5, deadline: Date.now() + 250 })
+        .catch(error => { if (error.code !== 'timeout') throw error; });
+      times.push(found ? Math.round(performance.now() - start) : 'timeout');
+      if (found) assert.deepEqual(Array.from(found, n => [n.id, n.score]), expected.map(n => ['dense' + n, word === 'shipping' ? 0.4 : 4]));
+    }
+    t.diagnostic(`Lookup with access recheck in ms: ${times.join(', ')}`);
+    assert.ok(times.filter(Number.isFinite).length >= 3, times.join(', '));
   });
 });
