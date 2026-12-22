@@ -182,7 +182,12 @@ async function storedNotes(notes: EmbeddedNote[]) {
   return new Map(points.map(point => [point.id, point.payload]));
 }
 
-async function upsertNotes(notes: EmbeddedNote[], onError?: (error: unknown, count?: number) => void, retry = true): Promise<number> {
+async function upsertNotes(
+  notes: EmbeddedNote[],
+  onRemovalError: (error: unknown) => void,
+  onWriteError?: (error: unknown, count: number) => void,
+  retry = true,
+): Promise<number> {
   let attempted = notes.length;
   try {
     // Read before the database recheck. Two different edits can share both version and millisecond.
@@ -229,8 +234,8 @@ async function upsertNotes(notes: EmbeddedNote[], onError?: (error: unknown, cou
         })),
       });
       // A revocation can finish deleting the point while this write is in flight.
-      return withCurrentNotes(current, async rows => rows, { writeId, onRemovalError: onError });
-    }, { onRemovalError: onError });
+      return withCurrentNotes(current, async rows => rows, { writeId, onRemovalError });
+    }, { onRemovalError });
     attempted = remaining.length;
     if (!attempted) return 0;
     const stored = await storedNotes(remaining);
@@ -246,11 +251,11 @@ async function upsertNotes(notes: EmbeddedNote[], onError?: (error: unknown, cou
       }
     }
     // Recheck only a contested edit. A newer point or another workspace must stay untouched.
-    if (retry && collisions.length) synced += await upsertNotes(collisions, onError, false);
+    if (retry && collisions.length) synced += await upsertNotes(collisions, onRemovalError, onWriteError, false);
     return synced;
   } catch (error) {
-    if (!onError) throw error;
-    onError(error, attempted);
+    if (!onWriteError) throw error;
+    onWriteError(error, attempted);
     return 0;
   }
 }
@@ -264,7 +269,9 @@ export async function syncContextToQdrant(context: VectorNote): Promise<void> {
     const vector = embeddingService
       ? await embeddingService.embed(text)
       : new Array(DEFAULT_DIMENSIONS).fill(0);
-    await withQdrantRetry(() => upsertNotes([{ ...note, vector }]));
+    let failedRemoval: { error: unknown } | undefined;
+    await withQdrantRetry(() => upsertNotes([{ ...note, vector }], error => { failedRemoval = { error }; }));
+    if (failedRemoval) throw failedRemoval.error;
   });
 }
 
@@ -341,7 +348,9 @@ export async function removeFromQdrant(
   let revision: unknown = written?.updatedAt.toISOString();
   let writeId: unknown = written?.writeId;
   if (!written) {
-    const [point] = await qdrantClient.retrieve(COLLECTION_NAME, { ids, with_payload: ['updatedAt', 'writeId'], with_vector: false });
+    const [point] = await withQdrantRetry(() => qdrantClient.retrieve(COLLECTION_NAME, {
+      ids, with_payload: ['updatedAt', 'writeId'], with_vector: false,
+    }));
     if (!point) return;
     const { prisma } = await import('./prisma');
     const { vectorNotes } = await import('./agent-search-scope');
@@ -351,7 +360,7 @@ export async function removeFromQdrant(
     const live = await prisma.note.findFirst({ where: { ...where, id }, select: { updatedAt: true } });
     if (live && live.updatedAt.toISOString() === revision) return;
   }
-  await qdrantClient.delete(COLLECTION_NAME, {
+  await withQdrantRetry(() => qdrantClient.delete(COLLECTION_NAME, {
     wait: true,
     filter: { must: [
       { has_id: ids },
@@ -359,7 +368,7 @@ export async function removeFromQdrant(
       { key: 'workspaceId', match: { value: noteWorkspaceId } },
       typeof revision === 'string' ? { key: 'updatedAt', match: { value: revision } } : { is_empty: { key: 'updatedAt' } },
     ] },
-  });
+  }));
 }
 
 // ---------------------------------------------------------------------------
@@ -479,7 +488,7 @@ export async function batchSyncContextsToQdrant(
     }, { onRemovalError: onError });
 
     for (let j = 0; j < embedded.length; j += BATCH_SIZE) {
-      synced += await upsertNotes(embedded.slice(j, j + BATCH_SIZE), onError);
+      synced += await upsertNotes(embedded.slice(j, j + BATCH_SIZE), onError, onError);
     }
   }
 

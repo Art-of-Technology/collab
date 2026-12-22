@@ -143,7 +143,8 @@ in that workspace.
 Each Note deletion matches the point ID, `workspaceId`, `updatedAt` and
 `writeId`. Fields missing on a legacy point must still be empty at deletion.
 Post-write cleanup targets its own write ID so it cannot remove a replacement.
-Single writes retry transient upsert and post-write cleanup failures.
+Single writes retry transient upsert failures. If a Note deletion fails
+temporarily, cleanup retries the same deletion without repeating the write.
 
 Moving a folder to Trash or reaching an expiry time emits no Note event, so
 neither change alone triggers cleanup. CLB-393 retires these legacy handlers

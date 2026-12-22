@@ -189,6 +189,43 @@ test('A failed single-write cleanup retries deletion without embedding or writin
   assert.equal(writes.length, 1);
   assert.equal(vectors.size, 0);
 });
+for (const bulk of [false, true]) {
+  for (const outcome of ['pending', 'republished', 'exhausted']) {
+    test(`A ${bulk ? 'bulk' : 'single'} cleanup retries only the superseded same-millisecond write (${outcome})`, async () => {
+      const exhausted = outcome === 'exhausted';
+      let row = note;
+      const { sync, vectors, sent, writes, qdrantClient, embedding } = fixture({ note: {
+        findMany: async () => [row], findFirst: async () => row,
+      } });
+      const upsert = qdrantClient.upsert, remove = qdrantClient.delete;
+      qdrantClient.upsert = async (...args) => {
+        await upsert(...args);
+        row = { ...note, title: 'Replacement' };
+      };
+      let attempts = 0;
+      qdrantClient.delete = async (...args) => {
+        attempts++;
+        if (attempts === 1 && outcome === 'republished') {
+          embedding.embed = async text => { sent.push(text); return [0, 1, 0]; };
+          await sync.syncContextToQdrant(row);
+        }
+        if (attempts === 1 || exhausted) throw new Error('fetch failed');
+        await remove(...args);
+      };
+      if (bulk) {
+        const result = await sync.batchSyncContextsToQdrant([note]);
+        assert.deepEqual({ ...result }, { synced: 0, errors: exhausted ? 1 : 0 });
+      } else if (exhausted) await assert.rejects(sync.syncContextToQdrant(note), /fetch failed/);
+      else await sync.syncContextToQdrant(note);
+      assert.equal(attempts, exhausted ? 3 : 2);
+      const publications = outcome === 'republished' ? 2 : 1;
+      assert.equal(sent.length, publications);
+      assert.equal(writes.length, publications);
+      if (outcome === 'republished') assert.deepEqual(vectors.get(sync.cuidToUuid(note.id))?.vector, [0, 1, 0]);
+      else assert.equal(vectors.size, exhausted ? 1 : 0);
+    });
+  }
+}
 test('Rejected Note cleanup reaches the caller while issue deletion remains best effort', async () => {
   const { sync, qdrantClient, revokeDuringWrite } = fixture();
   revokeDuringWrite();
