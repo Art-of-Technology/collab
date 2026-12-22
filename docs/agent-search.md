@@ -113,17 +113,23 @@ pair on each page. Making an earlier Note private cannot shift the next page.
 On create and update, handlers look up the current row using the event's
 Note ID and workspace. Single and bulk writers recheck eligibility and the
 source version before embedding, before each upsert attempt and after Qdrant
-confirms the write. If the Note is then ineligible, the writer requests
-removal of the revision it just wrote.
+confirms the write. If the Note is now ineligible or a newer revision exists,
+the writer requests removal of the superseded revision.
+
+Qdrant compares each point's ID and update time before replacing it. An
+older write cannot overwrite a newer point. A retry with the same timestamp
+or a refresh of an undated legacy point must also match the workspace.
 
 On a deletion event, or when an update or a pre-write check finds no eligible
 row, cleanup first reads the stored point's `updatedAt`. It stops if the point
-is missing or PostgreSQL now shows an eligible Note in that workspace.
+is missing or PostgreSQL shows that the stored revision is still eligible
+in that workspace.
 
 Each Note deletion uses one Qdrant filter matching the point ID, `workspaceId`
 and `updatedAt`. If the lookup found no `updatedAt`, the field must still be
 empty at deletion. Single writes retry transient failures during post-write
-cleanup. Bulk cleanup failures contribute to `stats.contexts.errors`.
+cleanup. Bulk sync counts failed writes and failed removals separately in
+`stats.contexts.errors`.
 
 Moving a folder to Trash or reaching an expiry time emits no Note event, so
 neither change alone triggers cleanup. CLB-393 retires these legacy handlers

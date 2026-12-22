@@ -26,21 +26,27 @@ function fixture(database) {
   } };
   const embed = async text => { sent.push(text); return [1, 0, 0]; };
   const embedding = { dimensions: 3, model: 'fixture', embed, embedBatch: texts => Promise.all(texts.map(embed)) };
+  function matches({ id, payload }, condition) {
+    if (condition.has_id) return condition.has_id.includes(id);
+    if (condition.is_empty) return payload[condition.is_empty.key] == null;
+    if (condition.match) return payload[condition.key] === condition.match.value;
+    if (condition.range) return Date.parse(payload[condition.key]) < Date.parse(condition.range.lt);
+    const test = c => matches({ id, payload }, c);
+    return (!condition.must || condition.must.every(test)) && (!condition.should || condition.should.some(test));
+  }
   const qdrantClient = {
     getCollections: async () => ({ collections: [{ name: 'collab_context' }] }),
-    upsert: async (_, { points }) => points.forEach(p => { writes.push(p); vectors.set(p.id, p); }),
+    upsert: async (_, { points, update_filter }) => points.forEach(p => {
+      writes.push(p);
+      const prior = vectors.get(p.id);
+      if (!prior || !update_filter || matches(prior, update_filter)) vectors.set(p.id, p);
+    }),
     retrieve: async (_, { ids, with_payload }) => ids.filter(id => vectors.has(id)).map(id => ({
       id, payload: Object.fromEntries(with_payload.map(key => [key, vectors.get(id).payload[key]])),
     })),
     delete: async (_, { points, filter }) => {
       if (points) return points.forEach(id => vectors.delete(id));
-      for (const [id, { payload }] of vectors) {
-        if (filter.must.every(condition => {
-          if (condition.has_id) return condition.has_id.includes(id);
-          if (condition.is_empty) return payload[condition.is_empty.key] == null;
-          return payload[condition.key] === condition.match.value;
-        })) vectors.delete(id);
-      }
+      for (const [id, point] of vectors) if (matches(point, filter)) vectors.delete(id);
     },
   };
   const context = { process: { env: { QDRANT_URL: 'fixture' } }, console: { log() {}, error() {} } };
@@ -210,6 +216,68 @@ test('Bulk cleanup errors count each rejected deletion and preserve successful s
   current = batch.slice(1);
   qdrantClient.upsert = async () => { throw new Error('upsert rejected'); };
   assert.deepEqual({ ...await sync.batchSyncContextsToQdrant(batch) }, { synced: 0, errors: 4 });
+});
+for (const bulk of [false, true]) {
+  for (const target of ['same', 'moved', 'pending']) {
+    test(`An in-flight ${bulk ? 'bulk' : 'single'} write respects a restored Note (${target})`, async () => {
+      const newer = { ...note, workspaceId: target === 'moved' ? 'other' : 'w',
+        content: 'Restored content', updatedAt: new Date('2026-02-01') };
+      let row = note;
+      const { sync, qdrantClient, vectors } = fixture({ note: {
+        findMany: async ({ where }) => row && where.OR.some(c => c.workspaceId === row.workspaceId) ? [row] : [],
+        findFirst: async ({ where }) => row?.workspaceId === where.workspaceId ? row : null,
+      } });
+      const save = qdrantClient.upsert;
+      qdrantClient.upsert = async (...args) => {
+        qdrantClient.upsert = save;
+        row = null;
+        await sync.removeFromQdrant(note.id, note.workspaceId);
+        row = newer;
+        if (target !== 'pending') await sync.syncContextToQdrant(newer);
+        await save(...args);
+      };
+      if (bulk) assert.deepEqual({ ...await sync.batchSyncContextsToQdrant([note]) }, { synced: 0, errors: 0 });
+      else await sync.syncContextToQdrant(note);
+      const saved = vectors.get(sync.cuidToUuid(note.id));
+      if (target === 'pending') assert.equal(saved, undefined);
+      else {
+        assert.equal(saved?.payload.workspaceId, newer.workspaceId);
+        assert.equal(saved?.payload.updatedAt, newer.updatedAt.toISOString());
+      }
+    });
+  }
+}
+test('A failed bulk write counts only failed operations after successful cleanup', async () => {
+  let rows = [note, { ...note, id: 'other' }];
+  const { sync, embedding, qdrantClient, vectors } = fixture({ note: {
+    findMany: async () => rows,
+    findFirst: async ({ where }) => rows.find(r => r.id === where.id),
+  } });
+  await sync.syncContextToQdrant(note);
+  const embed = embedding.embedBatch;
+  embedding.embedBatch = async texts => { rows = rows.slice(1); return embed(texts); };
+  qdrantClient.upsert = async () => { throw new Error('write rejected'); };
+  assert.deepEqual({ ...await sync.batchSyncContextsToQdrant(rows) }, { synced: 0, errors: 1 });
+  assert.equal(vectors.size, 0);
+});
+test('A delayed deletion removes the old point while the new eligible revision is pending', async () => {
+  let current = note;
+  const { sync, vectors } = fixture({ note: { findFirst: async () => current, findMany: async () => [current] } });
+  await sync.syncContextToQdrant(note);
+  assert.equal(vectors.size, 1);
+  current = { ...note, updatedAt: new Date('2026-03-01') };
+  await sync.removeFromQdrant(note.id, note.workspaceId);
+  assert.equal(vectors.size, 0);
+});
+test('An eligible refresh replaces undated legacy Note payloads without retaining their text', async () => {
+  for (const date of [{}, { updatedAt: '' }]) {
+    const { sync, vectors } = fixture();
+    const id = sync.cuidToUuid(note.id);
+    vectors.set(id, { id, payload: { workspaceId: note.workspaceId, title: 'legacy', ...date } });
+    await sync.syncContextToQdrant(note);
+    assert.equal(vectors.get(id)?.payload.updatedAt, note.updatedAt.toISOString());
+    assert.ok(!('title' in vectors.get(id).payload));
+  }
 });
 test('A stale event or batch cannot remove the current point in another workspace', async () => {
   const { sync, vectors, sent, event } = fixture();

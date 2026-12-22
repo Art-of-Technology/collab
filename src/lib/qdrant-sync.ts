@@ -158,23 +158,44 @@ async function withCurrentNotes<T extends VectorNote, R>(
       && note.version === row.version && note.updatedAt.getTime() === row.updatedAt.getTime()
       && note.title === row.title && note.content === row.content) {
       eligible.push({ ...note, ...row });
+    } else if (note.workspaceId && (written || note.updatedAt < row.updatedAt)) {
+      // The Note may be eligible again while the previous revision is still in flight.
+      removals.push(removeFromQdrant(note.id, note.workspaceId, note.updatedAt));
     }
   }
   const [result, ...deleted] = await Promise.allSettled([send(eligible), ...removals]);
-  if (result.status === 'rejected') throw result.reason;
   for (const deletion of deleted) {
     if (deletion.status === 'fulfilled') continue;
     if (!onRemovalError) throw deletion.reason;
     onRemovalError(deletion.reason);
   }
+  if (result.status === 'rejected') throw result.reason;
   return result.value;
 }
 
-function upsertNotes(notes: EmbeddedNote[], onRemovalError?: (error: unknown) => void) {
+function upsertNotes(notes: EmbeddedNote[], onError?: (error: unknown, count?: number) => void) {
+  let attempted = notes.length;
   return withCurrentNotes(notes, async current => {
-    if (!current.length) return 0;
+    attempted = current.length;
+    if (!attempted) return 0;
     await qdrantClient.upsert(COLLECTION_NAME, {
       wait: true,
+      // Compare the stored revision atomically for each ID so a late write cannot replace a newer one.
+      update_filter: { should: current.map(note => ({
+        must: [{ has_id: [cuidToUuid(note.id)] }],
+        should: [
+          { key: 'updatedAt', range: { lt: note.updatedAt.toISOString() } },
+          {
+            must: [{ key: 'workspaceId', match: { value: note.workspaceId } }],
+            should: [
+              { key: 'updatedAt', match: { value: note.updatedAt.toISOString() } },
+              // Legacy events could omit the date or store an empty string.
+              { key: 'updatedAt', match: { value: '' } },
+              { is_empty: { key: 'updatedAt' } },
+            ],
+          },
+        ],
+      })) },
       points: current.map(note => ({
         id: cuidToUuid(note.id),
         vector: note.vector,
@@ -191,8 +212,12 @@ function upsertNotes(notes: EmbeddedNote[], onRemovalError?: (error: unknown) =>
       })),
     });
     // A revocation can finish deleting the point while this write is in flight.
-    return withCurrentNotes(current, async remaining => remaining.length, { written: true, onRemovalError });
-  }, { onRemovalError });
+    return withCurrentNotes(current, async remaining => remaining.length, { written: true, onRemovalError: onError });
+  }, { onRemovalError: onError }).catch(error => {
+    if (!onError) throw error;
+    onError(error, attempted);
+    return 0;
+  });
 }
 
 export async function syncContextToQdrant(context: VectorNote): Promise<void> {
@@ -283,8 +308,9 @@ export async function removeFromQdrant(id: string, noteWorkspaceId?: string, upd
     const { prisma } = await import('./prisma');
     const { vectorNotes } = await import('./agent-search-scope');
     const { where } = vectorNotes(noteWorkspaceId);
-    if (await prisma.note.findFirst({ where: { ...where, id }, select: { id: true } })) return;
     revision = point.payload?.updatedAt;
+    const live = await prisma.note.findFirst({ where: { ...where, id }, select: { updatedAt: true } });
+    if (live && live.updatedAt.toISOString() === revision) return;
   }
   await qdrantClient.delete(COLLECTION_NAME, {
     wait: true,
@@ -390,9 +416,9 @@ export async function batchSyncContextsToQdrant(
   await ensureCollection();
   let synced = 0;
   let errors = 0;
-  const onRemovalError = (error: unknown) => {
-    console.error('Qdrant Note cleanup failed:', error);
-    errors++;
+  const onError = (_error: unknown, count = 1) => {
+    console.error('Qdrant Note sync failed for %d records', count);
+    errors += count;
   };
 
   for (let i = 0; i < contexts.length; i += EMBED_BATCH_SIZE) {
@@ -410,16 +436,10 @@ export async function batchSyncContextsToQdrant(
         errors += batch.length;
         return [];
       }
-    }, { onRemovalError });
+    }, { onRemovalError: onError });
 
     for (let j = 0; j < embedded.length; j += BATCH_SIZE) {
-      const upsertBatch = embedded.slice(j, j + BATCH_SIZE);
-      try {
-        synced += await upsertNotes(upsertBatch, onRemovalError);
-      } catch (err) {
-        console.error(`Qdrant upsert failed at offset ${i + j}:`, err);
-        errors += upsertBatch.length;
-      }
+      synced += await upsertNotes(embedded.slice(j, j + BATCH_SIZE), onError);
     }
   }
 
