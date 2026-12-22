@@ -54,8 +54,7 @@ const milestoneTie = (a: OverviewIssue, b: OverviewIssue) =>
 const dateOrder = (a: Date | null, b: Date | null) =>
   (a?.getTime() ?? Infinity) - (b?.getTime() ?? Infinity);
 
-/** The active status an issue saved before project statuses existed is counted in, by the label it was saved with. */
-export function resolveLegacyStatus<Status extends Pick<ProjectHomeStatus, 'name' | 'displayName' | 'isFinal'>>(
+export function matchLegacyStatus<Status extends Pick<ProjectHomeStatus, 'name' | 'displayName'>>(
   label: string, activeStatuses: Status[],
 ) {
   if (!label) return null;
@@ -63,8 +62,18 @@ export function resolveLegacyStatus<Status extends Pick<ProjectHomeStatus, 'name
   if (exact.length === 1) return exact[0];
   const key = normalizeStatus(label);
   const matches = activeStatuses.filter(status => [status.name, status.displayName].some(name => normalizeStatus(name) === key));
-  if (matches.length === 1) return matches[0];
-  if (!isLegacyFinal(label)) return null;
+  return matches.length === 1 ? matches[0] : null;
+}
+
+/**
+ * Summary counts can group an unmatched legacy final label under `done` or the only final status.
+ * Progress uses {@link matchLegacyStatus} because that fallback could turn “completed” into “cancelled”.
+ */
+export function resolveLegacyStatus<Status extends Pick<ProjectHomeStatus, 'name' | 'displayName' | 'isFinal'>>(
+  label: string, activeStatuses: Status[],
+) {
+  const matched = matchLegacyStatus(label, activeStatuses);
+  if (matched || !isLegacyFinal(label)) return matched;
   const finalStatuses = activeStatuses.filter(status => status.isFinal);
   return finalStatuses.find(status => status.name === 'done') ?? (finalStatuses.length === 1 ? finalStatuses[0] : null);
 }
@@ -367,7 +376,7 @@ export async function loadProjectHome(projectId: string, workspaceId: string, us
       take: PAGE_SIZE,
       orderBy: pageOrder,
     }))) {
-      // Resolve old labels for Project Home only. A linked status takes precedence.
+      // A linked status takes precedence even when its record is unavailable.
       const batch = stored.map(issue => issue.statusId === null
         ? { ...issue, projectStatus: resolveLegacyStatus(legacyStatusLabel(issue), activeStatuses) }
         : issue);
@@ -586,6 +595,7 @@ export async function loadProjectHome(projectId: string, workspaceId: string, us
     const status = issue.projectStatus?.projectId === projectId ? issue.projectStatus : null;
     return {
       ...issueRef(issue),
+      type: issue.type,
       milestoneId: issue.milestoneId && milestoneIds.has(issue.milestoneId) ? issue.milestoneId : null,
       statusId: status?.id ?? null,
       status: status?.displayName ?? status?.name ?? (legacyStatusLabel(issue) || 'No status'),

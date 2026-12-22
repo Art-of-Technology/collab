@@ -6,11 +6,17 @@ const folder = 'src/app/(main)/[workspaceId]/projects/[projectSlug]';
 const jsx = { 'react/jsx-runtime': require('react/jsx-runtime') };
 const loadWork = () => load(folder + '/ProjectWork.tsx', {
   ...jsx, react: React,
+  './ProjectProgress': { ProjectProgress: 'section' },
+  'next/navigation': { useSearchParams: () => {
+    const [query, change] = React.useState('');
+    window.history.replaceState = (_, __, url) => change(url);
+    return new URLSearchParams(query);
+  } },
   'next/link': { default: ({ scroll, prefetch, ...props }) => React.createElement('a', props) },
   '@/components/issue/IssueDetailModal': { IssueDetailModal: 'aside' },
   '@/hooks/useIssueModalUrlState': { useIssueModalUrlState: () => ({ setSelectedIssueId() {} }) },
   '@/lib/utils': { cn: (...values) => values.filter(Boolean).join(' ') },
-}).ProjectWork;
+}, { window, URLSearchParams }).ProjectWork;
 
 test('old board URLs open the correct Work sub-view, using only the matching project binding', async () => {
   const params = Promise.resolve({ workspaceId: 'example-space', projectSlug: 'studio' });
@@ -136,6 +142,10 @@ test('Work regroups refreshed issues in place and carries the filter between the
     assert.match(document.body.textContent, /Unplanned/);
     assert.doesNotMatch(document.body.textContent, /Move me|Empty|Unknown/);
     assert.equal(document.querySelector('a').textContent, 'Show all issues');
+    await React.act(async () => window.history.replaceState(null, '', '?tab=work'));
+    await render(moving);
+    assert.equal(groups()[0].getAttribute('aria-label'), 'Backlog');
+    await render(moving, { waitingIssueIds: ['stay', 'loose'] });
     await click([...document.querySelectorAll('button')].find(button => button.textContent === 'By milestone'));
     assert.equal(groups().length, 2);
     assert.match(groups()[0].textContent, /0 of 1/);
