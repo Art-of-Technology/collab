@@ -101,6 +101,7 @@ let db, app;
 before(async () => {
   db = await seed();
   db.psql(readFileSync('prisma/migrations/20261214000100_workspace_search/migration.sql', 'utf8'));
+  db.psql(readFileSync('prisma/migrations/20261222000100_note_body_words/migration.sql', 'utf8'));
   app = await integrated(db.prisma);
 });
 after(async () => { app?.close(); await db?.stop(); });

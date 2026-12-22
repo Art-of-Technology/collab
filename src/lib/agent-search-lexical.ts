@@ -352,10 +352,19 @@ function relatedWordMatches(query: SearchQuery, scope: SearchScope) {
   // \m and \M need a word character at the edge, and under LC_CTYPE=C non-ASCII letters
   // are not, so `kaydı` would never match. Check the neighbours instead; like the
   // keyword parser, an underscore separates words.
-  const pattern = `(?<![[:alnum:]])(?:${text.split(' or ').join('|')})(?![[:alnum:]])`;
+  const words = text.split(' or ');
+  const pattern = `(?<![[:alnum:]])(?:${words.join('|')})(?![[:alnum:]])`;
   const s = source(scope, 'note');
+  // Keep the GIN lookup separate from the title and ID alternatives. The index
+  // marks oversized bodies and tokens for recheck. In the C locale a non-ASCII
+  // query word may split into several keys, so retain all visible Notes then.
+  const candidates = /^[a-zA-Z0-9 ]+$/.test(text) ? sql`
+    AND (d.title ~* ${pattern} OR lower(d.id) = lower(${text}) OR d.id IN (
+      SELECT d.id FROM "Note" d WHERE ${s.eligible} AND ${s.where}
+        AND wssearch_note_words(d.content) && (ARRAY['!overflow'] || ${words.map(word => word.toLowerCase())}::text[])
+    ))` : Prisma.empty;
   return sql`WITH visible AS MATERIALIZED (
-    SELECT d.id, d.title, d.content FROM "Note" d WHERE ${s.eligible} AND ${s.where}
+    SELECT d.id, d.title, d.content FROM "Note" d WHERE ${s.eligible} AND ${s.where} ${candidates}
   ), scored AS MATERIALIZED (
     SELECT id, lower(id) = lower(${text}) AS "exactIdentifier",
       regexp_count(title, ${pattern}, 1, 'i') + 0.4::float *

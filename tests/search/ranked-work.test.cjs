@@ -33,6 +33,7 @@ before(async () => {
   db = await seed();
   // The search indexes production has, so the plans under test are the ones it runs.
   db.psql(readFileSync(resolve('prisma/migrations/20261214000100_workspace_search/migration.sql'), 'utf8'));
+  db.psql(readFileSync(resolve('prisma/migrations/20261222000100_note_body_words/migration.sql'), 'utf8'));
   search = services(db.prisma).search;
   provider = getCollection => withProvider(db.prisma, getCollection);
 });
@@ -396,4 +397,82 @@ test('A related Note whose expiry has passed stays hidden from a reader who did 
   // The author still sees their own expired Note, as before.
   const own = await notes.relatedNoteCandidates({ kind: 'session', userId: 'owner', workspaceId: 'w' }, 'gangway', { preferredProjectId: 'p1', limit: 5 });
   assert.deepEqual(own.map(n => n.id).sort(), ['current', 'lapsed']);
+});
+
+function relatedRanking(text) {
+  const lexical = load('src/lib/agent-search-lexical.ts', { '@/lib/prisma': { prisma: db.prisma } });
+  const scope = { workspaceId: 'w', userId: 'reader', filters: {} };
+  return {
+    rank: lexical.rankedNoteLinksQuery({ query: text, limit: 5 }, scope, 'p1'),
+    recheck: lexical.noteLinksRecheckQuery(scope),
+  };
+}
+
+test('Indexed candidates preserve readable matches', async () => {
+  const { service, query } = provider(() => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  const data = [
+    ['mooring', 'Memo', 'Exact ID only'],
+    ['both', 'Mooring', '<p>MOORING-line deck_mooring</p>'],
+    ['late', 'Memo', 'ordinary '.repeat(2000) + '<b>mooring</b>'],
+    ['token', 'Memo', 'x'.repeat(10000) + ' mooring'],
+    ['overflow', 'Memo', 'x'.repeat(1048577) + ' mooring'],
+    ['near', 'Memo', '<p class="mooring">moorings</p>' + 'x'.repeat(3000)],
+    ['accent', 'Memo', '<p>ölçümden</p>'],
+    ['private', 'Mooring mooring', 'mooring'],
+  ].map(([id, title, content]) => ({ id, title, content, authorId: 'owner', workspaceId: 'w',
+    projectId: 'p1', scope: 'PROJECT', isRestricted: id === 'private' }));
+  await db.prisma.note.createMany({ data });
+  const find = async text => Array.from(await notes.relatedNoteCandidates(session, text), n => [n.id, n.score]);
+  // Pin the full matcher's order and weights, including a title and body on the same Note.
+  const hits = [['both', 1.8], ['late', 0.4], ['overflow', 0.4], ['token', 0.4]];
+  assert.deepEqual(await find('Mooring'), [['mooring', 0], ...hits]);
+  assert.deepEqual(await find('mooring or ölçümden'), [hits[0], ['accent', 0.4], ...hits.slice(1)]);
+
+  db.psql('ANALYZE "Note"');
+  const { rank, recheck } = relatedRanking('mooring');
+  await db.prisma.$transaction(async tx => {
+    assert.deepEqual((await tx.$queryRaw(rank)).map(n => n.id), ['mooring', 'both', 'late', 'overflow', 'token']);
+    await tx.note.update({ where: { id: 'both' }, data: { isRestricted: true } });
+    assert.deepEqual((await tx.$queryRaw(recheck)).map(n => n.id).sort(), ['late', 'mooring', 'overflow', 'token']);
+    // Even on this small table, the ASCII ranking must have an indexed body path.
+    await tx.$executeRawUnsafe('SET LOCAL enable_seqscan = off');
+    const plan = await tx.$queryRaw(Prisma.sql`EXPLAIN (COSTS OFF) ${rank}`);
+    assert.ok(plan.some(row => row['QUERY PLAN'].includes('wssearch_note_body_words')), 'expected indexed body candidates');
+  });
+});
+
+test('Long Note lookup meets budget', async t => {
+  // CLB-1748: 1,000 readable Notes, 65% long, with the production indexes. ANALYZE only.
+  db.psql(`DELETE FROM "Note";
+    INSERT INTO "Note" (id,title,content,"authorId","workspaceId","projectId",scope,"updatedAt")
+    SELECT 'shape'||n, 'Routine memo '||n,
+      (SELECT string_agg('<p>ordinary paragraph '||md5(n||'-'||k)||' about routine operations.</p>', '')
+       FROM generate_series(1, CASE WHEN n % 20 < 13 THEN 280 + (n * 37) % 290 ELSE 30 + (n * 37) % 85 END) k),
+      'owner','w','p'||(1+n%3),'PROJECT',now()
+    FROM generate_series(1,1000) n;
+    INSERT INTO "Note" (id,title,content,"authorId","workspaceId","projectId",scope,"updatedAt") VALUES
+      ('hawser-title','Hawser decision','<p>Memo</p>','owner','w','p2','PROJECT',now()),
+      ('hawser-body','Memo','<p>We chose the <b>capstan</b> route.</p>','owner','w','p1','PROJECT',now()),
+      ('hawser-tail','Memo',repeat('<p>ordinary paragraph.</p>',1500)||'<p>Bollard</p>','owner','w','p3','PROJECT',now()),
+      ('hawser-near','Memo','<p>capstans and bollards</p>','owner','w','p1','PROJECT',now());
+    ANALYZE "Note";`);
+  const { service, query } = provider(() => {});
+  const notes = load('src/lib/agent-search-related.ts', { './agent-search': service, './agent-search-query': query });
+  const session = { kind: 'session', userId: 'reader', workspaceId: 'w' };
+  const text = 'hawser or capstan or bollard or gunwale or bowsprit or halyard or forestay or yardarm or transom or scupper or taffrail or binnacle';
+  const times = [];
+  for (let i = 0; i < 5; i++) {
+    const start = performance.now();
+    const found = await notes.relatedNoteCandidates(session, text, { preferredProjectId: 'p1', limit: 5 });
+    times.push(Math.round(performance.now() - start));
+    assert.deepEqual(Array.from(found, n => [n.id, n.score]), [['hawser-body', 0.4], ['hawser-title', 1], ['hawser-tail', 0.4]]);
+  }
+  const { rank } = relatedRanking(text);
+  const rows = await db.prisma.$queryRaw(Prisma.sql`EXPLAIN (ANALYZE, COSTS OFF) ${rank}`);
+  const plan = rows.map(row => row['QUERY PLAN']).join('\n');
+  t.diagnostic(`Long Note lookup in ms: ${times.join(', ')}\n${plan}`);
+  if (process.env.WORKSPACE_BENCHMARK === '1') assert.ok(times.filter(ms => ms < 100).length >= 3);
+  assert.match(plan, /Bitmap Index Scan on wssearch_note_body_words/);
 });
