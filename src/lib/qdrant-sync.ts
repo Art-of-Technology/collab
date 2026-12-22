@@ -177,7 +177,7 @@ function upsertNotes(notes: EmbeddedNote[], onError?: (error: unknown, count?: n
   let attempted = notes.length;
   return withCurrentNotes(notes, async current => {
     attempted = current.length;
-    if (!attempted) return 0;
+    if (!attempted) return [];
     await qdrantClient.upsert(COLLECTION_NAME, {
       wait: true,
       // Compare the stored revision atomically for each ID so a late write cannot replace a newer one.
@@ -212,11 +212,11 @@ function upsertNotes(notes: EmbeddedNote[], onError?: (error: unknown, count?: n
       })),
     });
     // A revocation can finish deleting the point while this write is in flight.
-    return withCurrentNotes(current, async remaining => remaining.length, { written: true, onRemovalError: onError });
+    return withCurrentNotes(current, async remaining => remaining, { written: true, onRemovalError: onError });
   }, { onRemovalError: onError }).catch(error => {
     if (!onError) throw error;
     onError(error, attempted);
-    return 0;
+    return [];
   });
 }
 
@@ -439,7 +439,22 @@ export async function batchSyncContextsToQdrant(
     }, { onRemovalError: onError });
 
     for (let j = 0; j < embedded.length; j += BATCH_SIZE) {
-      synced += await upsertNotes(embedded.slice(j, j + BATCH_SIZE), onError);
+      const remaining = await upsertNotes(embedded.slice(j, j + BATCH_SIZE), onError);
+      if (!remaining.length) continue;
+      const ids = remaining.map(note => cuidToUuid(note.id));
+      try {
+        const points = await qdrantClient.retrieve(COLLECTION_NAME, {
+          ids, with_payload: ['source_id', 'workspaceId', 'updatedAt'], with_vector: false,
+        });
+        const stored = new Map(points.map(point => [point.id, point.payload]));
+        synced += remaining.filter((note, index) => {
+          const payload = stored.get(ids[index]);
+          return payload?.source_id === note.id && payload.workspaceId === note.workspaceId
+            && payload.updatedAt === note.updatedAt.toISOString();
+        }).length;
+      } catch (err) {
+        onError(err, remaining.length);
+      }
     }
   }
 

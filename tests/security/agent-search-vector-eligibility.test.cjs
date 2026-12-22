@@ -294,6 +294,40 @@ test('A stale event or batch cannot remove the current point in another workspac
   await event('context.deleted', { id: note.id });
   assert.equal(vectors.size, 0);
 });
+test('Bulk sync counts only stored Note revisions when a conditional write is skipped', async () => {
+  const batch = [note, { ...note, id: 'saved' }];
+  const { sync, vectors, qdrantClient } = fixture({ note: { findMany: async () => batch } });
+  const id = sync.cuidToUuid(note.id), savedId = sync.cuidToUuid('saved');
+  const retrieve = qdrantClient.retrieve;
+  const reads = [];
+  qdrantClient.retrieve = async (collection, request) => {
+    reads.push(new Set(request.ids));
+    return (await retrieve(collection, request)).reverse();
+  };
+  for (const prior of [
+    { workspaceId: 'other' },
+    { workspaceId: 'other', updatedAt: '' },
+    { workspaceId: 'other', updatedAt: note.updatedAt.toISOString() },
+    { workspaceId: note.workspaceId, updatedAt: '2026-02-01T00:00:00.000Z' },
+  ]) {
+    const protectedPoint = { id, payload: { source_id: note.id, ...prior } };
+    vectors.set(id, protectedPoint);
+    assert.deepEqual({ ...await sync.batchSyncContextsToQdrant(batch) }, { synced: 1, errors: 0 });
+    assert.equal(vectors.get(id), protectedPoint);
+    assert.equal(vectors.get(savedId).payload.updatedAt, note.updatedAt.toISOString());
+    assert.deepEqual(reads.splice(0), [new Set([id, savedId])]);
+  }
+});
+test('A failed bulk read counts only Notes still eligible after the write', async () => {
+  const batch = [note, { ...note, id: 'kept' }];
+  let rows = batch;
+  const { sync, vectors, qdrantClient } = fixture({ note: { findMany: async () => rows } });
+  const upsert = qdrantClient.upsert;
+  qdrantClient.upsert = async (...args) => { await upsert(...args); rows = batch.slice(1); };
+  qdrantClient.retrieve = async () => { throw new Error('read rejected'); };
+  assert.deepEqual({ ...await sync.batchSyncContextsToQdrant(batch) }, { synced: 0, errors: 1 });
+  assert.deepEqual([...vectors.keys()], [sync.cuidToUuid('kept')]);
+});
 test('An existing upsert retry rechecks the Note after access changes', async () => {
   const { event, sync, qdrantClient, sent } = fixture();
   let attempts = 0;

@@ -113,12 +113,16 @@ pair on each page. Making an earlier Note private cannot shift the next page.
 On create and update, handlers look up the current row using the event's
 Note ID and workspace. Single and bulk writers recheck eligibility and the
 source version before embedding, before each upsert attempt and after Qdrant
-confirms the write. If the Note is now ineligible or a newer revision exists,
+processes the request. If the Note is now ineligible or a newer revision exists,
 the writer requests removal of the superseded revision.
 
 Qdrant compares each point's ID and update time before replacing it. An
 older write cannot overwrite a newer point. A retry with the same timestamp
 or a refresh of an undated legacy point must also match the workspace.
+Bulk sync reads back each batch and counts a Note in `stats.contexts.synced`
+only if the stored point ID, source ID, workspace and update time match the
+current Note. A skipped conditional write adds no error. If the read fails,
+each remaining Note in that batch adds one error.
 
 On a deletion event, or when an update or a pre-write check finds no eligible
 row, cleanup first reads the stored point's `updatedAt`. It stops if the point
