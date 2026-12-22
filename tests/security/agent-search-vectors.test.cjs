@@ -162,7 +162,8 @@ test('all six index producers stamp the actual embedding model, but zero-vector 
       }),
       crypto: { default: crypto }, './qdrant-client': {
         qdrantClient: { getCollections: async () => ({ collections: [{ name: 'collab_context' }] }),
-          upsert: async (_, request) => points.push(...request.points) },
+          upsert: async (_, request) => points.push(...request.points),
+          retrieve: async (_, { ids }) => points.filter(point => ids.includes(point.id)) },
         withQdrantRetry: fn => fn(),
       }, './embedding': { createEmbeddingService: () => configured ? {
         model, dimensions: 3, embed: async () => [1, 0, 0], embedBatch: async texts => texts.map(() => [1, 0, 0]),
@@ -171,7 +172,10 @@ test('all six index producers stamp the actual embedding model, but zero-vector 
     const issue = { id: 'issue', title: 'Access issue', workspaceId: 'w', updatedAt: date };
     const activity = { id: 'activity', action: 'UPDATED', itemId: 'issue', workspaceId: 'w', createdAt: date };
     await sync.syncIssueToQdrant(issue); await sync.syncContextToQdrant(note); await sync.syncIssueActivityToQdrant(activity);
-    await sync.batchSyncIssuesToQdrant([issue]); await sync.batchSyncContextsToQdrant([note]); await sync.batchSyncActivitiesToQdrant([activity]);
+    await sync.batchSyncIssuesToQdrant([issue]);
+    const stats = await sync.batchSyncContextsToQdrant([note]);
+    await sync.batchSyncActivitiesToQdrant([activity]);
+    assert.deepEqual({ ...stats }, { synced: 1, errors: 0 });
     assert.equal(points.length, 6);
     for (const point of points) {
       assert.equal(point.payload.embeddingModel, configured ? model : null);

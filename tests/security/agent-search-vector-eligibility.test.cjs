@@ -167,6 +167,7 @@ test('A stale cleanup cannot target a Note republished before the stored revisio
   await sync.syncContextToQdrant(note);
   const retrieve = qdrantClient.retrieve;
   qdrantClient.retrieve = async (...args) => {
+    qdrantClient.retrieve = retrieve;
     await event('context.updated', { id: note.id }, newer);
     return retrieve(...args);
   };
@@ -247,6 +248,75 @@ for (const bulk of [false, true]) {
     });
   }
 }
+for (const bulk of [false, true]) {
+  for (const timing of ['before write', 'after write', 'during removal', 'pending']) {
+    test(`A ${bulk ? 'bulk' : 'single'} Note edit in the same millisecond stays current (${timing})`, async () => {
+      const replacement = { ...note, title: 'Replacement' };
+      let row = note;
+      const { sync, vectors, qdrantClient, embedding } = fixture({ note: {
+        findMany: async () => row ? [row] : [], findFirst: async () => row,
+      } });
+      embedding.embed = async text => text.startsWith('Replacement') ? [0, 1, 0] : [1, 0, 0];
+      embedding.embedBatch = texts => Promise.all(texts.map(embedding.embed));
+      const send = async record => bulk ? sync.batchSyncContextsToQdrant([record]) : sync.syncContextToQdrant(record);
+      const replace = async () => {
+        row = replacement;
+        if (timing !== 'pending') await send(replacement);
+      };
+      if (timing === 'during removal') {
+        await send(note);
+        row = null;
+        const remove = qdrantClient.delete;
+        qdrantClient.delete = async (...args) => { await replace(); return remove(...args); };
+        await sync.removeFromQdrant(note.id, note.workspaceId);
+      } else {
+        const upsert = qdrantClient.upsert;
+        qdrantClient.upsert = async (...args) => {
+          qdrantClient.upsert = upsert;
+          if (timing === 'before write') await replace();
+          await upsert(...args);
+          if (timing !== 'before write') await replace();
+        };
+        const result = await send(note);
+        if (bulk) assert.deepEqual({ ...result }, { synced: 0, errors: 0 });
+      }
+      const saved = vectors.get(sync.cuidToUuid(note.id));
+      if (timing === 'pending') assert.equal(saved, undefined);
+      else assert.deepEqual(saved?.vector, [0, 1, 0]);
+    });
+  }
+}
+test('A current bulk edit retries a conditional write overtaken in the same millisecond', async () => {
+  let row = note;
+  const { sync, vectors, qdrantClient, embedding } = fixture({ note: {
+    findMany: async () => [row], findFirst: async () => row,
+  } });
+  const older = Promise.withResolvers(), newer = Promise.withResolvers();
+  const written = Promise.withResolvers(), delivered = Promise.withResolvers();
+  const upsert = qdrantClient.upsert;
+  qdrantClient.upsert = async (...args) => {
+    older.resolve();
+    await newer.promise;
+    await upsert(...args);
+    written.resolve();
+    await delivered.promise;
+  };
+  const pending = sync.syncContextToQdrant(note);
+  await older.promise;
+  row = { ...note, title: 'Replacement' };
+  embedding.embedBatch = async () => [[0, 1, 0]];
+  qdrantClient.upsert = async (...args) => {
+    qdrantClient.upsert = upsert;
+    newer.resolve();
+    await written.promise;
+    await upsert(...args);
+  };
+  const result = await sync.batchSyncContextsToQdrant([row]);
+  delivered.resolve();
+  await pending;
+  assert.deepEqual({ ...result }, { synced: 1, errors: 0 });
+  assert.deepEqual(vectors.get(sync.cuidToUuid(note.id))?.vector, [0, 1, 0]);
+});
 test('A failed bulk write counts only failed operations after successful cleanup', async () => {
   let rows = [note, { ...note, id: 'other' }];
   const { sync, embedding, qdrantClient, vectors } = fixture({ note: {
@@ -315,7 +385,7 @@ test('Bulk sync counts only stored Note revisions when a conditional write is sk
     assert.deepEqual({ ...await sync.batchSyncContextsToQdrant(batch) }, { synced: 1, errors: 0 });
     assert.equal(vectors.get(id), protectedPoint);
     assert.equal(vectors.get(savedId).payload.updatedAt, note.updatedAt.toISOString());
-    assert.deepEqual(reads.splice(0), [new Set([id, savedId])]);
+    assert.deepEqual(reads.splice(0), [new Set([id, savedId]), new Set([id, savedId])]);
   }
 });
 test('A failed bulk read counts only Notes still eligible after the write', async () => {
@@ -324,7 +394,11 @@ test('A failed bulk read counts only Notes still eligible after the write', asyn
   const { sync, vectors, qdrantClient } = fixture({ note: { findMany: async () => rows } });
   const upsert = qdrantClient.upsert;
   qdrantClient.upsert = async (...args) => { await upsert(...args); rows = batch.slice(1); };
-  qdrantClient.retrieve = async () => { throw new Error('read rejected'); };
+  const retrieve = qdrantClient.retrieve;
+  qdrantClient.retrieve = async (...args) => {
+    if (vectors.size) throw new Error('read rejected');
+    return retrieve(...args);
+  };
   assert.deepEqual({ ...await sync.batchSyncContextsToQdrant(batch) }, { synced: 0, errors: 1 });
   assert.deepEqual([...vectors.keys()], [sync.cuidToUuid('kept')]);
 });

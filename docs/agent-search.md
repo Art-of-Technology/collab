@@ -118,26 +118,32 @@ the writer requests removal of the old revision without waiting for a
 replacement.
 
 Qdrant skips a Note write if the point with the same ID has a later ISO
-`updatedAt` timestamp, even in another workspace. A retry with the same
-timestamp or a refresh of a legacy point with a missing or empty `updatedAt`
-requires a workspace match.
+`updatedAt` timestamp, even in another workspace. Refreshing a legacy point
+with a missing or empty `updatedAt` requires a workspace match.
 
-Bulk sync reads back the points for Notes that pass the post-write check.
-`stats.contexts.synced` counts a Note only if the stored point ID, source ID,
-workspace and update time match the current Note. A skipped conditional
-write adds no error. A failed upsert or read adds one error to
-`stats.contexts.errors` per Note in that request. Each failed removal adds
-one error separately.
+Two edits can share a version and a timestamp. Each write gets a random
+`writeId` independent of the text. Before rechecking the database, the
+writer reads the stored identifiers and dates. Replacing a point with the
+same timestamp requires both the same workspace and the observed write ID.
+
+For Notes that pass the post-write check, the writer reads back identifiers
+and dates only. If a point disappeared or a different write won at the same
+timestamp, the writer rechecks the Note and retries once without embedding
+it again. Bulk sync counts a Note in `stats.contexts.synced` only if the
+stored point ID, source ID, workspace, update time and write ID match.
+A skipped conditional write adds no error. A failed upsert or read adds one
+error to `stats.contexts.errors` per Note in that request. Each failed
+removal adds one error separately.
 
 On a deletion event, or when an update or a pre-write check finds no eligible
-row, cleanup first reads the stored point's `updatedAt`. It stops if the point
+row, cleanup reads the stored `updatedAt` and `writeId`. It stops if the point
 is missing or PostgreSQL shows that the stored revision is still eligible
 in that workspace.
 
-Each Note deletion uses one Qdrant filter matching the point ID, `workspaceId`
-and `updatedAt`. If the lookup found no `updatedAt`, the field must still be
-empty at deletion. Single writes retry transient upsert and post-write
-cleanup failures.
+Each Note deletion matches the point ID, `workspaceId`, `updatedAt` and
+`writeId`. Fields missing on a legacy point must still be empty at deletion.
+Post-write cleanup targets its own write ID so it cannot remove a replacement.
+Single writes retry transient upsert and post-write cleanup failures.
 
 Moving a folder to Trash or reaching an expiry time emits no Note event, so
 neither change alone triggers cleanup. CLB-393 retires these legacy handlers

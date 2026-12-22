@@ -132,7 +132,7 @@ type EmbeddedNote = VectorNote & { vector: number[] };
 async function withCurrentNotes<T extends VectorNote, R>(
   notes: T[],
   send: (current: T[]) => Promise<R>,
-  { written, onRemovalError }: { written?: boolean; onRemovalError?: (error: unknown) => void } = {},
+  { writeId, onRemovalError }: { writeId?: string; onRemovalError?: (error: unknown) => void } = {},
 ) {
   const { prisma } = await import('./prisma');
   const { canEmbedNote, vectorNotes } = await import('./agent-search-scope');
@@ -150,17 +150,14 @@ async function withCurrentNotes<T extends VectorNote, R>(
   const eligible: T[] = [];
   for (const note of notes) {
     const row = current.get(note.id);
-    if (!row || !canEmbedNote(row)) {
-      if (note.workspaceId) {
-        removals.push(removeFromQdrant(note.id, note.workspaceId, written ? note.updatedAt : undefined));
-      }
-    } else if (canEmbedNote(note) && note.workspaceId === row.workspaceId
+    const allowed = row && canEmbedNote(row);
+    if (allowed && canEmbedNote(note) && note.workspaceId === row.workspaceId
       && note.version === row.version && note.updatedAt.getTime() === row.updatedAt.getTime()
       && note.title === row.title && note.content === row.content) {
       eligible.push({ ...note, ...row });
-    } else if (note.workspaceId && (written || note.updatedAt < row.updatedAt)) {
-      // The Note may be eligible again while the previous revision is still in flight.
-      removals.push(removeFromQdrant(note.id, note.workspaceId, note.updatedAt));
+    } else if (note.workspaceId && (!allowed || writeId || note.updatedAt < row.updatedAt)) {
+      const written = writeId ? { writeId, updatedAt: note.updatedAt } : undefined;
+      removals.push(removeFromQdrant(note.id, note.workspaceId, written));
     }
   }
   const [result, ...deleted] = await Promise.allSettled([send(eligible), ...removals]);
@@ -173,51 +170,89 @@ async function withCurrentNotes<T extends VectorNote, R>(
   return result.value;
 }
 
-function upsertNotes(notes: EmbeddedNote[], onError?: (error: unknown, count?: number) => void) {
+function sameWrite(writeId: unknown) {
+  return typeof writeId === 'string' ? { key: 'writeId', match: { value: writeId } } : { is_empty: { key: 'writeId' } };
+}
+
+async function storedNotes(notes: EmbeddedNote[]) {
+  const points = await qdrantClient.retrieve(COLLECTION_NAME, {
+    ids: notes.map(note => cuidToUuid(note.id)),
+    with_payload: ['source_id', 'workspaceId', 'updatedAt', 'writeId'], with_vector: false,
+  });
+  return new Map(points.map(point => [point.id, point.payload]));
+}
+
+async function upsertNotes(notes: EmbeddedNote[], onError?: (error: unknown, count?: number) => void, retry = true): Promise<number> {
   let attempted = notes.length;
-  return withCurrentNotes(notes, async current => {
-    attempted = current.length;
-    if (!attempted) return [];
-    await qdrantClient.upsert(COLLECTION_NAME, {
-      wait: true,
-      // Compare the stored revision atomically for each ID so a late write cannot replace a newer one.
-      update_filter: { should: current.map(note => ({
-        must: [{ has_id: [cuidToUuid(note.id)] }],
-        should: [
-          { key: 'updatedAt', range: { lt: note.updatedAt.toISOString() } },
-          {
-            must: [{ key: 'workspaceId', match: { value: note.workspaceId } }],
-            should: [
-              { key: 'updatedAt', match: { value: note.updatedAt.toISOString() } },
-              // Legacy events could omit the date or store an empty string.
-              { key: 'updatedAt', match: { value: '' } },
-              { is_empty: { key: 'updatedAt' } },
-            ],
+  try {
+    // Read before the database recheck. Two different edits can share both version and millisecond.
+    const prior = await storedNotes(notes);
+    const writeId = crypto.randomUUID();
+    const remaining = await withCurrentNotes(notes, async current => {
+      attempted = current.length;
+      if (!attempted) return [];
+      await qdrantClient.upsert(COLLECTION_NAME, {
+        wait: true,
+        // Compare the stored revision atomically for each ID so a late write cannot replace a newer one.
+        update_filter: { should: current.map(note => ({
+          must: [{ has_id: [cuidToUuid(note.id)] }],
+          should: [
+            { key: 'updatedAt', range: { lt: note.updatedAt.toISOString() } },
+            {
+              must: [{ key: 'workspaceId', match: { value: note.workspaceId } }],
+              should: [
+                { must: [
+                  { key: 'updatedAt', match: { value: note.updatedAt.toISOString() } },
+                  sameWrite(prior.get(cuidToUuid(note.id))?.writeId),
+                ] },
+                // Legacy events could omit the date or store an empty string.
+                { key: 'updatedAt', match: { value: '' } },
+                { is_empty: { key: 'updatedAt' } },
+              ],
+            },
+          ],
+        })) },
+        points: current.map(note => ({
+          id: cuidToUuid(note.id),
+          vector: note.vector,
+          payload: {
+            type: 'context',
+            writeId,
+            source_id: note.id,
+            embeddingModel: embeddingService?.model || null,
+            projectId: note.projectId || '',
+            workspaceId: note.workspaceId,
+            authorId: note.authorId,
+            createdAt: note.createdAt.toISOString(),
+            updatedAt: note.updatedAt.toISOString(),
           },
-        ],
-      })) },
-      points: current.map(note => ({
-        id: cuidToUuid(note.id),
-        vector: note.vector,
-        payload: {
-          type: 'context',
-          source_id: note.id,
-          embeddingModel: embeddingService?.model || null,
-          projectId: note.projectId || '',
-          workspaceId: note.workspaceId,
-          authorId: note.authorId,
-          createdAt: note.createdAt.toISOString(),
-          updatedAt: note.updatedAt.toISOString(),
-        },
-      })),
-    });
-    // A revocation can finish deleting the point while this write is in flight.
-    return withCurrentNotes(current, async remaining => remaining, { written: true, onRemovalError: onError });
-  }, { onRemovalError: onError }).catch(error => {
+        })),
+      });
+      // A revocation can finish deleting the point while this write is in flight.
+      return withCurrentNotes(current, async rows => rows, { writeId, onRemovalError: onError });
+    }, { onRemovalError: onError });
+    attempted = remaining.length;
+    if (!attempted) return 0;
+    const stored = await storedNotes(remaining);
+    let synced = 0;
+    const collisions: EmbeddedNote[] = [];
+    for (const note of remaining) {
+      const payload = stored.get(cuidToUuid(note.id));
+      if (!payload) collisions.push(note);
+      else if (payload.source_id === note.id && payload.workspaceId === note.workspaceId
+        && payload.updatedAt === note.updatedAt.toISOString()) {
+        if (payload.writeId === writeId) synced++;
+        else collisions.push(note);
+      }
+    }
+    // Recheck only a contested edit. A newer point or another workspace must stay untouched.
+    if (retry && collisions.length) synced += await upsertNotes(collisions, onError, false);
+    return synced;
+  } catch (error) {
     if (!onError) throw error;
     onError(error, attempted);
-    return [];
-  });
+    return 0;
+  }
 }
 
 export async function syncContextToQdrant(context: VectorNote): Promise<void> {
@@ -289,7 +324,9 @@ export async function syncIssueActivityToQdrant(activity: {
 // Deletion
 // ---------------------------------------------------------------------------
 
-export async function removeFromQdrant(id: string, noteWorkspaceId?: string, updatedAt?: Date): Promise<void> {
+export async function removeFromQdrant(
+  id: string, noteWorkspaceId?: string, written?: { updatedAt: Date; writeId: string },
+): Promise<void> {
   await ensureCollection();
   if (noteWorkspaceId === undefined) {
     try {
@@ -301,14 +338,16 @@ export async function removeFromQdrant(id: string, noteWorkspaceId?: string, upd
   }
 
   const ids = [cuidToUuid(id)];
-  let revision: unknown = updatedAt?.toISOString();
-  if (!updatedAt) {
-    const [point] = await qdrantClient.retrieve(COLLECTION_NAME, { ids, with_payload: ['updatedAt'], with_vector: false });
+  let revision: unknown = written?.updatedAt.toISOString();
+  let writeId: unknown = written?.writeId;
+  if (!written) {
+    const [point] = await qdrantClient.retrieve(COLLECTION_NAME, { ids, with_payload: ['updatedAt', 'writeId'], with_vector: false });
     if (!point) return;
     const { prisma } = await import('./prisma');
     const { vectorNotes } = await import('./agent-search-scope');
     const { where } = vectorNotes(noteWorkspaceId);
     revision = point.payload?.updatedAt;
+    writeId = point.payload?.writeId;
     const live = await prisma.note.findFirst({ where: { ...where, id }, select: { updatedAt: true } });
     if (live && live.updatedAt.toISOString() === revision) return;
   }
@@ -316,6 +355,7 @@ export async function removeFromQdrant(id: string, noteWorkspaceId?: string, upd
     wait: true,
     filter: { must: [
       { has_id: ids },
+      sameWrite(writeId),
       { key: 'workspaceId', match: { value: noteWorkspaceId } },
       typeof revision === 'string' ? { key: 'updatedAt', match: { value: revision } } : { is_empty: { key: 'updatedAt' } },
     ] },
@@ -439,22 +479,7 @@ export async function batchSyncContextsToQdrant(
     }, { onRemovalError: onError });
 
     for (let j = 0; j < embedded.length; j += BATCH_SIZE) {
-      const remaining = await upsertNotes(embedded.slice(j, j + BATCH_SIZE), onError);
-      if (!remaining.length) continue;
-      const ids = remaining.map(note => cuidToUuid(note.id));
-      try {
-        const points = await qdrantClient.retrieve(COLLECTION_NAME, {
-          ids, with_payload: ['source_id', 'workspaceId', 'updatedAt'], with_vector: false,
-        });
-        const stored = new Map(points.map(point => [point.id, point.payload]));
-        synced += remaining.filter((note, index) => {
-          const payload = stored.get(ids[index]);
-          return payload?.source_id === note.id && payload.workspaceId === note.workspaceId
-            && payload.updatedAt === note.updatedAt.toISOString();
-        }).length;
-      } catch (err) {
-        onError(err, remaining.length);
-      }
+      synced += await upsertNotes(embedded.slice(j, j + BATCH_SIZE), onError);
     }
   }
 
