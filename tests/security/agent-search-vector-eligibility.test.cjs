@@ -29,12 +29,17 @@ function fixture(database) {
   const qdrantClient = {
     getCollections: async () => ({ collections: [{ name: 'collab_context' }] }),
     upsert: async (_, { points }) => points.forEach(p => { writes.push(p); vectors.set(p.id, p); }),
+    retrieve: async (_, { ids, with_payload }) => ids.filter(id => vectors.has(id)).map(id => ({
+      id, payload: Object.fromEntries(with_payload.map(key => [key, vectors.get(id).payload[key]])),
+    })),
     delete: async (_, { points, filter }) => {
       if (points) return points.forEach(id => vectors.delete(id));
-      const [ids, workspace] = filter.must;
-      assert.equal(workspace.key, 'workspaceId');
-      for (const id of ids.has_id) {
-        if (vectors.get(id)?.payload.workspaceId === workspace.match.value) vectors.delete(id);
+      for (const [id, { payload }] of vectors) {
+        if (filter.must.every(condition => {
+          if (condition.has_id) return condition.has_id.includes(id);
+          if (condition.is_empty) return payload[condition.is_empty.key] == null;
+          return payload[condition.key] === condition.match.value;
+        })) vectors.delete(id);
       }
     },
   };
@@ -59,7 +64,15 @@ function fixture(database) {
     current = record;
     return listeners[kind]({ type: kind, data: { context }, workspace: { id: 'w' } });
   };
-  return { scope, sync, vectors, sent, writes, event, context, lookups, embedding, qdrantClient };
+  const revokeDuringWrite = () => {
+    const upsert = qdrantClient.upsert;
+    qdrantClient.upsert = async (...args) => {
+      qdrantClient.upsert = upsert;
+      await upsert(...args);
+      current = null;
+    };
+  };
+  return { scope, sync, vectors, sent, writes, event, context, lookups, embedding, qdrantClient, revokeDuringWrite };
 }
 test('Sensitive, private or incompletely classified Notes never reach an embedding or upsert', async () => {
   const { sync, event, sent, writes } = fixture({ note: { findFirst: async () => null, findMany: async () => [note] } });
@@ -94,8 +107,9 @@ test('Note events re-read the current eligible row and never send stale event te
   await event('context.updated', { ...stale, isEncrypted: false }, null);
   assert.equal(sent.length, 1);
   assert.equal(vectors.size, 0);
+  const reads = lookups.length;
   await event('context.created', { ...stale, id: undefined }, note);
-  assert.equal(lookups.length, 2);
+  assert.equal(lookups.length, reads);
   assert.equal(sent.length, 1);
 });
 test('A revocation during embedding cannot be undone by the older Note event', async () => {
@@ -123,6 +137,79 @@ for (const bulk of [false, true]) test('Revocation during a ' + (bulk ? 'bulk' :
   else await sync.syncContextToQdrant(note);
   assert.equal(writes.length, 1);
   assert.equal(vectors.size, 0);
+});
+for (const path of ['single', 'bulk', 'context.updated', 'context.deleted']) {
+  test('Delayed ' + path + ' cleanup preserves a republished Note in the same workspace', async () => {
+    const { sync, event, vectors, qdrantClient, revokeDuringWrite } = fixture();
+    const newer = { ...note, content: 'Republished', updatedAt: new Date('2026-02-01') };
+    if (path.startsWith('context.')) await sync.syncContextToQdrant(note);
+    else revokeDuringWrite();
+    const remove = qdrantClient.delete;
+    qdrantClient.delete = async (...args) => {
+      await event('context.updated', { id: note.id }, newer);
+      await remove(...args);
+    };
+    if (path === 'single') await sync.syncContextToQdrant(note);
+    else if (path === 'bulk') assert.deepEqual({ ...await sync.batchSyncContextsToQdrant([note]) }, { synced: 0, errors: 0 });
+    else await event(path, { id: note.id });
+    assert.equal(vectors.get(sync.cuidToUuid(note.id))?.payload.updatedAt, newer.updatedAt.toISOString());
+  });
+}
+test('A stale cleanup cannot target a Note republished before the stored revision is read', async () => {
+  const { sync, event, vectors, qdrantClient } = fixture();
+  const newer = { ...note, content: 'Restored', updatedAt: new Date('2026-03-01') };
+  await sync.syncContextToQdrant(note);
+  const retrieve = qdrantClient.retrieve;
+  qdrantClient.retrieve = async (...args) => {
+    await event('context.updated', { id: note.id }, newer);
+    return retrieve(...args);
+  };
+  await event('context.updated', { id: note.id });
+  assert.equal(vectors.get(sync.cuidToUuid(note.id))?.payload.updatedAt, newer.updatedAt.toISOString());
+});
+test('A failed single-write cleanup retries deletion without embedding or writing again', async () => {
+  const { sync, vectors, sent, writes, qdrantClient, revokeDuringWrite } = fixture();
+  revokeDuringWrite();
+  const remove = qdrantClient.delete;
+  let attempts = 0;
+  qdrantClient.delete = async (...args) => {
+    if (++attempts === 1) throw new Error('fetch failed');
+    await remove(...args);
+  };
+  await sync.syncContextToQdrant(note);
+  assert.equal(attempts, 2);
+  assert.equal(sent.length, 1);
+  assert.equal(writes.length, 1);
+  assert.equal(vectors.size, 0);
+});
+test('Rejected Note cleanup reaches the caller while issue deletion remains best effort', async () => {
+  const { sync, qdrantClient, revokeDuringWrite } = fixture();
+  revokeDuringWrite();
+  qdrantClient.delete = async () => { throw new Error('delete rejected'); };
+  await assert.rejects(sync.syncContextToQdrant(note), /delete rejected/);
+  await sync.removeFromQdrant('issue');
+});
+test('Bulk cleanup errors count each rejected deletion and preserve successful siblings', async () => {
+  const batch = ['before', 'embedding', 'writing', 'kept'].map(id => ({ ...note, id }));
+  let current = batch.slice(1);
+  const { sync, vectors, embedding, qdrantClient } = fixture({ note: {
+    findMany: async () => current,
+    findFirst: async ({ where }) => current.find(row => row.id === where.id),
+  } });
+  for (const row of batch.slice(0, 2)) {
+    const id = sync.cuidToUuid(row.id);
+    vectors.set(id, { id, payload: { workspaceId: 'w', updatedAt: row.updatedAt.toISOString() } });
+  }
+  const embed = embedding.embedBatch, upsert = qdrantClient.upsert;
+  embedding.embedBatch = async texts => { current = batch.slice(2); return embed(texts); };
+  qdrantClient.upsert = async (...args) => { await upsert(...args); current = batch.slice(3); };
+  qdrantClient.delete = async () => { throw new Error('delete rejected'); };
+  assert.deepEqual({ ...await sync.batchSyncContextsToQdrant(batch) }, { synced: 1, errors: 3 });
+  assert.ok(vectors.has(sync.cuidToUuid('kept')));
+
+  current = batch.slice(1);
+  qdrantClient.upsert = async () => { throw new Error('upsert rejected'); };
+  assert.deepEqual({ ...await sync.batchSyncContextsToQdrant(batch) }, { synced: 0, errors: 4 });
 });
 test('A stale event or batch cannot remove the current point in another workspace', async () => {
   const { sync, vectors, sent, event } = fixture();

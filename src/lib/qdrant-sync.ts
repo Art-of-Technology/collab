@@ -129,7 +129,11 @@ export async function syncIssueToQdrant(issue: {
 type VectorNote = Prisma.NoteGetPayload<ReturnType<typeof vectorNotes>>;
 type EmbeddedNote = VectorNote & { vector: number[] };
 
-async function withCurrentNotes<T extends VectorNote, R>(notes: T[], send: (current: T[]) => Promise<R>) {
+async function withCurrentNotes<T extends VectorNote, R>(
+  notes: T[],
+  send: (current: T[]) => Promise<R>,
+  { written, onRemovalError }: { written?: boolean; onRemovalError?: (error: unknown) => void } = {},
+) {
   const { prisma } = await import('./prisma');
   const { canEmbedNote, vectorNotes } = await import('./agent-search-scope');
   const workspaces = new Set(notes.map(note => note.workspaceId));
@@ -147,18 +151,26 @@ async function withCurrentNotes<T extends VectorNote, R>(notes: T[], send: (curr
   for (const note of notes) {
     const row = current.get(note.id);
     if (!row || !canEmbedNote(row)) {
-      if (note.workspaceId) removals.push(removeFromQdrant(note.id, note.workspaceId));
+      if (note.workspaceId) {
+        removals.push(removeFromQdrant(note.id, note.workspaceId, written ? note.updatedAt : undefined));
+      }
     } else if (canEmbedNote(note) && note.workspaceId === row.workspaceId
       && note.version === row.version && note.updatedAt.getTime() === row.updatedAt.getTime()
       && note.title === row.title && note.content === row.content) {
       eligible.push({ ...note, ...row });
     }
   }
-  const [result] = await Promise.all([send(eligible), ...removals]);
-  return result;
+  const [result, ...deleted] = await Promise.allSettled([send(eligible), ...removals]);
+  if (result.status === 'rejected') throw result.reason;
+  for (const deletion of deleted) {
+    if (deletion.status === 'fulfilled') continue;
+    if (!onRemovalError) throw deletion.reason;
+    onRemovalError(deletion.reason);
+  }
+  return result.value;
 }
 
-function upsertNotes(notes: EmbeddedNote[]) {
+function upsertNotes(notes: EmbeddedNote[], onRemovalError?: (error: unknown) => void) {
   return withCurrentNotes(notes, async current => {
     if (!current.length) return 0;
     await qdrantClient.upsert(COLLECTION_NAME, {
@@ -179,8 +191,8 @@ function upsertNotes(notes: EmbeddedNote[]) {
       })),
     });
     // A revocation can finish deleting the point while this write is in flight.
-    return withCurrentNotes(current, async remaining => remaining.length);
-  });
+    return withCurrentNotes(current, async remaining => remaining.length, { written: true, onRemovalError });
+  }, { onRemovalError });
 }
 
 export async function syncContextToQdrant(context: VectorNote): Promise<void> {
@@ -252,18 +264,36 @@ export async function syncIssueActivityToQdrant(activity: {
 // Deletion
 // ---------------------------------------------------------------------------
 
-export async function removeFromQdrant(id: string, noteWorkspaceId?: string): Promise<void> {
+export async function removeFromQdrant(id: string, noteWorkspaceId?: string, updatedAt?: Date): Promise<void> {
   await ensureCollection();
-  try {
-    const points = [cuidToUuid(id)];
-    // Match the stored workspace at deletion time, even if the Note has moved since the event.
-    await qdrantClient.delete(COLLECTION_NAME, noteWorkspaceId ? {
-      wait: true,
-      filter: { must: [{ has_id: points }, { key: 'workspaceId', match: { value: noteWorkspaceId } }] },
-    } : { points });
-  } catch (error) {
-    console.error(`Failed to remove ${id} from Qdrant:`, error);
+  if (noteWorkspaceId === undefined) {
+    try {
+      await qdrantClient.delete(COLLECTION_NAME, { points: [cuidToUuid(id)] });
+    } catch (error) {
+      console.error(`Failed to remove ${id} from Qdrant:`, error);
+    }
+    return;
   }
+
+  const ids = [cuidToUuid(id)];
+  let revision: unknown = updatedAt?.toISOString();
+  if (!updatedAt) {
+    const [point] = await qdrantClient.retrieve(COLLECTION_NAME, { ids, with_payload: ['updatedAt'], with_vector: false });
+    if (!point) return;
+    const { prisma } = await import('./prisma');
+    const { vectorNotes } = await import('./agent-search-scope');
+    const { where } = vectorNotes(noteWorkspaceId);
+    if (await prisma.note.findFirst({ where: { ...where, id }, select: { id: true } })) return;
+    revision = point.payload?.updatedAt;
+  }
+  await qdrantClient.delete(COLLECTION_NAME, {
+    wait: true,
+    filter: { must: [
+      { has_id: ids },
+      { key: 'workspaceId', match: { value: noteWorkspaceId } },
+      typeof revision === 'string' ? { key: 'updatedAt', match: { value: revision } } : { is_empty: { key: 'updatedAt' } },
+    ] },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -360,6 +390,10 @@ export async function batchSyncContextsToQdrant(
   await ensureCollection();
   let synced = 0;
   let errors = 0;
+  const onRemovalError = (error: unknown) => {
+    console.error('Qdrant Note cleanup failed:', error);
+    errors++;
+  };
 
   for (let i = 0; i < contexts.length; i += EMBED_BATCH_SIZE) {
     const candidates = contexts.slice(i, i + EMBED_BATCH_SIZE);
@@ -376,12 +410,12 @@ export async function batchSyncContextsToQdrant(
         errors += batch.length;
         return [];
       }
-    });
+    }, { onRemovalError });
 
     for (let j = 0; j < embedded.length; j += BATCH_SIZE) {
       const upsertBatch = embedded.slice(j, j + BATCH_SIZE);
       try {
-        synced += await upsertNotes(upsertBatch);
+        synced += await upsertNotes(upsertBatch, onRemovalError);
       } catch (err) {
         console.error(`Qdrant upsert failed at offset ${i + j}:`, err);
         errors += upsertBatch.length;
