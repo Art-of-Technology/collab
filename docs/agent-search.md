@@ -114,14 +114,15 @@ On create and update, handlers look up the current row using the event's
 Note ID and workspace. Single and bulk writers recheck eligibility and
 compare the workspace, version, `updatedAt`, title and content with PostgreSQL
 before embedding and before and after each upsert attempt. Writers skip
-Notes that fail either check before the write. Qdrant can store a point
-even if the reply never arrives. A failed attempt therefore uses the same
-post-write check and scoped cleanup before retrying or reporting the error.
-If the PostgreSQL check times out or Prisma reports a transient database
-error, the writer retries the check with the original write ID, up to
-three attempts in total. If the check still fails,
-the writer stops and reports the original upsert error, or the read error
-if Qdrant acknowledged the write.
+Notes that fail either check before the write.
+
+Qdrant can store a point even if the reply never arrives. The writer runs
+the same post-write check and scoped cleanup before retrying or reporting
+an error. If this PostgreSQL check times out or returns a recognized
+transient Prisma error, the writer retries only the read, keeping the
+original `writeId` for up to three attempts in total. If the check cannot
+complete, a single write reports the original upsert error, or the read
+error if Qdrant acknowledged the write.
 
 Qdrant skips a Note write if the point with the same ID has a later ISO
 `updatedAt` timestamp, even in another workspace. Refreshing a legacy point
@@ -133,18 +134,20 @@ Before each upsert, the writer reads the stored identifiers and dates,
 then rechecks the Note in PostgreSQL. Replacing a point with the same
 timestamp requires both the same workspace and the observed write ID.
 
-For Notes that pass the post-write check, the writer reads back identifiers
-and dates only. If a point is missing or only its write ID differs, the
-writer rechecks the Note. If it is still current, the writer retries once
-without embedding it again.
+After Qdrant acknowledges an upsert, the writer reads back only identifiers
+and dates for Notes that pass the post-write check. If a point is missing
+or only its write ID differs, the writer rechecks the Note. If it is still
+current, the writer retries once without embedding it again.
 
 Bulk sync counts fetched Notes in `stats.contexts.total`. A Note counts
 toward `stats.contexts.synced` only if the stored point ID, source ID,
 workspace, update time and write ID match. Even a zero vector can count
 as synced. Search checks [semantic readiness](#semantic-readiness) separately.
-A skipped conditional write adds no error. A failed embedding, upsert or
-Qdrant read adds one error to `stats.contexts.errors` per Note in that
-request. Each failed removal adds one error separately.
+A skipped conditional write adds no error. A failed embedding or Qdrant
+read adds one error to `stats.contexts.errors` per Note in that request.
+If an upsert fails or its post-write check cannot complete, bulk sync
+counts one error per submitted Note even when both fail. Each failed
+removal adds one error separately.
 
 On a deletion event, or when an update or a pre-write check finds no eligible
 row, cleanup reads the stored `updatedAt` and `writeId`. A later `updatedAt`
@@ -156,8 +159,9 @@ Each Note deletion matches the point ID, `workspaceId`, `updatedAt` and
 `writeId`. Fields missing on a legacy point must still be empty at deletion.
 If the post-write check finds a stale or ineligible Note, cleanup targets
 that attempt's write ID so a replacement with the same timestamp survives.
-Single writes retry transient upsert failures. If a Note deletion fails
-temporarily, cleanup retries the same deletion without repeating the write.
+Single writes reuse the embedding when retrying a transient upsert failure.
+If a Note deletion fails temporarily, cleanup retries the same deletion
+without repeating the write.
 
 Moving a folder to Trash or reaching an expiry time emits no Note event, so
 neither change alone triggers cleanup. CLB-393 retires these legacy handlers
