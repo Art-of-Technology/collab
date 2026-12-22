@@ -419,7 +419,7 @@ test('Indexed candidates preserve readable matches', async () => {
     ['token', 'Memo', 'x'.repeat(10000) + ' mooring'],
     ['overflow', 'Memo', 'x'.repeat(1048577) + ' mooring'],
     ['near', 'Memo', '<p class="mooring">moorings</p>' + 'x'.repeat(3000)],
-    ['accent', 'Memo', '<p>ölçüm</p>'],
+    ['accent', 'Memo', '<p>ölçümden</p>'],
     ['private', 'Mooring mooring', 'mooring'],
   ].map(([id, title, content]) => ({ id, title, content, authorId: 'owner', workspaceId: 'w',
     projectId: 'p1', scope: 'PROJECT', isRestricted: id === 'private' }));
@@ -428,7 +428,7 @@ test('Indexed candidates preserve readable matches', async () => {
   // Pin the full matcher's order and weights, including a title and body on the same Note.
   const hits = [['both', 1.8], ['late', 0.4], ['overflow', 0.4], ['token', 0.4]];
   assert.deepEqual(await find('Mooring'), [['mooring', 0], ...hits]);
-  assert.deepEqual(await find('mooring or ölçüm'), [hits[0], ['accent', 0.4], ...hits.slice(1)]);
+  assert.deepEqual(await find('mooring or ölçümden'), [hits[0], ['accent', 0.4], ...hits.slice(1)]);
 
   db.psql('ANALYZE "Note"');
   const { rank, recheck } = relatedRanking('mooring');
