@@ -112,6 +112,7 @@ export default function StreamlinedWelcomeClient({ initialInvitations }: Streaml
           <div className="flex items-center">
             <Image
               src={session.user.image}
+              unoptimized
               alt={session.user.name || 'User'}
               width={32}
               height={32}

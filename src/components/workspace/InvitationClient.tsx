@@ -73,7 +73,8 @@ export default function InvitationClient({ invitation, token }: InvitationClient
           <div className="flex flex-col md:flex-row items-center gap-4">
             {invitation.workspace.logoUrl ? (
               <Image 
-                src={invitation.workspace.logoUrl} 
+                src={invitation.workspace.logoUrl}
+                unoptimized
                 alt={invitation.workspace.name} 
                 className="h-12 w-12 md:h-16 md:w-16 rounded-md flex-shrink-0" 
                 width={64}

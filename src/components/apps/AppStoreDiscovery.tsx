@@ -173,6 +173,7 @@ export default function AppStoreDiscovery({
                   {app.iconUrl ? (
                     <Image
                       src={app.iconUrl}
+                      unoptimized
                       alt={`${app.name} icon`}
                       width={40}
                       height={40}
@@ -265,6 +266,7 @@ export default function AppStoreDiscovery({
               {selectedApp?.iconUrl ? (
                 <Image
                   src={selectedApp.iconUrl}
+                  unoptimized
                   alt={`${selectedApp.name} icon`}
                   width={32}
                   height={32}

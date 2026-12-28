@@ -95,7 +95,8 @@ export function CustomAvatar({ size = "md", user, className = "" }: CustomAvatar
       <div className={`relative rounded-full overflow-hidden ${sizeClasses[size]} ${className}`}>
         {user.image ? (
           <Image 
-            src={user.image} 
+            src={user.image}
+            unoptimized
             alt={user.name || "User"} 
             fill 
             className="object-cover" 

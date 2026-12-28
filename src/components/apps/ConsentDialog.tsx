@@ -133,7 +133,8 @@ export function ConsentDialog({
           <div className="flex items-center gap-3 mb-2">
             {app.iconUrl ? (
               <Image 
-                src={app.iconUrl} 
+                src={app.iconUrl}
+                unoptimized
                 alt={`${app.name} icon`}
                 width={48}
                 height={48}

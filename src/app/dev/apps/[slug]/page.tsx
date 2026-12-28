@@ -89,7 +89,8 @@ export default async function AppDetailPage({
           <div className="flex items-start gap-3 sm:gap-4">
             {app.iconUrl ? (
               <Image 
-                src={app.iconUrl} 
+                src={app.iconUrl}
+                unoptimized
                 alt={`${app.name} icon`}
                 width={64}
                 height={64}

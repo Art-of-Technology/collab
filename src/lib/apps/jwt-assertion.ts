@@ -1,4 +1,5 @@
 import { JWTPayload, jwtVerify, importJWK } from 'jose';
+import { safeFetch } from './safe-fetch';
 
 interface ClientAssertionPayload extends JWTPayload {
   iss: string; // client_id (issuer)
@@ -26,7 +27,7 @@ export async function validateClientAssertion(
 ): Promise<JWTValidationResult> {
   try {
     // Fetch JWKS
-    const jwksResponse = await fetch(jwksUri, {
+    const jwksResponse = await safeFetch(jwksUri, {
       method: 'GET',
       headers: {
         'Accept': 'application/json',

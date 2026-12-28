@@ -409,6 +409,7 @@ export default function SimplifiedSidebar({
                   {installation.app.iconUrl ? (
                     <Image
                       src={installation.app.iconUrl}
+                      unoptimized
                       alt={installation.app.name}
                       width={16}
                       height={16}

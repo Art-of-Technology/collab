@@ -120,7 +120,8 @@ export default async function DevAppsPage({
                       <Image 
                         width={40}
                         height={40}
-                        src={app.iconUrl} 
+                        src={app.iconUrl}
+                        unoptimized
                         alt={`${app.name} icon`}
                         className="w-10 h-10 rounded-lg object-cover"
                       />

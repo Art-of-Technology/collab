@@ -235,6 +235,7 @@ export default function GlobalAppDiscovery({
                         {app.iconUrl ? (
                           <Image
                             src={app.iconUrl}
+                            unoptimized
                             alt={`${app.name} icon`}
                             width={48}
                             height={48}
@@ -340,6 +341,7 @@ export default function GlobalAppDiscovery({
               {selectedApp?.iconUrl ? (
                 <Image
                   src={selectedApp.iconUrl}
+                  unoptimized
                   alt={`${selectedApp.name} icon`}
                   width={32}
                   height={32}

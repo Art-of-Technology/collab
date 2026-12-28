@@ -182,7 +182,8 @@ export default async function AppWorkspacePage({ params }: AppPageProps) {
       <div className="flex items-start gap-6 mb-8">
         {app.iconUrl ? (
           <Image 
-            src={app.iconUrl} 
+            src={app.iconUrl}
+            unoptimized
             alt={`${app.name} icon`}
             width={80}
             height={80}

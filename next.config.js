@@ -52,14 +52,9 @@ const nextConfig = {
     dangerouslyAllowSVG: true,
     contentDispositionType: 'attachment',
     contentSecurityPolicy: "default-src 'self'; script-src 'none'; sandbox;",
-    remotePatterns: [
-        {
-            protocol: 'https',
-            hostname: '**',
-            port: '',
-            pathname: '**',
-        },
-    ],
+    // Only our own pictures go through the image service. Pictures from outside use `unoptimized`, so the browser
+    // loads them directly.
+    remotePatterns: [],
   },
   // Remove old API config as App Router uses different mechanism
 }
@@ -69,7 +64,7 @@ const nextConfig = {
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { withSentryConfig } = require("@sentry/nextjs");
 
-module.exports = withSentryConfig(
+const config = withSentryConfig(
   nextConfig,
   {
     // For all available options, see:
@@ -108,3 +103,14 @@ module.exports = withSentryConfig(
     automaticVercelMonitors: true,
   }
 );
+
+module.exports = Object.assign(async (phase) => {
+  const { PHASE_PRODUCTION_BUILD } = await import('next/constants.js');
+  return {
+    ...config,
+    // Clean release builds type-check every file without keeping an incremental cache in the 3 GiB heap.
+    typescript: {
+      tsconfigPath: phase === PHASE_PRODUCTION_BUILD ? 'tsconfig.build.json' : 'tsconfig.json',
+    },
+  };
+}, config);
