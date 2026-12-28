@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { safeFetch } from './safe-fetch';
 
 // JWKS (JSON Web Key Set) validation utilities
 // Based on RFC 7517 and RFC 7518
@@ -79,7 +80,7 @@ export async function validateJWKS(jwksUri: string): Promise<JWKSValidationResul
     }
 
     // Fetch JWKS
-    const response = await fetch(jwksUri, {
+    const response = await safeFetch(jwksUri, {
       method: 'GET',
       headers: {
         'Accept': 'application/json',
@@ -220,7 +221,7 @@ export function validateJWK(jwk: unknown): { valid: boolean; error?: string } {
  */
 export async function getJWKSKeyIds(jwksUri: string): Promise<string[]> {
   try {
-    const response = await fetch(jwksUri, {
+    const response = await safeFetch(jwksUri, {
       method: 'GET',
       headers: {
         'Accept': 'application/json',
@@ -252,7 +253,7 @@ export async function getJWKSKeyIds(jwksUri: string): Promise<string[]> {
  */
 export async function isJWKSReachable(jwksUri: string): Promise<boolean> {
   try {
-    const response = await fetch(jwksUri, {
+    const response = await safeFetch(jwksUri, {
       method: 'HEAD',
       signal: AbortSignal.timeout(5000)
     });

@@ -54,6 +54,7 @@ const WorkspaceSelector = () => {
               <div className="relative h-5 w-5 rounded-sm overflow-hidden">
                 <Image
                   src={currentWorkspace.logoUrl}
+                  unoptimized
                   alt={currentWorkspace.name}
                   fill
                   sizes="20px"
@@ -87,6 +88,7 @@ const WorkspaceSelector = () => {
                 <div className="relative h-5 w-5 rounded-sm overflow-hidden">
                   <Image
                     src={workspace.logoUrl}
+                    unoptimized
                     alt={workspace.name}
                     fill
                     sizes="20px"

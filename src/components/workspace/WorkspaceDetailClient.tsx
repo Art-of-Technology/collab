@@ -212,6 +212,7 @@ export default function WorkspaceDetailClient({ workspaceId, initialWorkspace }:
           {(localWorkspace?.logoUrl || workspace?.logoUrl || workspaceData.logoUrl) ? (
             <Image
               src={localWorkspace?.logoUrl || workspace?.logoUrl || workspaceData.logoUrl}
+              unoptimized
               alt={localWorkspace?.name || workspace?.name || workspaceData.name}
               className="h-12 w-12 rounded border border-border/40"
               width={48}

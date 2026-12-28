@@ -159,6 +159,7 @@ export default function WorkspacesClient({
                       {workspace.logoUrl ? (
                         <Image
                           src={workspace.logoUrl}
+                          unoptimized
                           alt={workspace.name}
                           className="h-8 w-8 rounded border border-collab-600"
                           width={32}
@@ -295,6 +296,7 @@ export default function WorkspacesClient({
                       {invitation.workspace.logoUrl ? (
                         <Image
                           src={invitation.workspace.logoUrl}
+                          unoptimized
                           alt={invitation.workspace.name}
                           className="h-8 w-8 rounded border border-collab-600"
                           width={32}

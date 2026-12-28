@@ -52,14 +52,9 @@ const nextConfig = {
     dangerouslyAllowSVG: true,
     contentDispositionType: 'attachment',
     contentSecurityPolicy: "default-src 'self'; script-src 'none'; sandbox;",
-    remotePatterns: [
-        {
-            protocol: 'https',
-            hostname: '**',
-            port: '',
-            pathname: '**',
-        },
-    ],
+    // Only our own pictures go through the image service. Pictures from outside use `unoptimized`, so the browser
+    // loads them directly.
+    remotePatterns: [],
   },
   // Remove old API config as App Router uses different mechanism
 }

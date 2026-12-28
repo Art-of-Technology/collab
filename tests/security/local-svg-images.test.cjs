@@ -9,7 +9,7 @@ const { renderToStaticMarkup } = require('react-dom/server');
 const Image = require('next/image').default;
 const { getImgProps } = require('next/dist/shared/lib/get-img-props');
 const defaultLoader = require('next/dist/shared/lib/image-loader').default;
-const { imageConfigDefault } = require('next/dist/shared/lib/image-config');
+const { imageConfigDefault, prepareImageConfig } = require('next/dist/shared/lib/image-config');
 const { ImageConfigContext } = require('next/dist/shared/lib/image-config-context.shared-runtime');
 
 const root = resolve(__dirname, '../..');
@@ -21,7 +21,7 @@ runInNewContext(readFileSync(resolve(root, 'next.config.js'), 'utf8'), {
     return { withSentryConfig: config => config };
   },
 });
-const imageConfig = { ...imageConfigDefault, ...configModule.exports.images };
+const imageConfig = prepareImageConfig({ ...imageConfigDefault, ...configModule.exports.images });
 
 // Execute the actual, self-contained logo JSX expressions. Page/session/layout
 // behavior is outside this fixture; Next's image component and loader are real.

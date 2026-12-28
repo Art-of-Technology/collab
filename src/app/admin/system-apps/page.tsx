@@ -142,6 +142,7 @@ function AppRow({ app }: { app: any }) {
           {app.iconUrl ? (
             <Image
               src={app.iconUrl}
+              unoptimized
               alt={`${app.name} icon`}
               width={40}
               height={40}
